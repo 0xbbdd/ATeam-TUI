@@ -16,7 +16,7 @@ import {
   permissionModeFromConfig
 } from "./permissions.js";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
   const program = new Command();

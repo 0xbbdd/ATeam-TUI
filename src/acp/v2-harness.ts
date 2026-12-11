@@ -241,7 +241,7 @@ export class AcpV2Harness implements Harness {
     this.#clientInfo = options.clientInfo ?? {
       name: "ateam-cli",
       title: "ATeam CLI",
-      version: "0.4.0"
+      version: "0.5.0"
     };
   }
 

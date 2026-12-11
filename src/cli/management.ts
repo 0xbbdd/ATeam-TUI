@@ -2,6 +2,7 @@ import {
   checkHarness,
   installHarness,
   mergeHarnesses,
+  updateHarness,
   type HarnessInstallResult
 } from "../adapters/index.js";
 import type { HarnessDescriptor } from "../adapters/types.js";
@@ -25,6 +26,7 @@ export interface ManagementControllerOptions {
   configPath: string;
   databasePath?: string;
   install?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
+  update?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
 }
 
 export function createManagementController(
@@ -32,6 +34,7 @@ export function createManagementController(
 ): TuiManagementController {
   const databasePath = options.databasePath ?? globalDatabasePath();
   const install = options.install ?? installHarness;
+  const update = options.update ?? updateHarness;
 
   const refresh = async (): Promise<TuiManagementSnapshot> => {
     const config = readGlobalConfig(options.configPath);
@@ -51,6 +54,15 @@ export function createManagementController(
               installCommand: [
                 harness.install.command,
                 ...harness.install.args
+              ].join(" ")
+            }),
+        updatable: harness.update !== undefined,
+        ...(harness.update === undefined
+          ? {}
+          : {
+              updateCommand: [
+                harness.update.command,
+                ...harness.update.args
               ].join(" ")
             }),
         ...(health.error === undefined ? {} : { error: health.error })
@@ -132,6 +144,17 @@ export function createManagementController(
         throw new Error(`Unknown harness: ${id}`);
       }
       await install(harness);
+      return refresh();
+    },
+    async updateAgent(id: string): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const harness = mergeHarnesses(config.harnesses).find(
+        (candidate) => candidate.id === id
+      );
+      if (!harness) {
+        throw new Error(`Unknown harness: ${id}`);
+      }
+      await update(harness);
       return refresh();
     },
     async installAll(): Promise<TuiManagementSnapshot> {

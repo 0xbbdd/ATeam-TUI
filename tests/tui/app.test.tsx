@@ -4,6 +4,7 @@ import type { AcpPermissionRequest } from "../../src/acp/permission.js";
 import {
   ATeamApp,
   createTuiStore,
+  parseMouseClicks,
   type TuiManagementController,
   type TuiManagementSnapshot,
   type TuiRunGoal
@@ -69,7 +70,9 @@ function managementSnapshot(
         installed: true,
         command: "/usr/local/bin/agy",
         installable: true,
-        installCommand: "agy update"
+        installCommand: "bash -lc 'curl -fsSL https://antigravity.google/cli/install.sh | bash'",
+        updatable: true,
+        updateCommand: "agy update"
       },
       {
         id: "codex",
@@ -78,7 +81,9 @@ function managementSnapshot(
         installed: true,
         command: "/usr/local/bin/codex-acp",
         installable: true,
-        installCommand: "npm install -g @agentclientprotocol/codex-acp"
+        installCommand: "npm install -g @agentclientprotocol/codex-acp",
+        updatable: true,
+        updateCommand: "npm install -g @agentclientprotocol/codex-acp"
       },
       {
         id: "claude",
@@ -88,6 +93,8 @@ function managementSnapshot(
         command: "claude-agent-acp",
         installable: true,
         installCommand: "npm install -g @agentclientprotocol/claude-agent-acp",
+        updatable: true,
+        updateCommand: "npm install -g @agentclientprotocol/claude-agent-acp",
         error: "Executable not found on PATH"
       }
     ],
@@ -116,6 +123,7 @@ function createManagementController(
   refresh: ReturnType<typeof vi.fn>;
   save: ReturnType<typeof vi.fn>;
   installAgent: ReturnType<typeof vi.fn>;
+  updateAgent: ReturnType<typeof vi.fn>;
   installAll: ReturnType<typeof vi.fn>;
 } {
   let snapshot = initial;
@@ -133,6 +141,7 @@ function createManagementController(
     };
     return snapshot;
   });
+  const updateAgent = vi.fn(async (_id: string) => snapshot);
   const installAll = vi.fn(async () => {
     snapshot = {
       ...snapshot,
@@ -145,10 +154,11 @@ function createManagementController(
     return snapshot;
   });
   return {
-    controller: { refresh, save, installAgent, installAll },
+    controller: { refresh, save, installAgent, updateAgent, installAll },
     refresh,
     save,
     installAgent,
+    updateAgent,
     installAll
   };
 }
@@ -468,7 +478,8 @@ describe("ATeam TUI management workbench", () => {
     });
   });
   it("installs a selected agent and all missing agents from the Agents tab", async () => {
-    const { controller, installAgent, installAll } = createManagementController();
+    const { controller, installAgent, updateAgent, installAll } =
+      createManagementController();
     const app = render(
       <ATeamApp
         store={createTuiStore({ cwd: "/work/ateam" })}
@@ -487,11 +498,60 @@ describe("ATeam TUI management workbench", () => {
       expect(frame(app)).toContain("agy installed.");
     });
 
+    app.stdin.write("u");
+    await waitFor(() => {
+      expect(updateAgent).toHaveBeenCalledWith("agy");
+      expect(frame(app)).toContain("agy updated.");
+    });
+
     app.stdin.write("I");
     await waitFor(() => {
       expect(installAll).toHaveBeenCalledTimes(1);
       expect(frame(app)).toContain("Agent installation completed.");
     });
+  });
+
+  it("parses SGR mouse clicks and switches tabs by clicking", async () => {
+    expect(parseMouseClicks("\u001B[<0;12;3M")).toEqual([{ x: 11, y: 2 }]);
+    const { controller } = createManagementController();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    const lines = frame(app).split("\n");
+    const rowIndex = lines.findIndex((line) => line.includes("Chat"));
+    const columnIndex = lines[rowIndex]?.indexOf("Chat") ?? -1;
+    expect(rowIndex).toBeGreaterThanOrEqual(0);
+    expect(columnIndex).toBeGreaterThanOrEqual(0);
+    const column = columnIndex + 2;
+    const row = rowIndex + 1;
+    app.stdin.write(`\u001B[<0;${column};${row}M\u001B[<0;${column};${row}m`);
+
+    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+  });
+
+  it("exits the TUI with q or Escape", async () => {
+    for (const key of ["q", "\u001B"]) {
+      const { controller } = createManagementController();
+      const onExit = vi.fn();
+      const app = render(
+        <ATeamApp
+          store={createTuiStore({ cwd: "/work/ateam" })}
+          managementController={controller}
+          runGoal={async () => ({ status: "completed", summary: "" })}
+          onExit={onExit}
+        />
+      );
+      await waitFor(() => expect(frame(app)).toContain("Team health"));
+      app.stdin.write(key);
+      await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+      app.unmount();
+    }
   });
 
 });

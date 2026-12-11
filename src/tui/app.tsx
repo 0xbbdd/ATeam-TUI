@@ -1,10 +1,12 @@
 import {
   Box,
   Text,
+  measureElement,
   render,
   useApp,
   useInput,
   usePaste,
+  useStdin,
   useWindowSize
 } from "ink";
 import {
@@ -74,6 +76,22 @@ interface InstallState {
 
 type ConfigField = keyof TuiManagementUpdate;
 
+interface ClickRegistration {
+  ref: React.RefObject<unknown>;
+  onClick: () => void;
+}
+
+type RegisterClick = (
+  id: string,
+  ref: React.RefObject<unknown>,
+  onClick: () => void
+) => () => void;
+
+interface MouseClick {
+  x: number;
+  y: number;
+}
+
 const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
 const EMPTY_SAVE_STATE: SaveState = { status: "idle", message: "" };
 const EMPTY_REFRESH_STATE: RefreshState = { status: "idle", message: "" };
@@ -114,7 +132,9 @@ export function ATeamApp({
     store.getSnapshot
   );
   const { exit } = useApp();
+  const { stdin } = useStdin();
   const { columns, rows } = useWindowSize();
+  const clickRegistrations = useRef(new Map<string, ClickRegistration>());
   const displayCwd = cwd ?? state.cwd;
   const [activeTab, setActiveTab] = useState<TuiTab>("dashboard");
   const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
@@ -134,6 +154,42 @@ export function ATeamApp({
   const quittingRef = useRef(false);
   const mountedRef = useRef(true);
   const previousBusyRef = useRef(state.busy);
+
+  const registerClick = useCallback<RegisterClick>(
+    (id, ref, onClick) => {
+      clickRegistrations.current.set(id, { ref, onClick });
+      return () => {
+        clickRegistrations.current.delete(id);
+      };
+    },
+    []
+  );
+
+  useEffect(() => {
+    const handleData = (chunk: Buffer | string): void => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      for (const click of parseMouseClicks(text)) {
+        for (const registration of clickRegistrations.current.values()) {
+          const element = registration.ref.current;
+          if (!element) continue;
+          const metrics = measureElement(element as never);
+          if (
+            click.x >= metrics.x &&
+            click.x < metrics.x + metrics.width &&
+            click.y >= metrics.y &&
+            click.y < metrics.y + metrics.height
+          ) {
+            registration.onClick();
+            break;
+          }
+        }
+      }
+    };
+    stdin.on("data", handleData);
+    return () => {
+      stdin.off("data", handleData);
+    };
+  }, [stdin]);
 
   const transcriptLimit = Math.max(4, Math.min(16, rows - 20));
   const visibleTranscript = useMemo(
@@ -314,6 +370,44 @@ export function ATeamApp({
     }
   }, [management.agents, managementController, selectedAgentIndex]);
 
+  const updateSelectedAgent = useCallback(async (): Promise<void> => {
+    const agent = management.agents[selectedAgentIndex];
+    if (!managementController) {
+      setInstallState({
+        status: "error",
+        message: "Update failed: management controller is not connected."
+      });
+      return;
+    }
+    if (!agent) return;
+    if (!agent.updatable) {
+      setInstallState({
+        status: "error",
+        message: `${agent.id} does not provide an update command.`
+      });
+      return;
+    }
+    setInstallState({
+      status: "installing",
+      message: `Updating ${agent.id}…`
+    });
+    try {
+      const next = await managementController.updateAgent(agent.id);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setInstallState({
+        status: "installed",
+        message: `${agent.id} updated.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setInstallState({
+        status: "error",
+        message: `Update failed: ${errorMessage(error)}`
+      });
+    }
+  }, [management.agents, managementController, selectedAgentIndex]);
+
   const installAllAgents = useCallback(async (): Promise<void> => {
     if (!managementController) {
       setInstallState({
@@ -394,6 +488,13 @@ export function ATeamApp({
       return;
     }
 
+    const canUseQuitShortcut =
+      activeTab !== "chat" || composerRef.current.draft.length === 0;
+    if (canUseQuitShortcut && (key.escape || input === "q")) {
+      quit();
+      return;
+    }
+
     const canSwitchWithBracket =
       activeTab !== "chat" || composerRef.current.draft.length === 0;
     if (canSwitchWithBracket && input === "[") {
@@ -425,6 +526,10 @@ export function ATeamApp({
       }
       if (input === "i" && !key.ctrl && !key.meta) {
         void installSelectedAgent();
+        return;
+      }
+      if (input === "u" && !key.ctrl && !key.meta) {
+        void updateSelectedAgent();
         return;
       }
       if (input === "I" && key.shift) {
@@ -549,6 +654,8 @@ export function ATeamApp({
         activeTab={activeTab}
         statusColor={statusColor}
         busyLabel={busyLabel}
+        registerClick={registerClick}
+        onSwitchTab={switchTab}
       />
 
       {activeTab === "dashboard" ? (
@@ -571,6 +678,8 @@ export function ATeamApp({
           saveState={saveState}
           dirty={configDirty}
           hasController={managementController !== undefined}
+          registerClick={registerClick}
+          onSave={() => void saveConfig()}
         />
       ) : null}
       {activeTab === "agents" ? (
@@ -578,6 +687,10 @@ export function ATeamApp({
           agents={management.agents}
           selectedIndex={selectedAgentIndex}
           installState={installState}
+          registerClick={registerClick}
+          onInstallSelected={() => void installSelectedAgent()}
+          onUpdateSelected={() => void updateSelectedAgent()}
+          onInstallAll={() => void installAllAgents()}
         />
       ) : null}
       {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
@@ -591,6 +704,8 @@ export function ATeamApp({
         state={state}
         columns={columns}
         refreshState={refreshState}
+        registerClick={registerClick}
+        onQuit={quit}
       />
     </Box>
   );
@@ -602,7 +717,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
   const { store, cwd, runGoal, close, managementController } = options;
   const useFullscreen = process.stdout.isTTY === true;
   if (useFullscreen) {
-    process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[H\u001B[2J\u001B[3J");
+    process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[?1000h\u001B[?1006h\u001B[H\u001B[2J\u001B[3J");
   }
 
   const instance = render(
@@ -627,7 +742,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     } finally {
       instance.unmount();
       if (useFullscreen) {
-        process.stdout.write("\u001B[?25h\u001B[?1049l");
+        process.stdout.write("\u001B[?1000l\u001B[?1006l\u001B[?25h\u001B[?1049l");
       }
     }
   }
@@ -640,7 +755,9 @@ function Header({
   columns,
   activeTab,
   statusColor,
-  busyLabel
+  busyLabel,
+  registerClick,
+  onSwitchTab
 }: {
   state: TuiState;
   snapshot: TuiManagementSnapshot;
@@ -649,6 +766,8 @@ function Header({
   activeTab: TuiTab;
   statusColor: string;
   busyLabel: string;
+  registerClick: RegisterClick;
+  onSwitchTab: (tab: TuiTab) => void;
 }): React.JSX.Element {
   const wide = columns >= 92;
   return (
@@ -677,15 +796,21 @@ function Header({
           const selected = tab.id === activeTab;
           const label = wide ? tab.label : tab.short;
           return (
-            <Text
+            <Clickable
               key={tab.id}
-              {...(selected
-                ? { color: "black", backgroundColor: "cyan" }
-                : { dimColor: true })}
-              bold={selected}
+              id={`tab-${tab.id}`}
+              registerClick={registerClick}
+              onClick={() => onSwitchTab(tab.id)}
             >
-              {` ${label} `}
-            </Text>
+              <Text
+                {...(selected
+                  ? { color: "black", backgroundColor: "cyan" }
+                  : { dimColor: true })}
+                bold={selected}
+              >
+                {` ${label} `}
+              </Text>
+            </Clickable>
           );
         })}
       </Box>
@@ -696,7 +821,7 @@ function Header({
           <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
           <Text color="white">{snapshot.workerHarness}</Text>
         </Text>
-        <Text dimColor>[ / ] switch · Ctrl+R refresh</Text>
+        <Text dimColor>[ / ] switch · q quit · Ctrl+R refresh</Text>
       </Box>
     </Box>
   );
@@ -864,13 +989,17 @@ function ConfigPage({
   selectedIndex,
   saveState,
   dirty,
-  hasController
+  hasController,
+  registerClick,
+  onSave
 }: {
   snapshot: TuiManagementSnapshot;
   selectedIndex: number;
   saveState: SaveState;
   dirty: boolean;
   hasController: boolean;
+  registerClick: RegisterClick;
+  onSave: () => void;
 }): React.JSX.Element {
   return (
     <Box
@@ -926,7 +1055,18 @@ function ConfigPage({
                 ? "Configuration synchronized"
                 : "Management controller not connected")}
         </Text>
-        <Text dimColor>↑/↓ field · ←/→ value · Ctrl+S save</Text>
+        <Box>
+          <Clickable
+            id="config-save"
+            registerClick={registerClick}
+            onClick={onSave}
+          >
+            <Text color="black" backgroundColor="cyan" bold>
+              {" Save "}
+            </Text>
+          </Clickable>
+          <Text dimColor> ↑/↓ field · ←/→ value · Ctrl+S save</Text>
+        </Box>
       </Box>
     </Box>
   );
@@ -935,11 +1075,19 @@ function ConfigPage({
 function AgentsPage({
   agents,
   selectedIndex,
-  installState
+  installState,
+  registerClick,
+  onInstallSelected,
+  onUpdateSelected,
+  onInstallAll
 }: {
   agents: TuiAgentStatus[];
   selectedIndex: number;
   installState: InstallState;
+  registerClick: RegisterClick;
+  onInstallSelected: () => void;
+  onUpdateSelected: () => void;
+  onInstallAll: () => void;
 }): React.JSX.Element {
   const ready = agents.filter((agent) => agent.installed).length;
   return (
@@ -969,6 +1117,37 @@ function AgentsPage({
           />
         ))
       )}
+      <Box marginTop={1}>
+        <Clickable
+          id="agent-install-selected"
+          registerClick={registerClick}
+          onClick={onInstallSelected}
+        >
+          <Text color="black" backgroundColor="cyan" bold>
+            {" Install selected "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="agent-update-selected"
+          registerClick={registerClick}
+          onClick={onUpdateSelected}
+        >
+          <Text color="black" backgroundColor="yellow" bold>
+            {" Update selected "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="agent-install-all"
+          registerClick={registerClick}
+          onClick={onInstallAll}
+        >
+          <Text color="black" backgroundColor="green" bold>
+            {" Install missing "}
+          </Text>
+        </Clickable>
+      </Box>
       <Text
         color={
           installState.status === "error"
@@ -981,7 +1160,7 @@ function AgentsPage({
         }
       >
         {installState.message ||
-          "↑/↓ select · i install selected · I install missing · Ctrl+R refresh"}
+          "↑/↓ select · i install · u update · I install missing · Ctrl+R refresh"}
       </Text>
     </Box>
   );
@@ -1015,27 +1194,31 @@ function Footer({
   activeTab,
   state,
   columns,
-  refreshState
+  refreshState,
+  registerClick,
+  onQuit
 }: {
   activeTab: TuiTab;
   state: TuiState;
   columns: number;
   refreshState: RefreshState;
+  registerClick: RegisterClick;
+  onQuit: () => void;
 }): React.JSX.Element {
   let hint: string;
   switch (activeTab) {
     case "chat":
       hint = state.busy
-        ? "Planner is coordinating the team · Ctrl+C cancel · [ / ] switch"
-        : "Planner ready · Ctrl+J newline · PgUp/PgDn scroll · [ / ] switch";
+        ? "Planner is coordinating the team · Ctrl+C cancel · [ / ] switch · q quit"
+        : "Planner ready · Ctrl+J newline · PgUp/PgDn scroll · [ / ] switch · q quit";
       break;
     case "config":
-      hint = "↑/↓ fields · ←/→ values · Ctrl+S save · [ / ] switch";
+      hint = "↑/↓ fields · ←/→ values · Ctrl+S save · [ / ] switch · q quit";
       break;
     default:
       hint = activeTab === "agents"
-        ? "↑/↓ select · i install selected · I install missing · [ / ] switch"
-        : "Ctrl+R refresh · [ / ] switch · Ctrl+C quit";
+        ? "↑/↓ select · i install · u update · I install all · [ / ] switch · q quit"
+        : "Ctrl+R refresh · [ / ] switch · Esc/q quit";
   }
 
   return (
@@ -1043,9 +1226,32 @@ function Footer({
       <Text color={refreshState.status === "error" ? "red" : "gray"}>
         {refreshState.message || hint}
       </Text>
-      <Text dimColor>{columns > 0 ? `${columns} cols` : ""}</Text>
+      <Box>
+        <Text dimColor>{columns > 0 ? `${columns} cols · ` : ""}</Text>
+        <Clickable id="footer-quit" registerClick={registerClick} onClick={onQuit}>
+          <Text color="black" backgroundColor="red" bold>
+            {" Quit "}
+          </Text>
+        </Clickable>
+      </Box>
     </Box>
   );
+}
+
+function Clickable({
+  id,
+  registerClick,
+  onClick,
+  children
+}: {
+  id: string;
+  registerClick: RegisterClick;
+  onClick: () => void;
+  children: React.ReactNode;
+}): React.JSX.Element {
+  const ref = useRef<unknown>(null);
+  useEffect(() => registerClick(id, ref, onClick), [id, onClick, registerClick]);
+  return <Box ref={ref as React.Ref<never>}>{children}</Box>;
 }
 
 function Panel({
@@ -1107,6 +1313,11 @@ function AgentRow({
       {agent.installCommand ? (
         <Text dimColor wrap="truncate-middle">
           install: {agent.installCommand}
+        </Text>
+      ) : null}
+      {agent.updateCommand ? (
+        <Text dimColor wrap="truncate-middle">
+          update: {agent.updateCommand}
         </Text>
       ) : null}
       {agent.error ? (
@@ -1578,4 +1789,19 @@ function oneLine(text: string): string {
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
+}
+
+export function parseMouseClicks(input: string): MouseClick[] {
+  const clicks: MouseClick[] = [];
+  const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
+  for (const match of input.matchAll(pattern)) {
+    const button = Number(match[1]);
+    const column = Number(match[2]);
+    const row = Number(match[3]);
+    const eventType = match[4];
+    if (eventType === "M" && Number.isInteger(button) && (button & 3) === 0) {
+      clicks.push({ x: column - 1, y: row - 1 });
+    }
+  }
+  return clicks;
 }

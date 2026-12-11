@@ -98,7 +98,11 @@ ateam --cwd /path/to/project
 | `]` | Next tab |
 | `Ctrl+R` | Refresh management data |
 | `Ctrl+C` | Cancel active run or quit |
+| `Esc` / `q` | Quit outside the Chat composer |
 | `PgUp` / `PgDn` | Scroll transcript |
+
+The tab bar, Save button, Agent install/update buttons and Quit button support mouse clicks.
+Mouse tracking is enabled only while the TUI is active and disabled on exit.
 
 While typing a Chat prompt, `[` and `]` are inserted as text. They switch tabs when the
 composer is empty or another tab is active.
@@ -131,10 +135,14 @@ Agents screen:
 
 - `↑/↓` selects an agent.
 - `i` installs the selected agent.
+- `u` updates the selected agent.
 - `I` installs all missing agents with known install commands.
 - `Ctrl+R` refreshes installation health.
 
 Global npm installation may require a writable global prefix. Installation output and failures are shown on the Agents tab.
+
+`u` updates the selected agent. Antigravity uses `agy update`; npm-based agents are updated by
+reinstalling their global package.
 
 The same operations are exposed programmatically through `TuiManagementController`:
 
@@ -143,6 +151,7 @@ interface TuiManagementController {
   refresh(): Promise<TuiManagementSnapshot>;
   save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot>;
   installAgent(id: string): Promise<TuiManagementSnapshot>;
+  updateAgent(id: string): Promise<TuiManagementSnapshot>;
   installAll(): Promise<TuiManagementSnapshot>;
 }
 ```

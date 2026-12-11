@@ -114,7 +114,7 @@ export function createFakeAcpAgent(): acp.AgentApp {
     agentInfo: {
       name: "fake-acp-agent",
       title: "Fake ACP Agent",
-      version: "0.4.0"
+      version: "0.5.0"
     }
   }));
 

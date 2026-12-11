@@ -11,6 +11,15 @@ const allRoles = [
   "integrator"
 ] as const;
 
+const npmInstall = (
+  pkg: string,
+  action: string
+): { command: string; args: string[]; description: string } => ({
+  command: "npm",
+  args: ["install", "-g", pkg],
+  description: `${action} ${pkg}`
+});
+
 export const builtinHarnesses: readonly HarnessDescriptor[] = [
   {
     id: "agy",
@@ -22,9 +31,17 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     description: "Google Antigravity CLI in native ACP mode.",
     requiresLogin: true,
     install: {
+      command: "bash",
+      args: [
+        "-lc",
+        "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+      ],
+      description: "Install Antigravity CLI with the official installer"
+    },
+    update: {
       command: "agy",
       args: ["update"],
-      description: "Update the Antigravity CLI"
+      description: "Update Antigravity CLI"
     },
     capabilities: {
       sessionLoad: true,
@@ -43,11 +60,8 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "Anthropic Claude via the official claude-agent-acp adapter.",
     requiresLogin: true,
-    install: {
-      command: "npm",
-      args: ["install", "-g", "@agentclientprotocol/claude-agent-acp"],
-      description: "Install the Claude ACP adapter"
-    },
+    install: npmInstall("@agentclientprotocol/claude-agent-acp", "Install"),
+    update: npmInstall("@agentclientprotocol/claude-agent-acp", "Update"),
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -65,11 +79,8 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "OpenAI Codex via the codex-acp adapter.",
     requiresLogin: true,
-    install: {
-      command: "npm",
-      args: ["install", "-g", "@agentclientprotocol/codex-acp"],
-      description: "Install the Codex ACP adapter"
-    },
+    install: npmInstall("@agentclientprotocol/codex-acp", "Install"),
+    update: npmInstall("@agentclientprotocol/codex-acp", "Update"),
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -87,11 +98,8 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "Google Gemini CLI in native ACP mode.",
     requiresLogin: true,
-    install: {
-      command: "npm",
-      args: ["install", "-g", "@google/gemini-cli"],
-      description: "Install Gemini CLI"
-    },
+    install: npmInstall("@google/gemini-cli", "Install"),
+    update: npmInstall("@google/gemini-cli", "Update"),
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -109,11 +117,8 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "OpenCode's native ACP server.",
     requiresLogin: true,
-    install: {
-      command: "npm",
-      args: ["install", "-g", "opencode-ai"],
-      description: "Install OpenCode"
-    },
+    install: npmInstall("opencode-ai", "Install"),
+    update: npmInstall("opencode-ai", "Update"),
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -131,11 +136,8 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "GitHub Copilot CLI ACP server.",
     requiresLogin: true,
-    install: {
-      command: "npm",
-      args: ["install", "-g", "@github/copilot"],
-      description: "Install GitHub Copilot CLI"
-    },
+    install: npmInstall("@github/copilot", "Install"),
+    update: npmInstall("@github/copilot", "Update"),
     capabilities: {
       sessionLoad: true,
       fsRead: true,

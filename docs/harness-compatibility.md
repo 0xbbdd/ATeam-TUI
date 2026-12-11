@@ -42,12 +42,15 @@ ACP v2 requires:
 
 The Agents tab can install individual harnesses or all missing harnesses:
 
-- `agy` — `agy update`
+- `agy` — official installer: `curl -fsSL https://antigravity.google/cli/install.sh | bash`
 - `claude` — `npm install -g @agentclientprotocol/claude-agent-acp`
 - `codex` — `npm install -g @agentclientprotocol/codex-acp`
 - `gemini` — `npm install -g @google/gemini-cli`
 - `opencode` — `npm install -g opencode-ai`
 - `copilot` — `npm install -g @github/copilot`
+
+Antigravity updates use `agy update`; npm-based harnesses update by rerunning the global install
+command.
 
 Custom harnesses can provide an `install` block in `config.yaml`.
 

@@ -15,6 +15,11 @@ export interface HarnessDescriptor {
     args: string[];
     description: string;
   } | undefined;
+  update?: {
+    command: string;
+    args: string[];
+    description: string;
+  } | undefined;
   capabilities?: {
     sessionLoad?: boolean | undefined;
     fsRead?: boolean | undefined;

@@ -10,6 +10,8 @@ export interface TuiAgentStatus {
   command: string;
   installable: boolean;
   installCommand?: string;
+  updatable: boolean;
+  updateCommand?: string;
   error?: string;
 }
 
@@ -44,5 +46,6 @@ export interface TuiManagementController {
   refresh(): Promise<TuiManagementSnapshot>;
   save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot>;
   installAgent(id: string): Promise<TuiManagementSnapshot>;
+  updateAgent(id: string): Promise<TuiManagementSnapshot>;
   installAll(): Promise<TuiManagementSnapshot>;
 }

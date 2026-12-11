@@ -128,7 +128,7 @@ export function createFakeAcpV2Agent(): acp.AgentApp {
     info: {
       name: "fake-acp-v2-agent",
       title: "Fake ACP v2 Agent",
-      version: "0.4.0"
+      version: "0.5.0"
     },
     capabilities: {
       session: {}

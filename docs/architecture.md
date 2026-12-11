@@ -44,7 +44,12 @@ Navigation:
 
 - `[` previous tab
 - `]` next tab
+- `Esc` or `q` to quit when not composing a Chat prompt
 - Chat slash commands such as `/config`, `/agents`, `/runs`
+
+Mouse tracking is enabled while the TUI is active. Tab labels and action buttons register their
+layout rectangles and respond to SGR mouse click events. Mouse mode is disabled when the
+alternate screen exits.
 
 The TUI enters the terminal alternate screen, clears the previous screen, and renders at the full
 terminal height. Leaving restores the previous terminal contents.
@@ -55,7 +60,8 @@ screens testable and keeps filesystem/process access in the CLI host.
 
 The Agents tab supports:
 
-- install/update of the selected agent
+- install of the selected agent using its official installer
+- update of the selected agent (`agy update` for Antigravity)
 - one-click installation of all missing agents with known install commands
 - command and health diagnostics after installation
 

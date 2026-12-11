@@ -14,10 +14,26 @@ export interface HarnessInstallResult {
 export async function installHarness(
   descriptor: HarnessDescriptor
 ): Promise<HarnessInstallResult> {
-  if (!descriptor.install) {
-    throw new Error(`Harness "${descriptor.id}" does not provide an install command`);
+  return runHarnessCommand(descriptor, "install");
+}
+
+export async function updateHarness(
+  descriptor: HarnessDescriptor
+): Promise<HarnessInstallResult> {
+  return runHarnessCommand(descriptor, "update");
+}
+
+async function runHarnessCommand(
+  descriptor: HarnessDescriptor,
+  action: "install" | "update"
+): Promise<HarnessInstallResult> {
+  const spec = descriptor[action];
+  if (!spec) {
+    throw new Error(
+      `Harness "${descriptor.id}" does not provide an ${action} command`
+    );
   }
-  const { command, args } = descriptor.install;
+  const { command, args } = spec;
   try {
     const result = await execFileAsync(command, args, {
       encoding: "utf8",
@@ -35,7 +51,7 @@ export async function installHarness(
     const message =
       error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Failed to install ${descriptor.name}: ${message}`,
+      `Failed to ${action} ${descriptor.name}: ${message}`,
       { cause: error }
     );
   }

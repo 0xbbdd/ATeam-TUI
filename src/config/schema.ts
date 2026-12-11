@@ -96,6 +96,14 @@ export const harnessDescriptorSchema = z
       })
       .strict()
       .optional(),
+    update: z
+      .object({
+        command: z.string().trim().min(1),
+        args: z.array(z.string()).default([]),
+        description: z.string().trim().min(1)
+      })
+      .strict()
+      .optional(),
     capabilities: z
       .object({
         sessionLoad: z.boolean().optional(),
