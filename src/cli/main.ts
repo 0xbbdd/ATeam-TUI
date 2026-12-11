@@ -61,6 +61,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     .action(async (goal: string, options: { json: boolean; permissions?: PermissionMode }) => {
       const parent = program.opts<{ cwd: string; config?: string }>();
       const { config } = loadProjectConfig(parent);
+      assertPlannerHarnessAvailable(config, parent.cwd);
       const runtime = createRuntime({
         cwd: parent.cwd,
         config,
@@ -94,6 +95,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     .action(async (options: { permissions?: PermissionMode }) => {
       const parent = program.opts<{ cwd: string; config?: string }>();
       const { config } = loadProjectConfig(parent);
+      assertPlannerHarnessAvailable(config, parent.cwd);
       const mode =
         options.permissions ?? permissionModeFromConfig(config.permissions);
 
@@ -184,6 +186,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     .action(async () => {
       const parent = program.opts<{ cwd: string; config?: string }>();
       const { config } = loadProjectConfig(parent);
+      assertPlannerHarnessAvailable(config, parent.cwd);
       const broker = new AcpPermissionBroker();
       const runtime = createRuntime({
         cwd: parent.cwd,
@@ -285,6 +288,32 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     });
 
   await program.parseAsync(argv);
+}
+
+function assertPlannerHarnessAvailable(config: TeamConfig, cwd: string): void {
+  const harnesses = mergeHarnesses(config.harnesses);
+  const planner = harnesses.find(
+    (harness) => harness.id === config.planner.harness
+  );
+  if (!planner) {
+    throw new Error(
+      `Planner harness "${config.planner.harness}" is not configured.`
+    );
+  }
+  const health = checkHarness({
+    ...planner,
+    env: planner.env ? { ...planner.env } : undefined
+  });
+  if (health.installed) return;
+  const available = harnesses
+    .map((harness) => ({ harness, health: checkHarness(harness) }))
+    .filter((entry) => entry.health.installed)
+    .map((entry) => entry.harness.id);
+  throw new Error(
+    `Planner harness "${planner.id}" is not installed (${planner.command}). ` +
+      `Run "ateam agent doctor", install the adapter, or edit ${join(cwd, ".ateam", "team.yaml")}. ` +
+      `Installed harnesses: ${available.length > 0 ? available.join(", ") : "none"}.`
+  );
 }
 
 function loadProjectConfig(parent: { cwd: string; config?: string }): {
