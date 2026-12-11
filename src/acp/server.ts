@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
+import * as v2 from "@agentclientprotocol/sdk/experimental/v2";
 import type { OrchestratorEvent, RunStatus, TaskStatus } from "../protocol/events.js";
 import type { AcpPermissionBroker } from "./permission-broker.js";
+import { createAcpV2App } from "./v2-server.js";
 
 export interface AcpRunInput {
   runId: string;
@@ -62,7 +64,7 @@ export class ATeamAcpAgent {
       },
       agentInfo: {
         name: "ATeam CLI",
-        version: "0.1.0"
+        version: "0.2.0"
       }
     };
   }
@@ -406,6 +408,22 @@ export async function serveAcp(
   } finally {
     agent.cancelAll();
   }
+}
+
+export async function serveAcpDual(
+  service: AcpRunService,
+  permissions?: AcpPermissionBroker,
+  allowedRoot?: string
+): Promise<void> {
+  const input = Writable.toWeb(process.stdout);
+  const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
+  const stream = acp.ndJsonStream(input, output);
+  const router = v2
+    .agentProtocolRouter()
+    .withV1(createAcpApp(service, permissions, allowedRoot))
+    .withV2(createAcpV2App(service, allowedRoot, permissions));
+  const connection = router.connect(stream);
+  await connection.closed;
 }
 
 function promptText(blocks: acp.ContentBlock[]): string {

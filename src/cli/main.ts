@@ -4,7 +4,7 @@ import readline from "node:readline/promises";
 import { Command } from "commander";
 import YAML from "yaml";
 import { AcpPermissionBroker } from "../acp/permission-broker.js";
-import { serveAcp } from "../acp/server.js";
+import { serveAcpDual } from "../acp/server.js";
 import { builtinHarnesses, checkHarness, mergeHarnesses } from "../adapters/index.js";
 import {
   initProject,
@@ -14,6 +14,7 @@ import type { TeamConfig } from "../config/schema.js";
 import { Orchestrator } from "../orchestrator/orchestrator.js";
 import { SqliteRunStore } from "../storage/store.js";
 import { NoopEventSink, createRuntime } from "../runtime.js";
+import { createTuiStore, runTui } from "../tui/index.js";
 import { ConsoleEventSink } from "./events.js";
 import {
   createPermissionHandler,
@@ -22,7 +23,7 @@ import {
   type PermissionMode
 } from "./permissions.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
   const program = new Command();
@@ -93,6 +94,67 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     .action(async (options: { permissions?: PermissionMode }) => {
       const parent = program.opts<{ cwd: string; config?: string }>();
       const { config } = loadProjectConfig(parent);
+      const mode =
+        options.permissions ?? permissionModeFromConfig(config.permissions);
+
+      if (process.stdin.isTTY && process.stdout.isTTY) {
+        const configuredHarnesses = mergeHarnesses(config.harnesses);
+        const planner = configuredHarnesses.find(
+          (harness) => harness.id === config.planner.harness
+        );
+        const store = createTuiStore({
+          cwd: parent.cwd,
+          plannerHarness: config.planner.harness,
+          protocolVersion: planner?.protocol ?? "acp-v1"
+        });
+        const runtime = createRuntime({
+          cwd: parent.cwd,
+          config,
+          events: store.events,
+          permissionHandler: createPermissionHandler(mode, {
+            cwd: parent.cwd,
+            config: config.permissions,
+            ask: async (request) => store.permissionHandler(request)
+          })
+        });
+        let closed = false;
+        let activeRun: Promise<unknown> | undefined;
+        const close = async (): Promise<void> => {
+          if (closed) return;
+          closed = true;
+          if (activeRun) {
+            let timer: NodeJS.Timeout | undefined;
+            await Promise.race([
+              activeRun.catch(() => undefined),
+              new Promise<void>((resolvePromise) => {
+                timer = setTimeout(resolvePromise, 5_000);
+              })
+            ]);
+            if (timer) clearTimeout(timer);
+          }
+          await runtime.close();
+        };
+        try {
+          await runTui({
+            store,
+            cwd: parent.cwd,
+            runGoal: async (goal, signal) => {
+              const run = runtime.orchestrator.run(goal, parent.cwd, { signal });
+              activeRun = run;
+              try {
+                return await run;
+              } finally {
+                if (activeRun === run) activeRun = undefined;
+              }
+            },
+            close
+          });
+        } finally {
+          await close();
+        }
+        return;
+      }
+
       const rl = readline.createInterface({
         input: process.stdin,
         output: process.stdout,
@@ -102,14 +164,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         cwd: parent.cwd,
         config,
         events: new ConsoleEventSink(console),
-        permissionHandler: createPermissionHandler(
-          options.permissions ?? permissionModeFromConfig(config.permissions),
-          {
-            cwd: parent.cwd,
-            config: config.permissions,
-            ask: (request) => promptForPermission(request, rl)
-          }
-        )
+        permissionHandler: createPermissionHandler(mode, {
+          cwd: parent.cwd,
+          config: config.permissions,
+          ask: (request) => promptForPermission(request, rl)
+        })
       });
       try {
         await chatLoop(runtime.orchestrator, parent.cwd, rl);
@@ -133,7 +192,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         permissionHandler: broker.handler
       });
       try {
-        await serveAcp(runtime.orchestrator, broker, parent.cwd);
+        await serveAcpDual(runtime.orchestrator, broker, parent.cwd);
       } finally {
         await runtime.close();
       }
@@ -148,7 +207,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       const { config } = loadProjectConfig(parent);
       for (const harness of mergeHarnesses(config.harnesses)) {
         process.stdout.write(
-          `${harness.id.padEnd(10)} ${harness.name.padEnd(22)} ${harness.command} ${harness.args.join(" ")}\n`
+          `${harness.id.padEnd(10)} ${harness.name.padEnd(22)} ${harness.protocol.padEnd(7)} ${harness.command} ${harness.args.join(" ")}\n`
         );
       }
     });

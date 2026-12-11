@@ -2,3 +2,5 @@ packages:
   - .
 allowBuilds:
   esbuild: true
+minimumReleaseAgeExclude:
+  - '@agentclientprotocol/sdk@2.14.0'

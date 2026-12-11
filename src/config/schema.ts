@@ -85,7 +85,7 @@ export const harnessDescriptorSchema = z
     args: z.array(z.string()).default([]),
     env: z.record(z.string(), z.string()).default({}),
     roles: z.array(harnessRoleSchema).min(1),
-    protocol: z.literal("acp-v1").default("acp-v1"),
+    protocol: z.enum(["acp-v1", "acp-v2"]).default("acp-v1"),
     description: z.string().trim().min(1).optional(),
     requiresLogin: z.boolean().optional(),
     capabilities: z

@@ -1,5 +1,6 @@
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { AcpHarness } from "./acp/client-harness.js";
+import { AcpV2Harness } from "./acp/v2-harness.js";
 import type { AcpPermissionHandler } from "./acp/permission.js";
 import type { HarnessDescriptor } from "./adapters/types.js";
 import { getBuiltinHarness, mergeHarnesses } from "./adapters/registry.js";
@@ -66,7 +67,9 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
       if (options.permissionHandler !== undefined) {
         harnessOptions.onPermission = options.permissionHandler;
       }
-      return new AcpHarness(descriptor, harnessOptions);
+      return descriptor.protocol === "acp-v2"
+        ? new AcpV2Harness(descriptor, harnessOptions)
+        : new AcpHarness(descriptor, harnessOptions);
     }
   };
 

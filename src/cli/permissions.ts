@@ -3,7 +3,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import readline from "node:readline/promises";
 import type {
   AcpPermissionHandler,
-  AcpPermissionRequest
+  AcpPermissionRequest,
+  PermissionDecision
 } from "../acp/permission.js";
 import type { PermissionsConfig } from "../config/schema.js";
 
@@ -12,7 +13,7 @@ export type PermissionMode = "ask" | "allow" | "deny" | "safe";
 export interface PermissionOptions {
   cwd: string;
   config?: PermissionsConfig;
-  ask?: (request: AcpPermissionRequest) => Promise<string>;
+  ask?: (request: AcpPermissionRequest) => Promise<PermissionDecision>;
 }
 
 export function createPermissionHandler(

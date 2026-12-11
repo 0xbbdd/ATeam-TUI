@@ -26,15 +26,17 @@ User / ACP frontend
 
 ATeam is a bidirectional ACP application:
 
-- **ACP Agent upward**: `ateam acp` exposes a planner session to Zed or another ACP client.
-- **ACP Client downward**: ATeam launches and manages coding-agent harnesses over stdio.
+- **ACP Agent upward**: `ateam acp` negotiates ACP v1 or ACP v2 and exposes a planner session to Zed or another ACP client.
+- **ACP Client downward**: ATeam launches and manages ACP v1 or ACP v2 coding-agent harnesses over stdio.
 - **Worker isolation**: workers cannot talk to the user directly; all results return to the
   planner through the orchestrator.
 
 ## Features
 
 - Planner / worker / reviewer role orchestration
-- ACP v1 over stdio using the official TypeScript SDK
+- Dual ACP v1/v2 upstream negotiation over stdio
+- ACP v1 and ACP v2 downstream harness support
+- Codex-inspired Ink TUI with streaming task and worker panels
 - Built-in harness presets for Claude Agent, Codex, Gemini CLI, OpenCode and GitHub Copilot CLI
 - Custom harness descriptors in `.ateam/team.yaml`
 - Validated task DAGs with dependency-aware concurrency
@@ -230,7 +232,7 @@ store. Do not commit secrets to `team.yaml`.
 | `ateam init` | Create `.ateam/team.yaml`, prompt templates and state directories |
 | `ateam run <goal>` | Run one planner-worker-reviewer turn |
 | `ateam chat` | Interactive planner-only conversation |
-| `ateam acp` | Serve ATeam as an ACP v1 Agent over stdio |
+| `ateam acp` | Serve ATeam as a dual ACP v1/v2 Agent over stdio |
 | `ateam agent list` | List built-in and configured harnesses |
 | `ateam agent doctor [id]` | Check configured harness executable availability |
 | `ateam team show` | Print the resolved configuration |
@@ -250,6 +252,37 @@ ateam run --json --permissions safe "goal"
 ```
 
 `--json` emits orchestration events as JSON lines followed by the final result object.
+
+## TUI
+
+When `ateam chat` runs in a real TTY, it launches the Ink-based TUI instead of the fallback
+readline prompt. The TUI is inspired by Codex CLI's approach:
+
+- header with cwd, planner harness, selected ACP protocol and run state
+- streaming conversation transcript with PgUp/PgDn scrolling
+- planner task checklist and worker status panel
+- live worker output and permission modal
+- multiline composer with slash-command discovery
+- `Enter` send, `Ctrl+J` newline, `Ctrl+C` cancel/quit
+- `/new`, `/status`, `/workers`, `/help`, `/quit`
+
+Permission requests are rendered as modal choices. In `safe`, `allow` or `deny` mode the modal
+is bypassed according to the configured policy. Non-TTY environments automatically use the
+readline fallback, which keeps CI and piped automation stable.
+
+## ACP versions
+
+ATeam serves both protocol versions from the same `ateam acp` process through the official
+protocol router:
+
+- clients requesting ACP v2 negotiate v2 and receive v2 prompt/state semantics;
+- clients requesting ACP v1 continue to use the stable v1 lifecycle;
+- custom downstream harnesses select their protocol with `protocol: acp-v1` or
+  `protocol: acp-v2`.
+
+ACP v2 prompts are acknowledged immediately with a `messageId`; foreground completion is
+reported through `state_update: idle`. ATeam handles this difference internally so the
+orchestrator keeps the same planner/worker contract for both protocol versions.
 
 ## Team protocol
 
@@ -335,7 +368,7 @@ require a real model account.
 
 ## Current limitations
 
-- ACP v1 is supported; ACP v2 remains experimental.
+- ACP v2 is a Preview protocol; ATeam pins the SDK version because v2 wire/API details may still change.
 - One active prompt turn per upstream ACP connection.
 - Worker-to-worker direct communication is intentionally unsupported.
 - Nested delegation is represented in configuration but capped at one level in the current

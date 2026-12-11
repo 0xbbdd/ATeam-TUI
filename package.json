@@ -1,6 +1,6 @@
 {
   "name": "@0xbbdd/ateam-cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Agent team orchestration CLI over the Agent Client Protocol (ACP)",
   "type": "module",
   "bin": {
@@ -33,11 +33,14 @@
   },
   "keywords": [
     "acp",
+    "acp-v2",
     "agent",
     "cli",
     "orchestration",
     "planner",
-    "worker"
+    "worker",
+    "tui",
+    "ink"
   ],
   "license": "MIT",
   "repository": {
@@ -51,11 +54,15 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.14.0",
     "commander": "^14.0.2",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
     "yaml": "^2.8.2",
     "zod": "^4.2.1"
   },
   "devDependencies": {
     "@types/node": "^24.10.4",
+    "@types/react": "^19.3.3",
+    "ink-testing-library": "^4.0.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "vitest": "^4.0.16"

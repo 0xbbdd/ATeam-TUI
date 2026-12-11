@@ -9,31 +9,69 @@ harness integration boundary.
 
 ### Upstream: ATeam as ACP Agent
 
-`ateam acp --stdio` (or `ateam acp` through the CLI) implements the ACP Agent baseline:
+`ateam acp` uses the SDK protocol router to serve ACP v1 and ACP v2 on the same stdio
+connection.
+
+The v1 agent implements:
 
 - `initialize`
-- `authenticate`
 - `session/new`
 - `session/prompt`
-- `session/cancel` notification
-- `session/update` notifications
-- `session/request_permission` requests when bridging worker approval
+- `session/cancel`
+- `session/update`
+- permission bridging through `session/request_permission`
 
-The root session is the planner. Worker sessions are announced with `subagent_update` only when
-the upstream client advertises `clientCapabilities.subagents`.
+The v2 agent implements:
+
+- `initialize` with `capabilities.session = {}`
+- `session/new`, `session/list`, `session/resume`, `session/close`
+- prompt acknowledgement with `messageId`
+- `state_update` running/idle lifecycle
+- `plan_update` and v2 subagent updates
+- idempotency-key deduplication
+- permission bridging
+
+The root session is the planner. Worker sessions are announced as child sessions. In v1 this is
+conditional on the client's `subagents` capability; in v2 child sessions are part of the
+baseline protocol.
 
 ### Downstream: ATeam as ACP Client
 
-Each role execution creates a harness process and an ACP session:
+Each role execution creates a harness process and an ACP session. The harness descriptor selects
+the protocol:
+
+- `acp-v1`: stable request/response prompt lifecycle.
+- `acp-v2`: immediate prompt acknowledgement plus `state_update: idle` completion.
+
+Both clients:
 
 1. Spawn the adapter command with stdio pipes.
-2. Send `initialize` with ACP v1.
-3. Send `session/new` with an absolute working directory.
-4. Send `session/prompt`.
-5. Route `session/update` text and tool updates to the orchestrator.
-6. Forward `session/cancel` on timeout or user cancellation.
-7. Bridge `session/request_permission` through the permission policy.
-8. Close the child process and reclaim file descriptors.
+2. Negotiate the configured protocol version.
+3. Create a session with an absolute working directory.
+4. Submit the prompt and apply idempotency where supported by the version.
+5. Route text and tool updates to the orchestrator.
+6. Forward cancellation.
+7. Bridge permission requests.
+8. Close the child process group and reclaim file descriptors.
+
+## TUI
+
+`ateam chat` uses an Ink/React TUI when both stdin and stdout are TTYs. The TUI subscribes to
+the same orchestrator event stream used by the CLI and ACP server, so it does not depend on
+model-specific output formats.
+
+The screen is divided into:
+
+- header: cwd, planner harness, protocol, run status
+- transcript: user, planner, worker and review events
+- task graph: planner DAG status
+- worker panel: role, status and recent output
+- permission modal: Allow/Deny choices
+- composer: multiline input and slash commands
+
+The permission handler is a UI bridge: the TUI resolves the pending ACP permission promise only
+after the user selects an option. Ctrl+C aborts the active `AbortController`, which propagates
+through the scheduler and downstream harness sessions.
 
 ## Orchestrator
 

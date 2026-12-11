@@ -7,7 +7,7 @@ export interface HarnessDescriptor {
   args: string[];
   env?: Record<string, string> | undefined;
   roles: AgentRole[];
-  protocol: "acp-v1";
+  protocol: "acp-v1" | "acp-v2";
   description?: string | undefined;
   requiresLogin?: boolean | undefined;
   capabilities?: {
