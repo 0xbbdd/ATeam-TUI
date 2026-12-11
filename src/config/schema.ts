@@ -10,6 +10,8 @@ export const harnessSchema = z.string().trim().min(1, "harness must not be empty
 export const agentBindingSchema = z
   .object({
     harness: harnessSchema,
+    model: z.string().trim().min(1, "model must not be empty").optional(),
+    modelConfigId: z.string().trim().min(1).optional(),
     prompt: z.string().trim().min(1, "prompt must not be empty").optional()
   })
   .strict();

@@ -1,6 +1,6 @@
 # Implementation Status
 
-## Completed in 0.5.0
+## Completed in 0.6.0
 
 | Area | Status | Notes |
 |---|---:|---|

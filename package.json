@@ -1,6 +1,6 @@
 {
   "name": "@0xbbdd/ateam-tui",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "ATeam-TUI unified planner-worker agent workbench over ACP",
   "type": "module",
   "bin": {

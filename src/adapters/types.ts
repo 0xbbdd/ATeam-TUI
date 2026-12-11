@@ -38,6 +38,8 @@ export interface HarnessLaunchOptions {
 export interface HarnessPromptOptions {
   cwd: string;
   prompt: string;
+  model?: string;
+  modelConfigId?: string;
   sessionId?: string;
   signal?: AbortSignal;
   onText?: (text: string) => void;

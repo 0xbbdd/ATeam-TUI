@@ -332,14 +332,26 @@ function tryBuiltin(id: string): HarnessDescriptor | undefined {
 
 function normalizeBinding(binding: {
   harness: string;
+  model?: string | undefined;
+  modelConfigId?: string | undefined;
   prompt?: string | undefined;
-}): { harness: string; prompt?: string } {
-  const normalized: { harness: string; prompt?: string } = {
-    harness: binding.harness
-  };
-  if (binding.prompt !== undefined) {
-    normalized.prompt = binding.prompt;
+}): {
+  harness: string;
+  model?: string;
+  modelConfigId?: string;
+  prompt?: string;
+} {
+  const normalized: {
+    harness: string;
+    model?: string;
+    modelConfigId?: string;
+    prompt?: string;
+  } = { harness: binding.harness };
+  if (binding.model !== undefined) normalized.model = binding.model;
+  if (binding.modelConfigId !== undefined) {
+    normalized.modelConfigId = binding.modelConfigId;
   }
+  if (binding.prompt !== undefined) normalized.prompt = binding.prompt;
   return normalized;
 }
 

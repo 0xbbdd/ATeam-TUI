@@ -28,6 +28,8 @@ export interface HarnessProvider {
 
 export interface RoleBinding {
   harness: string;
+  model?: string;
+  modelConfigId?: string;
   prompt?: string;
 }
 
@@ -192,6 +194,7 @@ export class HarnessPlanner implements Planner {
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
         signal
       };
+      applyModelBinding(options, binding);
       const result = await harness.prompt(options);
       return result.text;
     } finally {
@@ -254,6 +257,7 @@ export class HarnessTaskExecutor implements TaskExecutor {
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
         signal: context.signal
       };
+      applyModelBinding(options, binding);
       if (onProgress) {
         options.onText = onProgress;
       }
@@ -311,11 +315,13 @@ export class HarnessReviewer implements Reviewer {
     ].join("\n");
 
     try {
-      const output = await harness.prompt({
+      const reviewOptions: HarnessPromptOptions = {
         cwd: context.cwd,
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
         signal: context.signal
-      });
+      };
+      applyModelBinding(reviewOptions, binding);
+      const output = await harness.prompt(reviewOptions);
       return parseWithSchema(output.text, reviewResultSchema);
     } finally {
       await harness.close();
@@ -363,4 +369,14 @@ function summarizeResults(results: TaskResult[]): string {
   return results
     .map((result) => `${result.taskId}: ${result.status} - ${result.summary}`)
     .join("\n");
+}
+
+function applyModelBinding(
+  options: HarnessPromptOptions,
+  binding: RoleBinding
+): void {
+  if (binding.model !== undefined) options.model = binding.model;
+  if (binding.modelConfigId !== undefined) {
+    options.modelConfigId = binding.modelConfigId;
+  }
 }

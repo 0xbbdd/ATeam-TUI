@@ -203,7 +203,7 @@ export class AcpHarness implements Harness {
     this.#clientInfo = options.clientInfo ?? {
       name: "ateam-cli",
       title: "ATeam CLI",
-      version: "0.5.0"
+      version: "0.6.0"
     };
   }
 
@@ -275,6 +275,25 @@ export class AcpHarness implements Harness {
       const timeoutMs = promptOptions.timeoutMs ?? this.#requestTimeoutMs;
       let timedOut = false;
       const context = this.#requireContext();
+      if (options.model !== undefined) {
+        await this.#withTimeout(
+          (signal) =>
+            context.request(
+              acp.methods.agent.session.setConfigOption,
+              {
+                sessionId,
+                configId: options.modelConfigId ?? "model",
+                value: options.model as string
+              },
+              {
+                cancellationSignal: signal,
+                stopWaitingOnCancel: true
+              }
+            ),
+          timeoutMs,
+          `session/set_config_option for ${this.descriptor.id}`
+        );
+      }
       const request = this.#withTimeout(
         (signal) =>
           context.request(

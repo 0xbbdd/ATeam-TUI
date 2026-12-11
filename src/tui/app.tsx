@@ -107,7 +107,9 @@ const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
 
 const CONFIG_FIELDS: ReadonlyArray<{ key: ConfigField; label: string }> = [
   { key: "plannerHarness", label: "Planner harness" },
+  { key: "plannerModel", label: "Planner model" },
   { key: "workerHarness", label: "Worker harness" },
+  { key: "workerModel", label: "Worker model" },
   { key: "permissionPolicy", label: "Permission policy" },
   { key: "maxConcurrency", label: "Max concurrency" }
 ];
@@ -148,6 +150,10 @@ export function ATeamApp({
     useState<InstallState>(EMPTY_INSTALL_STATE);
   const [selectedAgentIndex, setSelectedAgentIndex] = useState(0);
   const [configDirty, setConfigDirty] = useState(false);
+  const [editingModelField, setEditingModelField] = useState<
+    "plannerModel" | "workerModel" | null
+  >(null);
+  const [modelDraft, setModelDraft] = useState("");
   const [composer, setComposer] = useState<ComposerState>(EMPTY_COMPOSER);
   const [scrollOffset, setScrollOffset] = useState(0);
   const composerRef = useRef(composer);
@@ -539,10 +545,47 @@ export function ATeamApp({
       return;
     }
 
+    if (activeTab === "config" && editingModelField) {
+      if (key.return) {
+        setManagement((current) => ({
+          ...current,
+          [editingModelField]: modelDraft.trim()
+        }));
+        setConfigDirty(true);
+        setSaveState(EMPTY_SAVE_STATE);
+        setEditingModelField(null);
+        return;
+      }
+      if (key.escape) {
+        setEditingModelField(null);
+        setModelDraft("");
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setModelDraft((current) =>
+          key.backspace ? current.slice(0, -1) : ""
+        );
+        return;
+      }
+      if (input.length > 0 && !key.ctrl && !key.meta) {
+        setModelDraft((current) => `${current}${input}`);
+        return;
+      }
+      return;
+    }
+
     if (activeTab === "config") {
       if (key.ctrl && input.toLowerCase() === "s") {
         void saveConfig();
         return;
+      }
+      if (key.return) {
+        const field = CONFIG_FIELDS[selectedConfigField]?.key;
+        if (field === "plannerModel" || field === "workerModel") {
+          setEditingModelField(field);
+          setModelDraft(management[field]);
+          return;
+        }
       }
       if (key.upArrow) {
         setSelectedConfigField((current) =>
@@ -680,6 +723,8 @@ export function ATeamApp({
           hasController={managementController !== undefined}
           registerClick={registerClick}
           onSave={() => void saveConfig()}
+          editingModelField={editingModelField}
+          modelDraft={modelDraft}
         />
       ) : null}
       {activeTab === "agents" ? (
@@ -991,7 +1036,9 @@ function ConfigPage({
   dirty,
   hasController,
   registerClick,
-  onSave
+  onSave,
+  editingModelField,
+  modelDraft
 }: {
   snapshot: TuiManagementSnapshot;
   selectedIndex: number;
@@ -1000,6 +1047,8 @@ function ConfigPage({
   hasController: boolean;
   registerClick: RegisterClick;
   onSave: () => void;
+  editingModelField: "plannerModel" | "workerModel" | null;
+  modelDraft: string;
 }): React.JSX.Element {
   return (
     <Box
@@ -1029,7 +1078,11 @@ function ConfigPage({
             >
               {selected ? "›" : " "} {field.label.padEnd(20)}
               <Text dimColor>◂ </Text>
-              <Text bold>{configValue(snapshot, field.key)}</Text>
+              <Text bold>
+                {field.key === editingModelField
+                  ? `${modelDraft}█`
+                  : configValue(snapshot, field.key)}
+              </Text>
               <Text dimColor> ▸</Text>
             </Text>
           );
@@ -1664,7 +1717,9 @@ function fallbackManagementSnapshot(
   return {
     configPath: "~/.ateam/config.yaml",
     plannerHarness: state.plannerHarness,
+    plannerModel: "",
     workerHarness: "codex",
+    workerModel: "",
     permissionPolicy: "ask",
     maxConcurrency: 4,
     agents: [],
@@ -1677,7 +1732,9 @@ function managementUpdate(
 ): TuiManagementUpdate {
   return {
     plannerHarness: snapshot.plannerHarness,
+    plannerModel: snapshot.plannerModel,
     workerHarness: snapshot.workerHarness,
+    workerModel: snapshot.workerModel,
     permissionPolicy: snapshot.permissionPolicy,
     maxConcurrency: snapshot.maxConcurrency
   };
@@ -1694,6 +1751,9 @@ function adjustManagement(
         ...snapshot,
         plannerHarness: cycleHarness(snapshot, snapshot.plannerHarness, delta)
       };
+    case "plannerModel":
+    case "workerModel":
+      return snapshot;
     case "workerHarness":
       return {
         ...snapshot,
@@ -1746,6 +1806,9 @@ function configValue(
   snapshot: TuiManagementSnapshot,
   field: ConfigField
 ): string {
+  if (field === "plannerModel" || field === "workerModel") {
+    return snapshot[field].trim().length > 0 ? snapshot[field] : "default";
+  }
   return String(snapshot[field]);
 }
 

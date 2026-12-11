@@ -8,13 +8,15 @@ interface FakeSession {
   id: string;
   cwd: string;
   cancelled: boolean;
+  model?: string;
 }
 
 interface FakeTrace {
-  event: "start" | "prompt" | "cancel";
+  event: "start" | "prompt" | "cancel" | "model";
   pid?: number;
   sessionId?: string;
   prompt?: string;
+  model?: string;
 }
 
 function trace(record: FakeTrace): void {
@@ -114,7 +116,7 @@ export function createFakeAcpAgent(): acp.AgentApp {
     agentInfo: {
       name: "fake-acp-agent",
       title: "Fake ACP Agent",
-      version: "0.5.0"
+      version: "0.6.0"
     }
   }));
 
@@ -128,6 +130,16 @@ export function createFakeAcpAgent(): acp.AgentApp {
     return { sessionId };
   });
 
+  app.onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
+    const session = sessions.get(params.sessionId);
+    if (!session) throw acp.RequestError.sessionNotFound(params.sessionId);
+    if (params.configId === "model" && typeof params.value === "string") {
+      session.model = params.value;
+      trace({ event: "model", sessionId: session.id, model: params.value });
+    }
+    return { configOptions: [] };
+  });
+
   app.onRequest(
     acp.methods.agent.session.prompt,
     async ({ params, client }): Promise<acp.PromptResponse> => {
@@ -138,7 +150,12 @@ export function createFakeAcpAgent(): acp.AgentApp {
 
       const prompt = extractPromptText(params.prompt);
       session.cancelled = false;
-      trace({ event: "prompt", sessionId: session.id, prompt });
+      trace({
+        event: "prompt",
+        sessionId: session.id,
+        prompt,
+        ...(session.model === undefined ? {} : { model: session.model })
+      });
 
       await client.notify(acp.methods.client.session.update, {
         sessionId: session.id,

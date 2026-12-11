@@ -81,6 +81,7 @@ describe("AcpV2Harness", () => {
     const result = await harness.prompt({
       cwd: dir,
       prompt: "hello from the ACP v2 integration test",
+      model: "test-model-v2",
       onText: (text) => textChunks.push(text),
       onUpdate: (update) => updates.push(update as acp.SessionUpdate)
     });
@@ -96,6 +97,8 @@ describe("AcpV2Harness", () => {
     ).toBe(true);
 
     const trace = await readFile(traceFile, "utf8");
+    expect(trace).toContain('"event":"model"');
+    expect(trace).toContain('"model":"test-model-v2"');
     expect(trace).toContain('"event":"prompt"');
     expect(trace).toContain('"idempotencyKey"');
 

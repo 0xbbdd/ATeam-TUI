@@ -59,7 +59,9 @@ function managementSnapshot(
   return {
     configPath: "/home/test/.ateam/config.yaml",
     plannerHarness: "agy",
+    plannerModel: "gemini-4-neon-high",
     workerHarness: "codex",
+    workerModel: "gpt-5.2-codex",
     permissionPolicy: "ask",
     maxConcurrency: 4,
     agents: [
@@ -274,6 +276,8 @@ describe("ATeam TUI management workbench", () => {
 
     app.stdin.write("\u001B[B");
     await new Promise((resolve) => setTimeout(resolve, 20));
+    app.stdin.write("\u001B[B");
+    await new Promise((resolve) => setTimeout(resolve, 20));
     app.stdin.write("\u001B[C");
     await waitFor(() => expect(frame(app)).toContain("Unsaved changes"));
 
@@ -281,7 +285,9 @@ describe("ATeam TUI management workbench", () => {
     await waitFor(() => {
       expect(save).toHaveBeenCalledWith({
         plannerHarness: "agy",
+        plannerModel: "gemini-4-neon-high",
         workerHarness: "claude",
+        workerModel: "gpt-5.2-codex",
         permissionPolicy: "ask",
         maxConcurrency: 4
       });
@@ -552,6 +558,45 @@ describe("ATeam TUI management workbench", () => {
       await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
       app.unmount();
     }
+  });
+
+  it("edits the planner and worker default models in Config", async () => {
+    const initial = managementSnapshot({
+      plannerModel: "",
+      workerModel: ""
+    });
+    const { controller, save } = createManagementController(initial);
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam", plannerHarness: "agy" })}
+        managementController={controller}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Configuration"));
+    await moveTab(app, "next", 2);
+    await waitFor(() => expect(frame(app)).toContain("Planner harness"));
+
+    app.stdin.write("\u001B[B");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    app.stdin.write("\r");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    for (const char of "gemini-4-neon-high") {
+      app.stdin.write(char);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    app.stdin.write("\r");
+    await waitFor(() => expect(frame(app)).toContain("gemini-4-neon-high"));
+
+    app.stdin.write("\u0013");
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          plannerModel: "gemini-4-neon-high",
+          workerModel: ""
+        })
+      );
+    });
   });
 
 });

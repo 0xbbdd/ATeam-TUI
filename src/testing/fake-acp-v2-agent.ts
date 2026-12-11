@@ -5,6 +5,7 @@ import { once } from "node:events";
 import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 
 interface FakeSession {
+  model?: string;
   id: string;
   cwd: string;
   cancelled: boolean;
@@ -13,11 +14,12 @@ interface FakeSession {
 }
 
 interface FakeTrace {
-  event: "start" | "prompt" | "cancel";
+  event: "start" | "prompt" | "cancel" | "model";
   pid?: number;
   sessionId?: string;
   prompt?: string;
   idempotencyKey?: string;
+  model?: string;
 }
 
 function trace(record: FakeTrace): void {
@@ -128,7 +130,7 @@ export function createFakeAcpV2Agent(): acp.AgentApp {
     info: {
       name: "fake-acp-v2-agent",
       title: "Fake ACP v2 Agent",
-      version: "0.5.0"
+      version: "0.6.0"
     },
     capabilities: {
       session: {}
@@ -174,6 +176,16 @@ export function createFakeAcpV2Agent(): acp.AgentApp {
     return {};
   });
 
+  app.onRequest(acp.methods.agent.session.setConfigOption, ({ params }) => {
+    const session = sessions.get(params.sessionId);
+    if (!session) throw acp.RequestError.sessionNotFound(params.sessionId);
+    if (params.configId === "model" && typeof params.value === "string") {
+      session.model = params.value;
+      trace({ event: "model", sessionId: session.id, model: params.value });
+    }
+    return { configOptions: [] };
+  });
+
   app.onRequest(acp.methods.agent.session.prompt, ({ params, client }) => {
     const session = sessions.get(params.sessionId);
     if (!session) throw acp.RequestError.sessionNotFound(params.sessionId);
@@ -193,7 +205,8 @@ export function createFakeAcpV2Agent(): acp.AgentApp {
       event: "prompt",
       sessionId: session.id,
       prompt,
-      ...(key ? { idempotencyKey: key } : {})
+      ...(key ? { idempotencyKey: key } : {}),
+      ...(session.model === undefined ? {} : { model: session.model })
     });
     void processPrompt(session, prompt, messageId, client);
     return { messageId };

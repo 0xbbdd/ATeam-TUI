@@ -94,6 +94,7 @@ describe("AcpHarness", () => {
     const result = await harness.prompt({
       cwd: dir,
       prompt: promptText,
+      model: "test-model",
       onText: (text) => textChunks.push(text),
       onUpdate: (update) => updates.push(update),
       onToolUpdate: (update) => toolUpdates.push(update)
@@ -112,12 +113,14 @@ describe("AcpHarness", () => {
       .map((line) => JSON.parse(line) as {
         event: string;
         prompt?: string;
+        model?: string;
         sessionId?: string;
       });
     expect(traceLines).toContainEqual(
       expect.objectContaining({
         event: "prompt",
         prompt: promptText,
+        model: "test-model",
         sessionId: result.sessionId
       })
     );

@@ -96,6 +96,7 @@ ateam --cwd /path/to/project
 |---|---|
 | `[` | Previous tab |
 | `]` | Next tab |
+| `Enter` | Edit the selected model field on Config |
 | `Ctrl+R` | Refresh management data |
 | `Ctrl+C` | Cancel active run or quit |
 | `Esc` / `q` | Quit outside the Chat composer |
@@ -127,9 +128,14 @@ Chat composer:
 Config screen:
 
 - Up/Down selects a field.
-- Left/Right changes the value.
+- Left/Right changes harness, permission and concurrency values.
+- Enter on Planner model or Worker model opens a free-form model editor.
+- Empty model means use the harness default.
 - `Ctrl+S` saves to `~/.ateam/config.yaml`.
 - Changes apply to the next planner run.
+
+Model selection is passed to the harness through ACP `session/set_config_option` using
+`configId: model` by default. Role bindings may override the config ID with `modelConfigId`.
 
 Agents screen:
 
@@ -173,10 +179,12 @@ harnesses: []
 
 planner:
   harness: agy
+  # model: gemini-4-neon-high
 
 workers:
   coder:
     harness: codex
+    # model: gpt-5.2-codex
   researcher:
     harness: codex
 

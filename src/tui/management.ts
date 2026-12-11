@@ -25,7 +25,9 @@ export interface TuiRunSummary {
 export interface TuiManagementSnapshot {
   configPath: string;
   plannerHarness: string;
+  plannerModel: string;
   workerHarness: string;
+  workerModel: string;
   permissionPolicy: TuiPermissionPolicy;
   maxConcurrency: number;
   agents: TuiAgentStatus[];
@@ -34,7 +36,12 @@ export interface TuiManagementSnapshot {
 
 export type TuiManagementUpdate = Pick<
   TuiManagementSnapshot,
-  "plannerHarness" | "workerHarness" | "permissionPolicy" | "maxConcurrency"
+  | "plannerHarness"
+  | "plannerModel"
+  | "workerHarness"
+  | "workerModel"
+  | "permissionPolicy"
+  | "maxConcurrency"
 >;
 
 /**

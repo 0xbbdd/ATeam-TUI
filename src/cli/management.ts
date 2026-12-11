@@ -11,7 +11,7 @@ import {
   readGlobalConfig,
   writeGlobalConfig
 } from "../config/index.js";
-import type { TeamConfig } from "../config/schema.js";
+import type { AgentBinding, TeamConfig } from "../config/schema.js";
 import type { WorkerRole } from "../config/schema.js";
 import { SqliteRunStore } from "../storage/store.js";
 import type {
@@ -88,7 +88,9 @@ export function createManagementController(
     return {
       configPath: options.configPath,
       plannerHarness: config.planner.harness,
+      plannerModel: config.planner.model ?? "",
       workerHarness: config.defaultWorker.harness,
+      workerModel: config.defaultWorker.model ?? "",
       permissionPolicy: toTuiPermissionPolicy(config.permissions.defaultPolicy),
       maxConcurrency: config.orchestration.maxConcurrency,
       agents,
@@ -102,25 +104,37 @@ export function createManagementController(
       const config = readGlobalConfig(options.configPath);
       const next: TeamConfig = {
         ...config,
-        planner: {
-          ...config.planner,
-          harness: update.plannerHarness
-        },
-        defaultWorker: {
-          ...config.defaultWorker,
-          harness: update.workerHarness
-        },
-        reviewer: {
-          ...(config.reviewer ?? { harness: update.workerHarness }),
-          harness: update.workerHarness
-        },
+        planner: withOptionalModel(
+          {
+            ...config.planner,
+            harness: update.plannerHarness
+          },
+          update.plannerModel
+        ),
+        defaultWorker: withOptionalModel(
+          {
+            ...config.defaultWorker,
+            harness: update.workerHarness
+          },
+          update.workerModel
+        ),
+        reviewer: withOptionalModel(
+          {
+            ...(config.reviewer ?? { harness: update.workerHarness }),
+            harness: update.workerHarness
+          },
+          update.workerModel
+        ),
         workers: Object.fromEntries(
           Object.keys(config.workers).map((role) => [
             role,
-            {
-              ...(config.workers[role as WorkerRole] ?? {}),
-              harness: update.workerHarness
-            }
+            withOptionalModel(
+              {
+                ...(config.workers[role as WorkerRole] ?? {}),
+                harness: update.workerHarness
+              },
+              update.workerModel
+            )
           ])
         ) as TeamConfig["workers"],
         orchestration: {
@@ -180,4 +194,10 @@ function fromTuiPermissionPolicy(
   policy: TuiPermissionPolicy
 ): TeamConfig["permissions"]["defaultPolicy"] {
   return policy === "ask" ? "confirm" : policy;
+}
+
+function withOptionalModel(binding: AgentBinding, model: string): AgentBinding {
+  if (model.trim().length > 0) return { ...binding, model };
+  const { model: _model, ...rest } = binding;
+  return rest;
 }

@@ -54,6 +54,24 @@ command.
 
 Custom harnesses can provide an `install` block in `config.yaml`.
 
+## Default models
+
+Each role binding can select a model:
+
+```yaml
+planner:
+  harness: agy
+  model: gemini-4-neon-high
+
+defaultWorker:
+  harness: codex
+  model: gpt-5.2-codex
+```
+
+The model is sent through ACP `session/set_config_option` before each prompt. If the harness does
+not expose a config option named `model`, set `modelConfigId` explicitly or leave `model` empty to
+use the harness default.
+
 ## Health checks
 
 The TUI Agents tab probes configured commands and shows:

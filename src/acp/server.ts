@@ -64,7 +64,7 @@ export class ATeamAcpAgent {
       },
       agentInfo: {
         name: "ATeam CLI",
-        version: "0.5.0"
+        version: "0.6.0"
       }
     };
   }

@@ -90,6 +90,10 @@ Chat runs use the latest saved global config. A new run reads the config, create
 the orchestrator, and closes the runtime when the run finishes. Config edits therefore apply to
 the next run without restarting the TUI.
 
+Planner and worker model defaults are stored on their role bindings. Before sending a prompt, the
+ACP client applies the configured model with `session/set_config_option` (`configId: model` by
+default). This works for both ACP v1 and v2; a custom `modelConfigId` can be set per binding.
+
 ## ACP transport
 
 The ACP layer remains internal and supports both protocol versions:

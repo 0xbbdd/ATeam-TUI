@@ -40,12 +40,16 @@ describe("TUI management controller", () => {
 
     const initial = await controller.refresh();
     expect(initial.plannerHarness).toBe("agy");
+    expect(initial.plannerModel).toBe("");
     expect(initial.workerHarness).toBe("codex");
+    expect(initial.workerModel).toBe("");
     expect(initial.agents.some((agent) => agent.id === "agy")).toBe(true);
 
     const updated = await controller.save({
       plannerHarness: "codex",
+      plannerModel: "gpt-5.2-codex",
       workerHarness: "copilot",
+      workerModel: "gpt-5.2",
       permissionPolicy: "safe",
       maxConcurrency: 2
     });
@@ -56,7 +60,10 @@ describe("TUI management controller", () => {
 
     const config = readGlobalConfig(configPath);
     expect(config.planner.harness).toBe("codex");
+    expect(config.planner.model).toBe("gpt-5.2-codex");
     expect(config.defaultWorker.harness).toBe("copilot");
+    expect(config.defaultWorker.model).toBe("gpt-5.2");
+    expect(config.reviewer?.model).toBe("gpt-5.2");
     expect(config.reviewer?.harness).toBe("copilot");
     expect(config.permissions.defaultPolicy).toBe("safe");
     expect(config.orchestration.maxConcurrency).toBe(2);
