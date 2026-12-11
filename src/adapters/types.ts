@@ -1,0 +1,53 @@
+import type { AgentRole } from "../protocol/team.js";
+
+export interface HarnessDescriptor {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string> | undefined;
+  roles: AgentRole[];
+  protocol: "acp-v1";
+  description?: string | undefined;
+  requiresLogin?: boolean | undefined;
+  capabilities?: {
+    sessionLoad?: boolean | undefined;
+    fsRead?: boolean | undefined;
+    fsWrite?: boolean | undefined;
+    terminal?: boolean | undefined;
+    subagents?: boolean | undefined;
+  } | undefined;
+}
+
+export interface HarnessLaunchOptions {
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  descriptor: HarnessDescriptor;
+}
+
+export interface HarnessPromptOptions {
+  cwd: string;
+  prompt: string;
+  sessionId?: string;
+  signal?: AbortSignal;
+  onText?: (text: string) => void;
+  onUpdate?: (update: unknown) => void;
+}
+
+export interface HarnessPromptResult {
+  text: string;
+  sessionId: string;
+  stopReason: string;
+}
+
+export interface Harness {
+  readonly descriptor: HarnessDescriptor;
+  initialize(): Promise<void>;
+  prompt(options: HarnessPromptOptions): Promise<HarnessPromptResult>;
+  cancel(sessionId: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface HarnessFactory {
+  create(descriptor: HarnessDescriptor, options: HarnessLaunchOptions): Harness;
+}

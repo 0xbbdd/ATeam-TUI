@@ -1,0 +1,554 @@
+import { randomUUID } from "node:crypto";
+import type { EventSink, OrchestratorEvent, RunStatus, TaskStatus } from "../protocol/events.js";
+import type {
+  ReviewResult,
+  TaskResult,
+  TaskSpec,
+  TeamPlan
+} from "../protocol/team.js";
+import { teamPlanSchema } from "../protocol/team.js";
+import type {
+  OrchestratorOptions,
+  Planner,
+  Reviewer,
+  RunContext,
+  RunResult,
+  RunStore,
+  TaskExecutor
+} from "./contracts.js";
+import {
+  TaskScheduler,
+  TaskGraphValidationError,
+  validateTaskGraph
+} from "./scheduler.js";
+import type { TaskSchedulerResult } from "./scheduler.js";
+
+export interface OrchestratorRunOptions {
+  runId?: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * Structural equivalent of the ACP server's AcpRunInput. Keeping this local
+ * avoids making the orchestration core depend on the ACP transport layer.
+ */
+export interface RunGoalInput {
+  runId: string;
+  goal: string;
+  cwd: string;
+  signal: AbortSignal;
+  emit(event: OrchestratorEvent): void | Promise<void>;
+}
+
+export interface RunGoalOutput {
+  status: "completed" | "failed" | "cancelled";
+  summary: string;
+}
+
+const DEFAULT_MAX_CONCURRENCY = 4;
+const DEFAULT_MAX_RETRIES = 2;
+
+/**
+ * Deterministic Planner -> Worker(s) -> Reviewer orchestration core.
+ *
+ * The planner only produces a plan. The scheduler owns DAG execution, and the
+ * executor is only invoked for a task after all of its dependencies succeeded.
+ */
+export class Orchestrator {
+  readonly #planner: Planner;
+  readonly #executor: TaskExecutor;
+  readonly #reviewer: Reviewer | undefined;
+  readonly #events: EventSink;
+  readonly #store: RunStore | undefined;
+  readonly #maxConcurrency: number;
+  readonly #maxRetries: number;
+  readonly #now: () => Date;
+
+  constructor(options: OrchestratorOptions) {
+    const maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+    const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
+      throw new RangeError("maxConcurrency must be a positive integer");
+    }
+    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+      throw new RangeError("maxRetries must be a non-negative integer");
+    }
+
+    this.#planner = options.planner;
+    this.#executor = options.executor;
+    this.#reviewer = options.reviewer;
+    this.#events = options.events;
+    this.#store = options.store;
+    this.#maxConcurrency = maxConcurrency;
+    this.#maxRetries = maxRetries;
+    this.#now = options.now ?? (() => new Date());
+  }
+
+  /**
+   * Run a complete orchestration. `cwd` is the execution workspace passed to
+   * Planner, Worker and Reviewer through RunContext.
+   */
+  async run(
+    goal: string,
+    cwd: string,
+    options: OrchestratorRunOptions = {}
+  ): Promise<RunResult> {
+    const signal = options.signal ?? new AbortController().signal;
+    const runId = options.runId ?? randomUUID();
+    return this.#run(goal, cwd, runId, signal, this.#events);
+  }
+
+  /**
+   * AcpRunService-compatible facade. This allows ATeamAcpAgent to consume the
+   * orchestrator directly while still emitting events through the ACP sink.
+   */
+  async runGoal(input: RunGoalInput): Promise<RunGoalOutput> {
+    const combinedSink: EventSink = {
+      emit: async (event) => {
+        await Promise.all([
+          Promise.resolve(this.#events.emit(event)),
+          Promise.resolve(input.emit(event))
+        ]);
+      }
+    };
+
+    const result = await this.#run(
+      input.goal,
+      input.cwd,
+      input.runId,
+      input.signal,
+      combinedSink
+    );
+    return { status: result.status, summary: result.summary };
+  }
+
+  async #run(
+    goal: string,
+    cwd: string,
+    runId: string,
+    signal: AbortSignal,
+    events: EventSink
+  ): Promise<RunResult> {
+    const context: RunContext = {
+      runId,
+      goal,
+      cwd,
+      signal,
+      emit: async (event) => {
+        await events.emit(event);
+      },
+      now: () => this.#now()
+    };
+
+    let plan: TeamPlan = { version: 1, intent: goal, tasks: [] };
+    let results: TaskResult[] = [];
+    let runStatus: RunResult["status"] = "failed";
+    let summary = "";
+    let failureReported = false;
+
+    try {
+      await this.#store?.createRun(runId, goal, cwd);
+      await context.emit({ type: "run.started", runId, goal });
+      await this.#setRunStatus(context, "planning");
+
+      const planned = await awaitWithAbort(
+        this.#planner.createPlan(goal, context),
+        signal
+      );
+      plan = teamPlanSchema.parse(planned);
+      validateTaskGraph(plan.tasks);
+
+      await this.#store?.savePlan(runId, plan);
+      await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
+      await this.#setRunStatus(context, "executing");
+
+      let scheduled = await this.#schedule(plan, context);
+      results = scheduled.results;
+
+      // A revision is only attempted after the first plan actually produced a
+      // failed/blocked result. A successful first plan is finalized directly.
+      if (scheduled.status === "failed" && this.#planner.revisePlan) {
+        await this.#setRunStatus(context, "planning");
+        const revised = await awaitWithAbort(
+          this.#planner.revisePlan(goal, plan, results, context),
+          signal
+        );
+        plan = teamPlanSchema.parse(revised);
+        validateTaskGraph(plan.tasks);
+        await this.#store?.savePlan(runId, plan);
+        await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
+        await this.#setRunStatus(context, "executing");
+        scheduled = await this.#schedule(plan, context);
+        results = scheduled.results;
+      }
+
+      runStatus =
+        scheduled.status === "cancelled"
+          ? "cancelled"
+          : scheduled.status === "failed"
+            ? "failed"
+            : "completed";
+
+      if (runStatus === "cancelled") {
+        summary = "Run cancelled.";
+      } else {
+        await this.#setRunStatus(context, "integrating");
+        summary = await this.#finalize(plan, results, context);
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        runStatus = "cancelled";
+        summary = "Run cancelled.";
+      } else {
+        runStatus = "failed";
+        summary = `Orchestration failed: ${errorMessage(error)}`;
+        await this.#safeEmit(context, {
+          type: "run.error",
+          runId,
+          message: errorMessage(error)
+        });
+        failureReported = true;
+      }
+    }
+
+    if (runStatus === "failed" && !failureReported) {
+      await this.#safeEmit(context, {
+        type: "run.error",
+        runId,
+        message: summary
+      });
+    }
+
+    await this.#store?.updateRun(runId, runStatus, summary);
+    await context.emit({ type: "run.status", runId, status: runStatus });
+    await context.emit({
+      type: "run.finished",
+      runId,
+      status: runStatus,
+      summary
+    });
+
+    return { runId, status: runStatus, summary, plan, results };
+  }
+
+  async #schedule(
+    plan: TeamPlan,
+    context: RunContext
+  ): Promise<TaskSchedulerResult> {
+    const scheduler = new TaskScheduler({ maxConcurrency: this.#maxConcurrency });
+    const { runId } = context;
+
+    return scheduler.schedule(
+      plan.tasks,
+      (task, taskSignal) =>
+        this.#executeTaskWithRetries(task, context, taskSignal),
+      {
+        signal: context.signal,
+        onTaskStart: async (task) => {
+          await this.#store?.updateTask(runId, task.id, "assigned");
+          await context.emit({
+            type: "task.started",
+            runId,
+            taskId: task.id,
+            role: task.role
+          });
+          await this.#store?.updateTask(runId, task.id, "running");
+          await context.emit({
+            type: "task.status",
+            runId,
+            taskId: task.id,
+            status: "running"
+          });
+        },
+        onTaskProgress: async (task, text) => {
+          await context.emit({
+            type: "task.output",
+            runId,
+            taskId: task.id,
+            text
+          });
+        },
+        onTaskFinish: async (task, result) => {
+          const taskStatus = taskStatusFromResult(result);
+          await this.#store?.saveResult(runId, result);
+          await this.#store?.updateTask(runId, task.id, taskStatus);
+          await context.emit({
+            type: "task.finished",
+            runId,
+            taskId: task.id,
+            result
+          });
+          await context.emit({
+            type: "task.status",
+            runId,
+            taskId: task.id,
+            status: taskStatus
+          });
+        }
+      }
+    );
+  }
+
+  async #executeTaskWithRetries(
+    task: TaskSpec,
+    parentContext: RunContext,
+    taskSignal: AbortSignal
+  ): Promise<TaskResult> {
+    const context: RunContext = {
+      ...parentContext,
+      signal: taskSignal
+    };
+    let lastResult: TaskResult | undefined;
+
+    for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+      if (taskSignal.aborted) {
+        return cancelledTaskResult(task, taskSignal.reason);
+      }
+
+      if (attempt > 0) {
+        await this.#store?.updateTask(parentContext.runId, task.id, "running");
+        await context.emit({
+          type: "task.started",
+          runId: parentContext.runId,
+          taskId: task.id,
+          role: task.role
+        });
+        await context.emit({
+          type: "task.output",
+          runId: parentContext.runId,
+          taskId: task.id,
+          text: `Retry ${attempt}/${this.#maxRetries} for task ${task.id}`
+        });
+      }
+
+      try {
+        const executed = await this.#executor.executeTask(
+          task,
+          context,
+          (text) => {
+            void context.emit({
+              type: "task.output",
+              runId: parentContext.runId,
+              taskId: task.id,
+              text
+            }).catch(() => undefined);
+          }
+        );
+
+        if (taskSignal.aborted) {
+          return cancelledTaskResult(task, taskSignal.reason);
+        }
+
+        let result = normalizeResult(task, executed);
+
+        if (result.status === "done" && this.#reviewer) {
+          await this.#setRunStatus(context, "reviewing");
+          await this.#store?.updateTask(parentContext.runId, task.id, "reviewing");
+          await context.emit({
+            type: "task.status",
+            runId: parentContext.runId,
+            taskId: task.id,
+            status: "reviewing"
+          });
+
+          const review = await this.#review(task, result, context);
+          await this.#store?.saveReview(parentContext.runId, review);
+          await context.emit({
+            type: "review.finished",
+            runId: parentContext.runId,
+            taskId: task.id,
+            approved: review.approved,
+            summary: review.summary
+          });
+
+          if (review.approved) {
+            return result;
+          }
+
+          result = rejectedReviewResult(task, result, review);
+        }
+
+        lastResult = result;
+
+        if (result.status !== "failed") {
+          return result;
+        }
+      } catch (error) {
+        if (taskSignal.aborted) {
+          return cancelledTaskResult(task, taskSignal.reason);
+        }
+        lastResult = failedTaskResult(task, error);
+      }
+
+      if (taskSignal.aborted) {
+        return cancelledTaskResult(task, taskSignal.reason);
+      }
+    }
+
+    return (
+      lastResult ??
+      failedTaskResult(task, new Error("Task failed without producing a result"))
+    );
+  }
+
+  async #review(
+    task: TaskSpec,
+    result: TaskResult,
+    context: RunContext
+  ): Promise<ReviewResult> {
+    if (!this.#reviewer) {
+      throw new Error("Reviewer is not configured");
+    }
+    const review = await awaitWithAbort(
+      this.#reviewer.reviewTask(task, result, context),
+      context.signal
+    );
+    return {
+      ...review,
+      taskId: task.id
+    };
+  }
+
+  async #finalize(
+    plan: TeamPlan,
+    results: TaskResult[],
+    context: RunContext
+  ): Promise<string> {
+    if (!this.#planner.finalize) {
+      return defaultSummary(plan, results);
+    }
+
+    return awaitWithAbort(
+      this.#planner.finalize(context.goal, plan, results, context),
+      context.signal
+    );
+  }
+
+  async #setRunStatus(context: RunContext, status: RunStatus): Promise<void> {
+    await this.#store?.updateRun(context.runId, status);
+    await context.emit({ type: "run.status", runId: context.runId, status });
+  }
+
+  async #safeEmit(context: RunContext, event: OrchestratorEvent): Promise<void> {
+    try {
+      await context.emit(event);
+    } catch {
+      // Error reporting must not mask the original orchestration failure.
+    }
+  }
+}
+
+function taskStatusFromResult(result: TaskResult): TaskStatus {
+  switch (result.status) {
+    case "done":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "blocked":
+      return "blocked";
+    case "cancelled":
+      return "cancelled";
+  }
+}
+
+function normalizeResult(task: TaskSpec, result: TaskResult): TaskResult {
+  return result.taskId === task.id ? result : { ...result, taskId: task.id };
+}
+
+function rejectedReviewResult(
+  task: TaskSpec,
+  result: TaskResult,
+  review: ReviewResult
+): TaskResult {
+  return {
+    ...result,
+    taskId: task.id,
+    status: "failed",
+    summary:
+      review.summary.length > 0
+        ? `Review rejected: ${review.summary}`
+        : "Review rejected",
+    blockers: review.issues.length > 0 ? review.issues : ["Review rejected"]
+  };
+}
+
+function failedTaskResult(task: TaskSpec, error: unknown): TaskResult {
+  const message = errorMessage(error);
+  return {
+    taskId: task.id,
+    status: "failed",
+    summary: `Task execution failed: ${message}`,
+    changedFiles: [],
+    artifacts: [],
+    tests: [],
+    blockers: [message]
+  };
+}
+
+function cancelledTaskResult(task: TaskSpec, reason: unknown): TaskResult {
+  return {
+    taskId: task.id,
+    status: "cancelled",
+    summary:
+      reason instanceof Error && reason.message.length > 0
+        ? reason.message
+        : "Task cancelled",
+    changedFiles: [],
+    artifacts: [],
+    tests: [],
+    blockers: []
+  };
+}
+
+function defaultSummary(plan: TeamPlan, results: TaskResult[]): string {
+  const completed = results.filter((result) => result.status === "done").length;
+  const failed = results.filter((result) => result.status === "failed").length;
+  const blocked = results.filter((result) => result.status === "blocked").length;
+  const cancelled = results.filter((result) => result.status === "cancelled").length;
+
+  const parts = [`${completed}/${plan.tasks.length} task(s) completed`];
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (blocked > 0) parts.push(`${blocked} blocked`);
+  if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+  return `${plan.intent}: ${parts.join(", ")}.`;
+}
+
+async function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    throw abortError(signal.reason);
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (callback: () => void): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      callback();
+    };
+    const onAbort = (): void => finish(() => reject(abortError(signal.reason)));
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error: unknown) => finish(() => reject(error))
+    );
+  });
+}
+
+function abortError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  const error = new Error("Operation cancelled");
+  error.name = "AbortError";
+  return error;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export { TaskGraphValidationError };

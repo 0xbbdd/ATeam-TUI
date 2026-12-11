@@ -1,0 +1,282 @@
+import { join, resolve } from "node:path";
+import { AcpHarness } from "./acp/client-harness.js";
+import type { AcpPermissionHandler } from "./acp/permission.js";
+import type { HarnessDescriptor } from "./adapters/types.js";
+import { getBuiltinHarness, mergeHarnesses } from "./adapters/registry.js";
+import type { TeamConfig } from "./config/schema.js";
+import type {
+  EventSink,
+  OrchestratorEvent
+} from "./protocol/events.js";
+import type { AgentRole, TaskResult, TaskSpec } from "./protocol/team.js";
+import {
+  HarnessPlanner,
+  HarnessReviewer,
+  HarnessTaskExecutor,
+  type AgentRuntimeOptions,
+  type HarnessProvider,
+  type TeamBindings
+} from "./orchestrator/agents.js";
+import { Orchestrator } from "./orchestrator/orchestrator.js";
+import type { RunContext, TaskExecutor } from "./orchestrator/contracts.js";
+import { SqliteRunStore } from "./storage/store.js";
+import { WorkspaceManager } from "./workspace/manager.js";
+
+export interface RuntimeOptions {
+  cwd: string;
+  config: TeamConfig;
+  events: EventSink;
+  permissionHandler?: AcpPermissionHandler;
+  customHarnesses?: HarnessDescriptor[];
+  databasePath?: string;
+}
+
+export interface ATeamRuntime {
+  orchestrator: Orchestrator;
+  store: SqliteRunStore;
+  workspaces: WorkspaceManager;
+  harnesses: readonly HarnessDescriptor[];
+  close(): Promise<void>;
+}
+
+export function createRuntime(options: RuntimeOptions): ATeamRuntime {
+  const cwd = resolve(options.cwd);
+  const harnesses = mergeHarnesses([
+    ...(options.config.harnesses as HarnessDescriptor[]),
+    ...(options.customHarnesses ?? [])
+  ]);
+  const harnessById = new Map(harnesses.map((harness) => [harness.id, harness]));
+  const resolveHarness = (id: string): HarnessDescriptor => {
+    const descriptor = harnessById.get(id) ?? tryBuiltin(id);
+    if (!descriptor) {
+      throw new Error(
+        `Unknown harness "${id}". Available harnesses: ${harnesses.map((h) => h.id).join(", ")}`
+      );
+    }
+    return descriptor;
+  };
+
+  const provider: HarnessProvider = {
+    create(descriptor, harnessCwd) {
+      const harnessOptions: ConstructorParameters<typeof AcpHarness>[1] = {
+        cwd: harnessCwd,
+        descriptor,
+        requestTimeoutMs: options.config.orchestration.taskTimeoutSeconds * 1_000
+      };
+      if (options.permissionHandler !== undefined) {
+        harnessOptions.onPermission = options.permissionHandler;
+      }
+      return new AcpHarness(descriptor, harnessOptions);
+    }
+  };
+
+  const workers: TeamBindings["workers"] = {};
+  for (const [role, binding] of Object.entries(options.config.workers)) {
+    if (binding !== undefined) {
+      workers[role as keyof TeamBindings["workers"]] = normalizeBinding(binding);
+    }
+  }
+  const bindings: TeamBindings = {
+    planner: normalizeBinding(options.config.planner),
+    workers,
+    defaultWorker: normalizeBinding(options.config.defaultWorker)
+  };
+  if (options.config.reviewer !== undefined) {
+    bindings.reviewer = normalizeBinding(options.config.reviewer);
+  }
+
+  validateBinding(bindings.planner, "planner", resolveHarness);
+  for (const [role, binding] of Object.entries(bindings.workers)) {
+    if (binding) validateBinding(binding, role as AgentRole, resolveHarness);
+  }
+  validateBinding(bindings.defaultWorker, "worker", resolveHarness);
+  if (bindings.reviewer) validateBinding(bindings.reviewer, "reviewer", resolveHarness);
+
+  const agentOptions: AgentRuntimeOptions = {
+    provider,
+    bindings,
+    resolveHarness
+  };
+
+  const reviewer = options.config.reviewer
+    ? new HarnessReviewer(agentOptions)
+    : undefined;
+  const baseExecutor = new HarnessTaskExecutor(agentOptions);
+  const workspaces = new WorkspaceManager(cwd, {
+    workspace: options.config.workspace
+  });
+  const workspaceExecutor = new WorkspaceTaskExecutor(
+    baseExecutor,
+    workspaces,
+    options.config.orchestration.taskTimeoutSeconds
+  );
+
+  const databasePath =
+    options.databasePath ?? join(cwd, ".ateam", "state.sqlite");
+  const store = new SqliteRunStore(databasePath);
+
+  const orchestratorOptions: ConstructorParameters<typeof Orchestrator>[0] = {
+    planner: new HarnessPlanner(agentOptions),
+    executor: workspaceExecutor,
+    events: options.events,
+    store,
+    maxConcurrency: options.config.orchestration.maxConcurrency,
+    maxRetries: options.config.orchestration.maxRetries
+  };
+  if (reviewer !== undefined) {
+    orchestratorOptions.reviewer = reviewer;
+  }
+
+  const orchestrator = new Orchestrator(orchestratorOptions);
+
+  return {
+    orchestrator,
+    store,
+    workspaces,
+    harnesses,
+    async close() {
+      await workspaces.cleanup().catch(() => undefined);
+      store.close();
+    }
+  };
+}
+
+export class WorkspaceTaskExecutor implements TaskExecutor {
+  readonly #inner: TaskExecutor;
+  readonly #workspaces: WorkspaceManager;
+  readonly #defaultTimeoutSeconds: number;
+
+  constructor(
+    inner: TaskExecutor,
+    workspaces: WorkspaceManager,
+    defaultTimeoutSeconds = 1_800
+  ) {
+    this.#inner = inner;
+    this.#workspaces = workspaces;
+    this.#defaultTimeoutSeconds = defaultTimeoutSeconds;
+  }
+
+  async executeTask(
+    task: TaskSpec,
+    context: RunContext,
+    onProgress?: (text: string) => void
+  ): Promise<TaskResult> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const onAbort = (): void => controller.abort(context.signal.reason);
+    if (context.signal.aborted) {
+      controller.abort(context.signal.reason);
+    } else {
+      context.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timeoutSeconds = task.timeoutSeconds ?? this.#defaultTimeoutSeconds;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(
+        new Error(`Task ${task.id} timed out after ${timeoutSeconds}s`)
+      );
+    }, timeoutSeconds * 1_000);
+    timer.unref?.();
+
+    let leasePath: string | undefined;
+    try {
+      const lease = await this.#workspaces.acquire(task, {
+        signal: controller.signal
+      });
+      leasePath = lease.path;
+      const scopedContext: RunContext = {
+        ...context,
+        cwd: lease.path,
+        signal: controller.signal
+      };
+      try {
+        const result = await this.#inner.executeTask(
+          task,
+          scopedContext,
+          onProgress
+        );
+        return {
+          ...result,
+          artifacts: [...result.artifacts, `workspace:${lease.path}`]
+        };
+      } finally {
+        await lease.release().catch((error: unknown) => {
+          void context.emit({
+            type: "run.error",
+            runId: context.runId,
+            message: `Workspace cleanup failed for ${task.id}: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          });
+        });
+      }
+    } catch (error) {
+      if (timedOut) {
+        return {
+          taskId: task.id,
+          status: "cancelled",
+          summary: `Task timed out after ${timeoutSeconds}s`,
+          changedFiles: [],
+          artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
+          tests: [],
+          blockers: [`Timed out after ${timeoutSeconds}s`]
+        };
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      context.signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+export class NoopEventSink implements EventSink {
+  emit(_event: OrchestratorEvent): void {}
+}
+
+export class CallbackEventEmitter implements EventSink {
+  readonly #callback: (event: OrchestratorEvent) => void | Promise<void>;
+
+  constructor(callback: (event: OrchestratorEvent) => void | Promise<void>) {
+    this.#callback = callback;
+  }
+
+  emit(event: OrchestratorEvent): void | Promise<void> {
+    return this.#callback(event);
+  }
+}
+
+function tryBuiltin(id: string): HarnessDescriptor | undefined {
+  try {
+    return getBuiltinHarness(id);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeBinding(binding: {
+  harness: string;
+  prompt?: string | undefined;
+}): { harness: string; prompt?: string } {
+  const normalized: { harness: string; prompt?: string } = {
+    harness: binding.harness
+  };
+  if (binding.prompt !== undefined) {
+    normalized.prompt = binding.prompt;
+  }
+  return normalized;
+}
+
+function validateBinding(
+  binding: { harness: string },
+  role: AgentRole,
+  resolveHarness: (id: string) => HarnessDescriptor
+): void {
+  const harness = resolveHarness(binding.harness);
+  if (!harness.roles.includes(role)) {
+    throw new Error(
+      `Harness "${harness.id}" does not declare support for role "${role}"`
+    );
+  }
+}

@@ -1,0 +1,153 @@
+import { z } from "zod";
+
+export const harnessSchema = z.string().trim().min(1, "harness must not be empty");
+
+/**
+ * A harness binding intentionally contains only the fields the orchestrator
+ * needs. It can be mapped directly onto the planner/worker/reviewer bindings
+ * used by the orchestration layer.
+ */
+export const agentBindingSchema = z
+  .object({
+    harness: harnessSchema,
+    prompt: z.string().trim().min(1, "prompt must not be empty").optional()
+  })
+  .strict();
+
+export const plannerConfigSchema = agentBindingSchema;
+export const reviewerConfigSchema = agentBindingSchema;
+export const defaultWorkerConfigSchema = agentBindingSchema;
+
+export const workerRoleSchema = z.enum([
+  "worker",
+  "coder",
+  "researcher",
+  "tester",
+  "writer",
+  "integrator"
+]);
+
+export const workersConfigSchema = z
+  .partialRecord(workerRoleSchema, agentBindingSchema)
+  .refine((workers) => Object.keys(workers).length > 0, {
+    message: "at least one worker role must be configured"
+  });
+
+export const orchestrationConfigSchema = z
+  .object({
+    maxConcurrency: z.number().int().min(1).max(256).default(4),
+    maxRetries: z.number().int().min(0).max(20).default(2),
+    maxNestedDepth: z.number().int().min(0).max(10).default(1),
+    taskTimeoutSeconds: z.number().int().min(1).max(86_400).default(1_800),
+    runBudgetUSD: z.number().finite().positive().optional()
+  })
+  .strict();
+
+export const workspaceModeSchema = z.enum(["readonly", "shared", "isolated"]);
+
+export const workspaceConfigSchema = z
+  .object({
+    mode: workspaceModeSchema.default("isolated"),
+    root: z.string().trim().min(1).optional(),
+    autoMerge: z.boolean().default(false),
+    cleanup: z.boolean().default(false)
+  })
+  .strict();
+
+export const permissionPolicySchema = z.enum(["safe", "confirm", "deny"]);
+
+export const permissionsConfigSchema = z
+  .object({
+    defaultPolicy: permissionPolicySchema.default("confirm"),
+    autoApproveReadOnly: z.boolean().default(true),
+    allowedPaths: z.array(z.string().trim().min(1)).default([]),
+    deniedPaths: z.array(z.string().trim().min(1)).default([])
+  })
+  .strict();
+
+
+export const harnessRoleSchema = z.enum([
+  "planner",
+  "worker",
+  "coder",
+  "researcher",
+  "tester",
+  "writer",
+  "reviewer",
+  "integrator"
+]);
+
+export const harnessDescriptorSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    name: z.string().trim().min(1),
+    command: z.string().trim().min(1),
+    args: z.array(z.string()).default([]),
+    env: z.record(z.string(), z.string()).default({}),
+    roles: z.array(harnessRoleSchema).min(1),
+    protocol: z.literal("acp-v1").default("acp-v1"),
+    description: z.string().trim().min(1).optional(),
+    requiresLogin: z.boolean().optional(),
+    capabilities: z
+      .object({
+        sessionLoad: z.boolean().optional(),
+        fsRead: z.boolean().optional(),
+        fsWrite: z.boolean().optional(),
+        terminal: z.boolean().optional(),
+        subagents: z.boolean().optional()
+      })
+      .strict()
+      .optional()
+  })
+  .strict();
+
+
+const defaultPlanner = { harness: "claude" } as const;
+const defaultWorkers = {
+  coder: { harness: "codex" },
+  researcher: { harness: "gemini" }
+} as const;
+const defaultReviewer = { harness: "claude" } as const;
+const defaultWorker = { harness: "codex" } as const;
+
+export const teamConfigSchema = z
+  .object({
+    version: z.literal(1).default(1),
+    harnesses: z.array(harnessDescriptorSchema).default([]),
+    planner: plannerConfigSchema.default(defaultPlanner),
+    workers: workersConfigSchema.default(defaultWorkers),
+    reviewer: reviewerConfigSchema.optional(),
+    defaultWorker: defaultWorkerConfigSchema.default(defaultWorker),
+    orchestration: orchestrationConfigSchema.default({
+      maxConcurrency: 4,
+      maxRetries: 2,
+      maxNestedDepth: 1,
+      taskTimeoutSeconds: 1_800
+    }),
+    workspace: workspaceConfigSchema.default({
+      mode: "isolated",
+      autoMerge: false,
+      cleanup: false
+    }),
+    permissions: permissionsConfigSchema.default({
+      defaultPolicy: "confirm",
+      autoApproveReadOnly: true,
+      allowedPaths: [],
+      deniedPaths: []
+    })
+  })
+  .strict();
+
+export type HarnessDescriptorConfig = z.infer<typeof harnessDescriptorSchema>;
+export type AgentBinding = z.infer<typeof agentBindingSchema>;
+export type PlannerConfig = z.infer<typeof plannerConfigSchema>;
+export type WorkerRole = z.infer<typeof workerRoleSchema>;
+export type WorkersConfig = z.infer<typeof workersConfigSchema>;
+export type ReviewerConfig = z.infer<typeof reviewerConfigSchema>;
+export type DefaultWorkerConfig = z.infer<typeof defaultWorkerConfigSchema>;
+export type OrchestrationConfig = z.infer<typeof orchestrationConfigSchema>;
+export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
+export type WorkspaceConfig = z.infer<typeof workspaceConfigSchema>;
+export type PermissionPolicy = z.infer<typeof permissionPolicySchema>;
+export type PermissionsConfig = z.infer<typeof permissionsConfigSchema>;
+export type TeamConfig = z.infer<typeof teamConfigSchema>;

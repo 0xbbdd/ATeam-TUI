@@ -1,0 +1,51 @@
+import type { AgentRole, TaskResult, TaskSpec } from "./team.js";
+
+export type RunStatus =
+  | "idle"
+  | "planning"
+  | "awaiting_approval"
+  | "executing"
+  | "reviewing"
+  | "integrating"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type TaskStatus =
+  | "queued"
+  | "assigned"
+  | "running"
+  | "waiting_input"
+  | "blocked"
+  | "reviewing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type OrchestratorEvent =
+  | { type: "run.started"; runId: string; goal: string }
+  | { type: "run.status"; runId: string; status: RunStatus }
+  | { type: "plan.created"; runId: string; tasks: TaskSpec[] }
+  | { type: "task.status"; runId: string; taskId: string; status: TaskStatus }
+  | { type: "task.started"; runId: string; taskId: string; role: AgentRole }
+  | { type: "task.output"; runId: string; taskId: string; text: string }
+  | { type: "task.finished"; runId: string; taskId: string; result: TaskResult }
+  | { type: "review.finished"; runId: string; taskId: string; approved: boolean; summary: string }
+  | { type: "run.finished"; runId: string; status: RunStatus; summary: string }
+  | { type: "run.error"; runId: string; message: string };
+
+export interface EventSink {
+  emit(event: OrchestratorEvent): void | Promise<void>;
+}
+
+export class CompositeEventSink implements EventSink {
+  readonly #sinks: EventSink[];
+
+  constructor(sinks: EventSink[]) {
+    this.#sinks = sinks;
+  }
+
+  async emit(event: OrchestratorEvent): Promise<void> {
+    await Promise.all(this.#sinks.map((sink) => sink.emit(event)));
+  }
+}

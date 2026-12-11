@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+.ateam/state.sqlite
+.ateam/runs/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
