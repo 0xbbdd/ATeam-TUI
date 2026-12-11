@@ -1,8 +1,9 @@
 # ATeam-TUI
 
-ATeam-TUI is a terminal workbench for a planner-worker agent team. Running `ateam` opens a
-Codex-inspired Ink TUI where you can chat with the planner, edit global configuration, inspect
-agent health, and monitor persisted runs.
+ATeam-TUI is a terminal workbench for a planner-worker agent team. Running `ateam` clears the
+terminal, enters the alternate screen buffer, and opens a full-screen Codex-inspired Ink TUI
+where you can chat with the planner, edit global configuration, install agents, inspect harness
+health, and monitor persisted runs.
 
 ```text
 ateam
@@ -93,15 +94,14 @@ ateam --cwd /path/to/project
 
 | Key | Action |
 |---|---|
-| `Ctrl+1` | Dashboard |
-| `Ctrl+2` | Chat |
-| `Ctrl+3` | Config |
-| `Ctrl+4` | Agents |
-| `Ctrl+5` | Runs |
-| `Tab` / `Shift+Tab` | Cycle tabs |
+| `[` | Previous tab |
+| `]` | Next tab |
 | `Ctrl+R` | Refresh management data |
 | `Ctrl+C` | Cancel active run or quit |
 | `PgUp` / `PgDn` | Scroll transcript |
+
+While typing a Chat prompt, `[` and `]` are inserted as text. They switch tabs when the
+composer is empty or another tab is active.
 
 Chat composer:
 
@@ -126,6 +126,26 @@ Config screen:
 - Left/Right changes the value.
 - `Ctrl+S` saves to `~/.ateam/config.yaml`.
 - Changes apply to the next planner run.
+
+Agents screen:
+
+- `↑/↓` selects an agent.
+- `i` installs the selected agent.
+- `I` installs all missing agents with known install commands.
+- `Ctrl+R` refreshes installation health.
+
+Global npm installation may require a writable global prefix. Installation output and failures are shown on the Agents tab.
+
+The same operations are exposed programmatically through `TuiManagementController`:
+
+```ts
+interface TuiManagementController {
+  refresh(): Promise<TuiManagementSnapshot>;
+  save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot>;
+  installAgent(id: string): Promise<TuiManagementSnapshot>;
+  installAll(): Promise<TuiManagementSnapshot>;
+}
+```
 
 Permission modal:
 

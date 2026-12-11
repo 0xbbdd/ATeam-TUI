@@ -69,7 +69,7 @@ export class ATeamAcpV2Agent {
       info: {
         name: "ateam-cli",
         title: "ATeam CLI",
-        version: "0.3.0"
+        version: "0.4.0"
       },
       capabilities: {
         session: {}

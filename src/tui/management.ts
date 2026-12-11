@@ -8,6 +8,8 @@ export interface TuiAgentStatus {
   protocol: string;
   installed: boolean;
   command: string;
+  installable: boolean;
+  installCommand?: string;
   error?: string;
 }
 
@@ -41,4 +43,6 @@ export type TuiManagementUpdate = Pick<
 export interface TuiManagementController {
   refresh(): Promise<TuiManagementSnapshot>;
   save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot>;
+  installAgent(id: string): Promise<TuiManagementSnapshot>;
+  installAll(): Promise<TuiManagementSnapshot>;
 }

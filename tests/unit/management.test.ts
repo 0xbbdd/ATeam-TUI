@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createManagementController } from "../../src/cli/management.js";
 import {
   ensureGlobalConfig,
@@ -26,9 +26,16 @@ describe("TUI management controller", () => {
     tempDirs.push(home);
     process.env.ATEAM_HOME = home;
     const { configPath } = ensureGlobalConfig();
+    const install = vi.fn(async () => ({
+      id: "agy",
+      command: "agy update",
+      stdout: "",
+      stderr: ""
+    }));
     const controller = createManagementController({
       configPath,
-      databasePath: globalDatabasePath()
+      databasePath: globalDatabasePath(),
+      install
     });
 
     const initial = await controller.refresh();
@@ -53,5 +60,9 @@ describe("TUI management controller", () => {
     expect(config.reviewer?.harness).toBe("copilot");
     expect(config.permissions.defaultPolicy).toBe("safe");
     expect(config.orchestration.maxConcurrency).toBe(2);
+
+    await controller.installAgent("agy");
+    expect(install).toHaveBeenCalledWith(expect.objectContaining({ id: "agy" }));
+    await controller.installAll();
   });
 });

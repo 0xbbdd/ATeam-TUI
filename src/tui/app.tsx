@@ -67,11 +67,17 @@ interface RefreshState {
   message: string;
 }
 
+interface InstallState {
+  status: "idle" | "installing" | "installed" | "error";
+  message: string;
+}
+
 type ConfigField = keyof TuiManagementUpdate;
 
 const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
 const EMPTY_SAVE_STATE: SaveState = { status: "idle", message: "" };
 const EMPTY_REFRESH_STATE: RefreshState = { status: "idle", message: "" };
+const EMPTY_INSTALL_STATE: InstallState = { status: "idle", message: "" };
 
 const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
   { id: "dashboard", label: "Dashboard", short: "Dash" },
@@ -118,6 +124,9 @@ export function ATeamApp({
   const [saveState, setSaveState] = useState<SaveState>(EMPTY_SAVE_STATE);
   const [refreshState, setRefreshState] =
     useState<RefreshState>(EMPTY_REFRESH_STATE);
+  const [installState, setInstallState] =
+    useState<InstallState>(EMPTY_INSTALL_STATE);
+  const [selectedAgentIndex, setSelectedAgentIndex] = useState(0);
   const [configDirty, setConfigDirty] = useState(false);
   const [composer, setComposer] = useState<ComposerState>(EMPTY_COMPOSER);
   const [scrollOffset, setScrollOffset] = useState(0);
@@ -267,6 +276,73 @@ export function ATeamApp({
     }
   }, [management, managementController]);
 
+  const installSelectedAgent = useCallback(async (): Promise<void> => {
+    const agent = management.agents[selectedAgentIndex];
+    if (!managementController) {
+      setInstallState({
+        status: "error",
+        message: "Install failed: management controller is not connected."
+      });
+      return;
+    }
+    if (!agent) return;
+    if (!agent.installable) {
+      setInstallState({
+        status: "error",
+        message: `${agent.id} does not provide an install command.`
+      });
+      return;
+    }
+    setInstallState({
+      status: "installing",
+      message: `Installing ${agent.id}…`
+    });
+    try {
+      const next = await managementController.installAgent(agent.id);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setInstallState({
+        status: "installed",
+        message: `${agent.id} installed.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setInstallState({
+        status: "error",
+        message: `Install failed: ${errorMessage(error)}`
+      });
+    }
+  }, [management.agents, managementController, selectedAgentIndex]);
+
+  const installAllAgents = useCallback(async (): Promise<void> => {
+    if (!managementController) {
+      setInstallState({
+        status: "error",
+        message: "Install failed: management controller is not connected."
+      });
+      return;
+    }
+    setInstallState({
+      status: "installing",
+      message: "Installing missing agents…"
+    });
+    try {
+      const next = await managementController.installAll();
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setInstallState({
+        status: "installed",
+        message: "Agent installation completed."
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setInstallState({
+        status: "error",
+        message: `Install failed: ${errorMessage(error)}`
+      });
+    }
+  }, [managementController]);
+
   usePaste(
     (text) => {
       if (activeTab !== "chat" || state.permissionModal) return;
@@ -318,19 +394,43 @@ export function ATeamApp({
       return;
     }
 
-    const shortcutTab = tabFromShortcut(input, key.ctrl);
-    if (shortcutTab) {
-      switchTab(shortcutTab);
+    const canSwitchWithBracket =
+      activeTab !== "chat" || composerRef.current.draft.length === 0;
+    if (canSwitchWithBracket && input === "[") {
+      switchTab(cycleTab(activeTab, -1));
       return;
     }
-
-    if (key.tab) {
-      switchTab(cycleTab(activeTab, key.shift ? -1 : 1));
+    if (canSwitchWithBracket && input === "]") {
+      switchTab(cycleTab(activeTab, 1));
       return;
     }
 
     if (key.ctrl && input.toLowerCase() === "r") {
       void refreshManagement();
+      return;
+    }
+
+    if (activeTab === "agents") {
+      if (key.upArrow) {
+        setSelectedAgentIndex((current) =>
+          wrapIndex(current - 1, Math.max(1, management.agents.length))
+        );
+        return;
+      }
+      if (key.downArrow) {
+        setSelectedAgentIndex((current) =>
+          wrapIndex(current + 1, Math.max(1, management.agents.length))
+        );
+        return;
+      }
+      if (input === "i" && !key.ctrl && !key.meta) {
+        void installSelectedAgent();
+        return;
+      }
+      if (input === "I" && key.shift) {
+        void installAllAgents();
+        return;
+      }
       return;
     }
 
@@ -433,8 +533,14 @@ export function ATeamApp({
   const statusColor = runStatusColor(state.runStatus);
   const busyLabel = state.busy ? "working" : "ready";
 
+  const terminalHeight = process.stdout.isTTY ? Math.max(1, rows) : undefined;
   return (
-    <Box flexDirection="column" width="100%" paddingX={1}>
+    <Box
+      flexDirection="column"
+      width="100%"
+      {...(terminalHeight === undefined ? {} : { height: terminalHeight })}
+      paddingX={1}
+    >
       <Header
         state={state}
         snapshot={management}
@@ -468,7 +574,11 @@ export function ATeamApp({
         />
       ) : null}
       {activeTab === "agents" ? (
-        <AgentsPage agents={management.agents} />
+        <AgentsPage
+          agents={management.agents}
+          selectedIndex={selectedAgentIndex}
+          installState={installState}
+        />
       ) : null}
       {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
 
@@ -490,6 +600,11 @@ export const TuiApp = ATeamApp;
 
 export async function runTui(options: RunTuiOptions): Promise<void> {
   const { store, cwd, runGoal, close, managementController } = options;
+  const useFullscreen = process.stdout.isTTY === true;
+  if (useFullscreen) {
+    process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[H\u001B[2J\u001B[3J");
+  }
+
   const instance = render(
     <ATeamApp
       store={store}
@@ -499,13 +614,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     />,
     {
       exitOnCtrlC: false,
-      patchConsole: true,
-      // Ctrl+1..5 is only distinguishable from Ctrl+A/C in enhanced-keyboard
-      // terminals, so opt into Ink's guarded Kitty protocol auto-detection.
-      kittyKeyboard: {
-        mode: "auto",
-        flags: ["disambiguateEscapeCodes", "reportAllKeysAsEscapeCodes"]
-      }
+      patchConsole: true
     }
   );
 
@@ -517,6 +626,9 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
       if (close) await close();
     } finally {
       instance.unmount();
+      if (useFullscreen) {
+        process.stdout.write("\u001B[?25h\u001B[?1049l");
+      }
     }
   }
 }
@@ -561,7 +673,7 @@ function Header({
       </Box>
 
       <Box marginTop={1}>
-        {TABS.map((tab, index) => {
+        {TABS.map((tab) => {
           const selected = tab.id === activeTab;
           const label = wide ? tab.label : tab.short;
           return (
@@ -572,7 +684,7 @@ function Header({
                 : { dimColor: true })}
               bold={selected}
             >
-              {` ${index + 1} ${label} `}
+              {` ${label} `}
             </Text>
           );
         })}
@@ -584,7 +696,7 @@ function Header({
           <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
           <Text color="white">{snapshot.workerHarness}</Text>
         </Text>
-        <Text dimColor>Tab / Ctrl+1..5 switch · Ctrl+R refresh</Text>
+        <Text dimColor>[ / ] switch · Ctrl+R refresh</Text>
       </Box>
     </Box>
   );
@@ -642,7 +754,7 @@ function DashboardPage({
                 ? "All configured agents are available."
                 : `${unavailable} harness${unavailable === 1 ? "" : "es"} need attention.`}
           </Text>
-          <Text dimColor>Press 4 to inspect Agents.</Text>
+          <Text dimColor>Press ] to inspect Agents.</Text>
         </Panel>
       </Box>
 
@@ -820,7 +932,15 @@ function ConfigPage({
   );
 }
 
-function AgentsPage({ agents }: { agents: TuiAgentStatus[] }): React.JSX.Element {
+function AgentsPage({
+  agents,
+  selectedIndex,
+  installState
+}: {
+  agents: TuiAgentStatus[];
+  selectedIndex: number;
+  installState: InstallState;
+}): React.JSX.Element {
   const ready = agents.filter((agent) => agent.installed).length;
   return (
     <Box
@@ -841,8 +961,28 @@ function AgentsPage({ agents }: { agents: TuiAgentStatus[] }): React.JSX.Element
       {agents.length === 0 ? (
         <Text dimColor>No harnesses configured.</Text>
       ) : (
-        agents.map((agent) => <AgentRow key={agent.id} agent={agent} />)
+        agents.map((agent, index) => (
+          <AgentRow
+            key={agent.id}
+            agent={agent}
+            selected={index === selectedIndex}
+          />
+        ))
       )}
+      <Text
+        color={
+          installState.status === "error"
+            ? "red"
+            : installState.status === "installed"
+              ? "green"
+              : installState.status === "installing"
+                ? "yellow"
+                : "gray"
+        }
+      >
+        {installState.message ||
+          "↑/↓ select · i install selected · I install missing · Ctrl+R refresh"}
+      </Text>
     </Box>
   );
 }
@@ -886,14 +1026,16 @@ function Footer({
   switch (activeTab) {
     case "chat":
       hint = state.busy
-        ? "Planner is coordinating the team · Ctrl+C cancel · Tab switch"
-        : "Planner ready · Ctrl+J newline · PgUp/PgDn scroll · Tab switch";
+        ? "Planner is coordinating the team · Ctrl+C cancel · [ / ] switch"
+        : "Planner ready · Ctrl+J newline · PgUp/PgDn scroll · [ / ] switch";
       break;
     case "config":
-      hint = "↑/↓ fields · ←/→ values · Ctrl+S save · Tab switch";
+      hint = "↑/↓ fields · ←/→ values · Ctrl+S save · [ / ] switch";
       break;
     default:
-      hint = "Ctrl+R refresh · Ctrl+1..5/Tab switch · Ctrl+C quit";
+      hint = activeTab === "agents"
+        ? "↑/↓ select · i install selected · I install missing · [ / ] switch"
+        : "Ctrl+R refresh · [ / ] switch · Ctrl+C quit";
   }
 
   return (
@@ -937,21 +1079,36 @@ function Panel({
   );
 }
 
-function AgentRow({ agent }: { agent: TuiAgentStatus }): React.JSX.Element {
+function AgentRow({
+  agent,
+  selected
+}: {
+  agent: TuiAgentStatus;
+  selected: boolean;
+}): React.JSX.Element {
   return (
     <Box flexDirection="column" marginTop={1}>
       <Text wrap="truncate-middle">
+        {selected ? <Text color="cyan">› </Text> : "  "}
         <Text color={agent.installed ? "green" : "red"}>
           {agent.installed ? "✓" : "✗"}
         </Text>{" "}
-        <Text bold>{agent.id}</Text>{" "}
+        <Text bold {...(selected ? { color: "cyan" } : {})}>
+          {agent.id}
+        </Text>{" "}
         <Text dimColor>
           {agent.name} · {agent.protocol}
+          {agent.installable ? " · installable" : ""}
         </Text>
       </Text>
       <Text dimColor wrap="truncate-middle">
         {agent.command}
       </Text>
+      {agent.installCommand ? (
+        <Text dimColor wrap="truncate-middle">
+          install: {agent.installCommand}
+        </Text>
+      ) : null}
       {agent.error ? (
         <Text color="red" wrap="truncate-middle">
           {agent.error}
@@ -1379,11 +1536,6 @@ function configValue(
   field: ConfigField
 ): string {
   return String(snapshot[field]);
-}
-
-function tabFromShortcut(input: string, ctrl: boolean): TuiTab | undefined {
-  if (!ctrl || !/^[1-5]$/.test(input)) return undefined;
-  return TABS[Number(input) - 1]?.id;
 }
 
 function cycleTab(current: TuiTab, delta: number): TuiTab {

@@ -42,13 +42,22 @@ The Ink application has five tabs:
 
 Navigation:
 
-- `Ctrl+1..5`
-- `Tab` / `Shift+Tab`
+- `[` previous tab
+- `]` next tab
 - Chat slash commands such as `/config`, `/agents`, `/runs`
 
-The TUI does not read YAML directly. A `TuiManagementController` boundary supplies snapshots and
-persists edits. This keeps Ink screens testable and keeps filesystem/process access in the CLI
-host.
+The TUI enters the terminal alternate screen, clears the previous screen, and renders at the full
+terminal height. Leaving restores the previous terminal contents.
+
+The TUI does not read YAML directly. A `TuiManagementController` boundary supplies snapshots,
+persists edits, probes harness health, and executes agent installation commands. This keeps Ink
+screens testable and keeps filesystem/process access in the CLI host.
+
+The Agents tab supports:
+
+- install/update of the selected agent
+- one-click installation of all missing agents with known install commands
+- command and health diagnostics after installation
 
 ## Chat and orchestration
 

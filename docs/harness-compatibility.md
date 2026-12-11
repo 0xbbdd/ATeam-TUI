@@ -38,6 +38,19 @@ ACP v2 requires:
 - `session/cancel`
 - optional permission bridging
 
+## Installation
+
+The Agents tab can install individual harnesses or all missing harnesses:
+
+- `agy` — `agy update`
+- `claude` — `npm install -g @agentclientprotocol/claude-agent-acp`
+- `codex` — `npm install -g @agentclientprotocol/codex-acp`
+- `gemini` — `npm install -g @google/gemini-cli`
+- `opencode` — `npm install -g opencode-ai`
+- `copilot` — `npm install -g @github/copilot`
+
+Custom harnesses can provide an `install` block in `config.yaml`.
+
 ## Health checks
 
 The TUI Agents tab probes configured commands and shows:

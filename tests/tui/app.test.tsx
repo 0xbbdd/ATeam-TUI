@@ -35,11 +35,6 @@ function frame(instance: ReturnType<typeof render>): string {
   return instance.lastFrame() ?? "";
 }
 
-function ctrlDigit(digit: 1 | 2 | 3 | 4 | 5): string {
-  // Kitty keyboard protocol reports Ctrl+number as a distinct key. Legacy
-  // terminals only provide reliable Tab navigation for these combinations.
-  return `\u001b[${48 + digit};5u`;
-}
 
 function permissionRequest(): AcpPermissionRequest {
   return {
@@ -72,14 +67,18 @@ function managementSnapshot(
         name: "Agy",
         protocol: "ACP v2",
         installed: true,
-        command: "/usr/local/bin/agy"
+        command: "/usr/local/bin/agy",
+        installable: true,
+        installCommand: "agy update"
       },
       {
         id: "codex",
         name: "Codex",
         protocol: "ACP v2",
         installed: true,
-        command: "/usr/local/bin/codex-acp"
+        command: "/usr/local/bin/codex-acp",
+        installable: true,
+        installCommand: "npm install -g @agentclientprotocol/codex-acp"
       },
       {
         id: "claude",
@@ -87,6 +86,8 @@ function managementSnapshot(
         protocol: "ACP v1",
         installed: false,
         command: "claude-agent-acp",
+        installable: true,
+        installCommand: "npm install -g @agentclientprotocol/claude-agent-acp",
         error: "Executable not found on PATH"
       }
     ],
@@ -114,6 +115,8 @@ function createManagementController(
   controller: TuiManagementController;
   refresh: ReturnType<typeof vi.fn>;
   save: ReturnType<typeof vi.fn>;
+  installAgent: ReturnType<typeof vi.fn>;
+  installAll: ReturnType<typeof vi.fn>;
 } {
   let snapshot = initial;
   const refresh = vi.fn(async () => snapshot);
@@ -121,16 +124,49 @@ function createManagementController(
     snapshot = { ...snapshot, ...update };
     return snapshot;
   });
+  const installAgent = vi.fn(async (id: string) => {
+    snapshot = {
+      ...snapshot,
+      agents: snapshot.agents.map((agent) =>
+        agent.id === id ? { ...agent, installed: true, error: undefined } : agent
+      )
+    };
+    return snapshot;
+  });
+  const installAll = vi.fn(async () => {
+    snapshot = {
+      ...snapshot,
+      agents: snapshot.agents.map((agent) => ({
+        ...agent,
+        installed: true,
+        error: undefined
+      }))
+    };
+    return snapshot;
+  });
   return {
-    controller: { refresh, save },
+    controller: { refresh, save, installAgent, installAll },
     refresh,
-    save
+    save,
+    installAgent,
+    installAll
   };
 }
 
 async function switchToChat(app: ReturnType<typeof render>): Promise<void> {
-  app.stdin.write(ctrlDigit(2));
+  app.stdin.write("]");
   await waitFor(() => expect(frame(app)).toContain("Conversation"));
+}
+
+async function moveTab(
+  app: ReturnType<typeof render>,
+  direction: "next" | "previous",
+  count = 1
+): Promise<void> {
+  for (let index = 0; index < count; index += 1) {
+    app.stdin.write(direction === "next" ? "]" : "[");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 describe("ATeam TUI management workbench", () => {
@@ -156,12 +192,12 @@ describe("ATeam TUI management workbench", () => {
 
     const output = frame(app);
     expect(output).toContain("ATeam-TUI");
-    expect(output).toContain("1 Dashboard");
-    expect(output).toContain("2 Chat");
-    expect(output).toContain("3 Config");
-    expect(output).toContain("4 Agents");
-    expect(output).toContain("5 Runs");
-    expect(output).toContain("Tab / Ctrl+1..5 switch");
+    expect(output).toContain("Dashboard");
+    expect(output).toContain("Chat");
+    expect(output).toContain("Config");
+    expect(output).toContain("Agents");
+    expect(output).toContain("Runs");
+    expect(output).toContain("[ / ] switch");
     expect(output).toContain("Ctrl+R refresh");
     expect(output).toContain("Team health");
     expect(output).toContain("2/3 harnesses ready");
@@ -169,7 +205,7 @@ describe("ATeam TUI management workbench", () => {
     expect(output).toContain("Harden the ACP lifecycle");
   });
 
-  it("switches all tabs with Ctrl+1..5, Tab and Chat slash commands", async () => {
+  it("switches all tabs with [ and ] plus Chat slash commands", async () => {
     const { controller } = createManagementController();
     const app = render(
       <ATeamApp
@@ -180,29 +216,31 @@ describe("ATeam TUI management workbench", () => {
     );
     await waitFor(() => expect(frame(app)).toContain("Team health"));
 
-    app.stdin.write(ctrlDigit(2));
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Conversation"));
 
-    app.stdin.write(ctrlDigit(3));
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Planner harness"));
 
-    app.stdin.write(ctrlDigit(4));
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Agent health"));
 
-    app.stdin.write(ctrlDigit(5));
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Run history"));
 
-    app.stdin.write(ctrlDigit(1));
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Team health"));
 
-    app.stdin.write("\t");
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Conversation"));
 
     app.stdin.write("/agents");
     app.stdin.write("\r");
     await waitFor(() => expect(frame(app)).toContain("Agent health"));
 
-    app.stdin.write(ctrlDigit(2));
+    app.stdin.write("[");
+    await waitFor(() => expect(frame(app)).toContain("Planner harness"));
+    app.stdin.write("[");
     await waitFor(() => expect(frame(app)).toContain("Conversation"));
     app.stdin.write("/runs");
     app.stdin.write("\r");
@@ -221,7 +259,7 @@ describe("ATeam TUI management workbench", () => {
     );
     await waitFor(() => expect(frame(app)).toContain("Configuration"));
 
-    app.stdin.write(ctrlDigit(3));
+    await moveTab(app, "next", 2);
     await waitFor(() => expect(frame(app)).toContain("Planner harness"));
 
     app.stdin.write("\u001B[B");
@@ -252,7 +290,7 @@ describe("ATeam TUI management workbench", () => {
     );
     await waitFor(() => expect(frame(app)).toContain("Team health"));
 
-    app.stdin.write(ctrlDigit(4));
+    await moveTab(app, "next", 3);
     await waitFor(() => {
       const output = frame(app);
       expect(output).toContain("Agent health");
@@ -261,7 +299,7 @@ describe("ATeam TUI management workbench", () => {
       expect(output).toContain("Executable not found on PATH");
     });
 
-    app.stdin.write(ctrlDigit(5));
+    await moveTab(app, "next");
     await waitFor(() => {
       const output = frame(app);
       expect(output).toContain("Run history");
@@ -429,4 +467,31 @@ describe("ATeam TUI management workbench", () => {
       expect(frame(app)).toContain("Cancellation requested");
     });
   });
+  it("installs a selected agent and all missing agents from the Agents tab", async () => {
+    const { controller, installAgent, installAll } = createManagementController();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    await moveTab(app, "next", 3);
+    await waitFor(() => expect(frame(app)).toContain("Agent health"));
+
+    app.stdin.write("i");
+    await waitFor(() => {
+      expect(installAgent).toHaveBeenCalledWith("agy");
+      expect(frame(app)).toContain("agy installed.");
+    });
+
+    app.stdin.write("I");
+    await waitFor(() => {
+      expect(installAll).toHaveBeenCalledTimes(1);
+      expect(frame(app)).toContain("Agent installation completed.");
+    });
+  });
+
 });

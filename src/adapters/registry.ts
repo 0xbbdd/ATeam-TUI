@@ -21,6 +21,11 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "Google Antigravity CLI in native ACP mode.",
     requiresLogin: true,
+    install: {
+      command: "agy",
+      args: ["update"],
+      description: "Update the Antigravity CLI"
+    },
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -38,6 +43,11 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "Anthropic Claude via the official claude-agent-acp adapter.",
     requiresLogin: true,
+    install: {
+      command: "npm",
+      args: ["install", "-g", "@agentclientprotocol/claude-agent-acp"],
+      description: "Install the Claude ACP adapter"
+    },
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -55,6 +65,11 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "OpenAI Codex via the codex-acp adapter.",
     requiresLogin: true,
+    install: {
+      command: "npm",
+      args: ["install", "-g", "@agentclientprotocol/codex-acp"],
+      description: "Install the Codex ACP adapter"
+    },
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -72,6 +87,11 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "Google Gemini CLI in native ACP mode.",
     requiresLogin: true,
+    install: {
+      command: "npm",
+      args: ["install", "-g", "@google/gemini-cli"],
+      description: "Install Gemini CLI"
+    },
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -89,6 +109,11 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "OpenCode's native ACP server.",
     requiresLogin: true,
+    install: {
+      command: "npm",
+      args: ["install", "-g", "opencode-ai"],
+      description: "Install OpenCode"
+    },
     capabilities: {
       sessionLoad: true,
       fsRead: true,
@@ -106,6 +131,11 @@ export const builtinHarnesses: readonly HarnessDescriptor[] = [
     protocol: "acp-v1",
     description: "GitHub Copilot CLI ACP server.",
     requiresLogin: true,
+    install: {
+      command: "npm",
+      args: ["install", "-g", "@github/copilot"],
+      description: "Install GitHub Copilot CLI"
+    },
     capabilities: {
       sessionLoad: true,
       fsRead: true,

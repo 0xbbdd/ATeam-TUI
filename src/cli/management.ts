@@ -1,4 +1,10 @@
-import { checkHarness, mergeHarnesses } from "../adapters/index.js";
+import {
+  checkHarness,
+  installHarness,
+  mergeHarnesses,
+  type HarnessInstallResult
+} from "../adapters/index.js";
+import type { HarnessDescriptor } from "../adapters/types.js";
 import {
   globalDatabasePath,
   readGlobalConfig,
@@ -18,12 +24,14 @@ import type {
 export interface ManagementControllerOptions {
   configPath: string;
   databasePath?: string;
+  install?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
 }
 
 export function createManagementController(
   options: ManagementControllerOptions
 ): TuiManagementController {
   const databasePath = options.databasePath ?? globalDatabasePath();
+  const install = options.install ?? installHarness;
 
   const refresh = async (): Promise<TuiManagementSnapshot> => {
     const config = readGlobalConfig(options.configPath);
@@ -36,6 +44,15 @@ export function createManagementController(
         protocol: harness.protocol,
         installed: health.installed,
         command: [harness.command, ...harness.args].join(" "),
+        installable: harness.install !== undefined,
+        ...(harness.install === undefined
+          ? {}
+          : {
+              installCommand: [
+                harness.install.command,
+                ...harness.install.args
+              ].join(" ")
+            }),
         ...(health.error === undefined ? {} : { error: health.error })
       };
     });
@@ -104,6 +121,27 @@ export function createManagementController(
         }
       };
       writeGlobalConfig(next, options.configPath);
+      return refresh();
+    },
+    async installAgent(id: string): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const harness = mergeHarnesses(config.harnesses).find(
+        (candidate) => candidate.id === id
+      );
+      if (!harness) {
+        throw new Error(`Unknown harness: ${id}`);
+      }
+      await install(harness);
+      return refresh();
+    },
+    async installAll(): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const missing = mergeHarnesses(config.harnesses).filter(
+        (harness) => !checkHarness(harness).installed && harness.install !== undefined
+      );
+      for (const harness of missing) {
+        await install(harness);
+      }
       return refresh();
     }
   };

@@ -10,6 +10,11 @@ export interface HarnessDescriptor {
   protocol: "acp-v1" | "acp-v2";
   description?: string | undefined;
   requiresLogin?: boolean | undefined;
+  install?: {
+    command: string;
+    args: string[];
+    description: string;
+  } | undefined;
   capabilities?: {
     sessionLoad?: boolean | undefined;
     fsRead?: boolean | undefined;

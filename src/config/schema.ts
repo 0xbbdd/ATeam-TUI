@@ -88,6 +88,14 @@ export const harnessDescriptorSchema = z
     protocol: z.enum(["acp-v1", "acp-v2"]).default("acp-v1"),
     description: z.string().trim().min(1).optional(),
     requiresLogin: z.boolean().optional(),
+    install: z
+      .object({
+        command: z.string().trim().min(1),
+        args: z.array(z.string()).default([]),
+        description: z.string().trim().min(1)
+      })
+      .strict()
+      .optional(),
     capabilities: z
       .object({
         sessionLoad: z.boolean().optional(),
