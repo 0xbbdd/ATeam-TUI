@@ -25,7 +25,7 @@ export const taskSpecSchema = z.object({
   title: z.string().min(1).max(240),
   instruction: z.string().min(1),
   dependsOn: z.array(z.string().min(1)).default([]),
-  workspace: workspaceModeSchema.default("shared"),
+  workspace: workspaceModeSchema,
   acceptance: z.array(z.string().min(1)).min(1),
   priority: taskPrioritySchema.default("medium"),
   agent: z.string().min(1).optional(),

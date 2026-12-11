@@ -1,4 +1,4 @@
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { AcpHarness } from "./acp/client-harness.js";
 import type { AcpPermissionHandler } from "./acp/permission.js";
 import type { HarnessDescriptor } from "./adapters/types.js";
@@ -102,12 +102,23 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     ? new HarnessReviewer(agentOptions)
     : undefined;
   const baseExecutor = new HarnessTaskExecutor(agentOptions);
-  const workspaces = new WorkspaceManager(cwd, {
-    workspace: options.config.workspace
-  });
+  const workspaceManagers = new Map<string, WorkspaceManager>();
+  const getWorkspaceManager = (workspaceCwd: string): WorkspaceManager => {
+    const absolute = resolve(workspaceCwd);
+    assertCwdInsideRoot(cwd, absolute);
+    let manager = workspaceManagers.get(absolute);
+    if (!manager) {
+      manager = new WorkspaceManager(absolute, {
+        workspace: options.config.workspace
+      });
+      workspaceManagers.set(absolute, manager);
+    }
+    return manager;
+  };
+  const workspaces = getWorkspaceManager(cwd);
   const workspaceExecutor = new WorkspaceTaskExecutor(
     baseExecutor,
-    workspaces,
+    getWorkspaceManager,
     options.config.orchestration.taskTimeoutSeconds
   );
 
@@ -135,20 +146,26 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     workspaces,
     harnesses,
     async close() {
-      await workspaces.cleanup().catch(() => undefined);
+      await Promise.all(
+        [...workspaceManagers.values()].map((manager) =>
+          manager.cleanup().catch(() => undefined)
+        )
+      );
       store.close();
     }
   };
 }
 
+export type WorkspaceManagerProvider = (cwd: string) => WorkspaceManager;
+
 export class WorkspaceTaskExecutor implements TaskExecutor {
   readonly #inner: TaskExecutor;
-  readonly #workspaces: WorkspaceManager;
+  readonly #workspaces: WorkspaceManager | WorkspaceManagerProvider;
   readonly #defaultTimeoutSeconds: number;
 
   constructor(
     inner: TaskExecutor,
-    workspaces: WorkspaceManager,
+    workspaces: WorkspaceManager | WorkspaceManagerProvider,
     defaultTimeoutSeconds = 1_800
   ) {
     this.#inner = inner;
@@ -179,28 +196,96 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
     }, timeoutSeconds * 1_000);
     timer.unref?.();
 
+    const manager =
+      typeof this.#workspaces === "function"
+        ? this.#workspaces(context.cwd)
+        : this.#workspaces;
     let leasePath: string | undefined;
+    let lease: Awaited<ReturnType<WorkspaceManager["acquire"]>> | undefined;
+
     try {
-      const lease = await this.#workspaces.acquire(task, {
-        signal: controller.signal
-      });
+      lease = await manager.acquire(task, { signal: controller.signal });
       leasePath = lease.path;
       const scopedContext: RunContext = {
         ...context,
         cwd: lease.path,
         signal: controller.signal
       };
-      try {
-        const result = await this.#inner.executeTask(
-          task,
-          scopedContext,
-          onProgress
-        );
+      const execution = this.#inner.executeTask(task, scopedContext, onProgress);
+      const outcome = await waitForTaskOrAbort(execution, controller.signal);
+
+      if (outcome.kind === "aborted") {
+        await settleWithin(execution, 2_000);
+        if (timedOut) {
+          return {
+            taskId: task.id,
+            status: "failed",
+            summary: `Task timed out after ${timeoutSeconds}s`,
+            changedFiles: [],
+            artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
+            tests: [],
+            blockers: [`Timed out after ${timeoutSeconds}s`]
+          };
+        }
         return {
-          ...result,
-          artifacts: [...result.artifacts, `workspace:${lease.path}`]
+          taskId: task.id,
+          status: "cancelled",
+          summary: abortMessage(controller.signal.reason),
+          changedFiles: [],
+          artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
+          tests: [],
+          blockers: []
         };
-      } finally {
+      }
+
+      if (outcome.kind === "error") {
+        throw outcome.error;
+      }
+
+      if (timedOut) {
+        return {
+          taskId: task.id,
+          status: "failed",
+          summary: `Task timed out after ${timeoutSeconds}s`,
+          changedFiles: [],
+          artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
+          tests: [],
+          blockers: [`Timed out after ${timeoutSeconds}s`]
+        };
+      }
+
+      return {
+        ...outcome.value,
+        artifacts: [...outcome.value.artifacts, `workspace:${lease.path}`]
+      };
+    } catch (error) {
+      if (timedOut) {
+        return {
+          taskId: task.id,
+          status: "failed",
+          summary: `Task timed out after ${timeoutSeconds}s`,
+          changedFiles: [],
+          artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
+          tests: [],
+          blockers: [`Timed out after ${timeoutSeconds}s`]
+        };
+      }
+      if (controller.signal.aborted) {
+        return {
+          taskId: task.id,
+          status: "cancelled",
+          summary: abortMessage(controller.signal.reason),
+          changedFiles: [],
+          artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
+          tests: [],
+          blockers: []
+        };
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      context.signal.removeEventListener("abort", onAbort);
+      if (lease) {
         await lease.release().catch((error: unknown) => {
           void context.emit({
             type: "run.error",
@@ -211,22 +296,6 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
           });
         });
       }
-    } catch (error) {
-      if (timedOut) {
-        return {
-          taskId: task.id,
-          status: "cancelled",
-          summary: `Task timed out after ${timeoutSeconds}s`,
-          changedFiles: [],
-          artifacts: leasePath === undefined ? [] : [`workspace:${leasePath}`],
-          tests: [],
-          blockers: [`Timed out after ${timeoutSeconds}s`]
-        };
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-      context.signal.removeEventListener("abort", onAbort);
     }
   }
 }
@@ -279,4 +348,60 @@ function validateBinding(
       `Harness "${harness.id}" does not declare support for role "${role}"`
     );
   }
+}
+
+function assertCwdInsideRoot(root: string, candidate: string): void {
+  const rel = relative(root, candidate);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(
+      `ACP session cwd ${candidate} is outside the configured ATeam root ${root}`
+    );
+  }
+}
+
+type TaskOutcome =
+  | { kind: "done"; value: TaskResult }
+  | { kind: "error"; error: unknown }
+  | { kind: "aborted" };
+
+function waitForTaskOrAbort(
+  task: Promise<TaskResult>,
+  signal: AbortSignal
+): Promise<TaskOutcome> {
+  return new Promise<TaskOutcome>((resolvePromise) => {
+    let settled = false;
+    const finish = (outcome: TaskOutcome): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolvePromise(outcome);
+    };
+    const onAbort = (): void => finish({ kind: "aborted" });
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    task.then(
+      (value) => finish({ kind: "done", value }),
+      (error: unknown) => finish({ kind: "error", error })
+    );
+  });
+}
+
+async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    promise.catch(() => undefined),
+    new Promise<void>((resolvePromise) => {
+      timer = setTimeout(resolvePromise, timeoutMs);
+      timer.unref?.();
+    })
+  ]);
+  if (timer) clearTimeout(timer);
+}
+
+function abortMessage(reason: unknown): string {
+  if (reason instanceof Error && reason.message.length > 0) return reason.message;
+  return "Task cancelled";
 }

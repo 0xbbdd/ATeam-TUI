@@ -1,6 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import type { AcpPermissionRequest } from "../../src/acp/permission.js";
 import { createPermissionHandler } from "../../src/cli/permissions.js";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))
+  );
+});
 
 function request(path: string): AcpPermissionRequest {
   return {
@@ -31,6 +42,45 @@ describe("permission policy", () => {
       }
     });
     await expect(handler(request("/workspace/secrets/token.txt"))).resolves.toBe("deny");
+  });
+
+  it("denies requests with no locations when an allow-list is configured", async () => {
+    const handler = createPermissionHandler("allow", {
+      cwd: "/workspace",
+      config: {
+        defaultPolicy: "confirm",
+        autoApproveReadOnly: true,
+        allowedPaths: ["src"],
+        deniedPaths: []
+      }
+    });
+    const noLocations = request("/workspace/src/index.ts");
+    delete noLocations.toolCall.locations;
+    await expect(handler(noLocations)).resolves.toBe("deny");
+  });
+
+  it("resolves symlinks before checking the allow-list", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ateam-permission-"));
+    tempDirs.push(root);
+    const allowed = join(root, "allowed");
+    const outside = join(root, "outside");
+    await mkdir(allowed);
+    await mkdir(outside);
+    await writeFile(join(outside, "secret.txt"), "secret");
+    await symlink(outside, join(allowed, "link"));
+    const handler = createPermissionHandler("allow", {
+      cwd: root,
+      config: {
+        defaultPolicy: "confirm",
+        autoApproveReadOnly: true,
+        allowedPaths: ["allowed"],
+        deniedPaths: []
+      }
+    });
+
+    await expect(handler(request(join(allowed, "link", "secret.txt")))).resolves.toBe(
+      "deny"
+    );
   });
 
   it("requires paths to be inside an allow-list when configured", async () => {

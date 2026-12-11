@@ -58,6 +58,20 @@ async function waitForProcessExit(pid: number, timeoutMs = 3_000): Promise<boole
   return !isProcessAlive(pid);
 }
 
+
+async function waitForFileText(file: string, needle: string, timeoutMs = 2_000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let text = "";
+  while (Date.now() < deadline) {
+    text = await readFile(file, "utf8").catch(() => "");
+    if (text.includes(needle)) return text;
+    await new Promise<void>((resolvePromise) => {
+      setTimeout(resolvePromise, 20);
+    });
+  }
+  return text;
+}
+
 describe("AcpHarness", () => {
   it("streams prompt text and tool updates, then closes without a child process", async () => {
     const dir = await createTempDir();
@@ -140,7 +154,7 @@ describe("AcpHarness", () => {
     expect(result.stopReason).toBe("cancelled");
     expect(result.text.length).toBeGreaterThan(0);
 
-    const trace = await readFile(traceFile, "utf8");
+    const trace = await waitForFileText(traceFile, '"event":"cancel"');
     expect(trace).toContain('"event":"cancel"');
 
     await harness.close();
@@ -183,4 +197,33 @@ describe("AcpHarness", () => {
     await allowedHarness.close();
     expect(await waitForProcessExit(allowedPid as number)).toBe(true);
   });
+  it("kills descendant processes when the harness closes", async () => {
+    const dir = await createTempDir();
+    const sleepPidFile = join(dir, "sleep.pid");
+    const tsxCli = resolve(process.cwd(), "node_modules/tsx/dist/cli.mjs");
+    const fakeAgent = resolve(process.cwd(), "src/testing/fake-acp-agent.ts");
+    const wrapper = resolve(process.cwd(), "tests/fixtures/tree-wrapper.mjs");
+    const descriptor: HarnessDescriptor = {
+      id: "tree-fake",
+      name: "Tree wrapper fake agent",
+      command: process.execPath,
+      args: [wrapper],
+      env: {
+        ACP_AGENT_COMMAND: process.execPath,
+        ACP_AGENT_ARGS: JSON.stringify([tsxCli, fakeAgent]),
+        TREE_SLEEP_PID_FILE: sleepPidFile
+      },
+      roles: ["worker"],
+      protocol: "acp-v1"
+    };
+    const harness = new AcpHarness(descriptor, { cwd: dir, descriptor });
+    await harness.initialize();
+    await harness.prompt({ cwd: dir, prompt: "tree test" });
+    const sleepPid = Number.parseInt(await readFile(sleepPidFile, "utf8"), 10);
+    expect(Number.isInteger(sleepPid)).toBe(true);
+
+    await harness.close();
+    expect(await waitForProcessExit(sleepPid)).toBe(true);
+  });
+
 });

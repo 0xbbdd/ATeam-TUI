@@ -1,4 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import {
+  spawn,
+  spawnSync,
+  type ChildProcess
+} from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { resolve as resolvePath } from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
@@ -187,6 +191,7 @@ export class AcpHarness implements Harness {
   #closed = false;
   #lastError?: Error;
   #stderrText = "";
+  #keepAlive: NodeJS.Timeout | undefined;
   #lastSessionId?: string;
 
   constructor(descriptor: HarnessDescriptor, options: AcpHarnessOptions) {
@@ -266,18 +271,11 @@ export class AcpHarness implements Harness {
     if (promptOptions.onPermission) promptState.onPermission = promptOptions.onPermission;
 
     this.#promptStates.set(sessionId, promptState);
-    const abortFromCaller = (): void => {
-      void this.cancel(sessionId).catch((error: unknown) => {
-        this.#writeStderr(`[acp:${this.descriptor.id}] cancel failed: ${errorFrom(error).message}\n`);
-      });
-    };
-    options.signal?.addEventListener("abort", abortFromCaller, { once: true });
-
     try {
       const timeoutMs = promptOptions.timeoutMs ?? this.#requestTimeoutMs;
       let timedOut = false;
       const context = this.#requireContext();
-      const result = await this.#withTimeout(
+      const request = this.#withTimeout(
         (signal) =>
           context.request(
             acp.methods.agent.session.prompt,
@@ -297,6 +295,19 @@ export class AcpHarness implements Harness {
           void this.cancel(sessionId).catch(() => undefined);
         }
       );
+      const raced = await waitForAbort(request, options.signal);
+      if (raced.aborted) {
+        await this.cancel(sessionId).catch((error: unknown) => {
+          this.#writeStderr(
+            `[acp:${this.descriptor.id}] cancel failed: ${errorFrom(error).message}\n`
+          );
+        });
+        return {
+          text: promptState.text,
+          sessionId,
+          stopReason: "cancelled"
+        };
+      }
 
       if (timedOut) {
         throw new AcpHarnessTimeoutError(
@@ -307,7 +318,7 @@ export class AcpHarness implements Harness {
       return {
         text: promptState.text,
         sessionId,
-        stopReason: result.stopReason
+        stopReason: raced.value.stopReason
       };
     } catch (error) {
       if (error instanceof AcpHarnessTimeoutError) {
@@ -315,7 +326,6 @@ export class AcpHarness implements Harness {
       }
       throw error;
     } finally {
-      options.signal?.removeEventListener("abort", abortFromCaller);
       this.#promptStates.delete(sessionId);
     }
   }
@@ -410,7 +420,8 @@ export class AcpHarness implements Harness {
       cwd: this.#options.cwd,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      detached: process.platform !== "win32"
     });
 
     if (!child.stdin || !child.stdout || !child.stderr) {
@@ -419,6 +430,8 @@ export class AcpHarness implements Harness {
     }
 
     this.#child = child;
+    child.ref?.();
+    this.#keepAlive = setInterval(() => undefined, 60_000);
     this.#exit = deferred();
 
     child.stderr.setEncoding("utf8");
@@ -428,12 +441,14 @@ export class AcpHarness implements Harness {
 
     child.once("error", (error) => {
       this.#lastError = error;
+      if (!this.#closed) this.#clearKeepAlive();
       this.#ready?.reject(error);
       this.#finishConnection?.reject(error);
       this.#exit?.resolve({ code: null, signal: null });
     });
 
     child.once("exit", (code, signal) => {
+      if (!this.#closed) this.#clearKeepAlive();
       if (!this.#closed) {
         const error = new Error(
           `ACP harness "${this.descriptor.id}" exited unexpectedly (code=${String(code)}, signal=${String(signal)})`
@@ -590,30 +605,49 @@ export class AcpHarness implements Harness {
 
   async #closeInternal(): Promise<void> {
     this.#finishConnection?.resolve(undefined);
-
-    try {
-      await this.#connectionTask;
-    } catch {
-      // Closing an already-broken connection is best effort.
-    }
-
     const child = this.#child;
-    if (!child) return;
+
+    if (!child) {
+      await this.#waitForConnectionClose(this.#closeTimeoutMs);
+      this.#clearKeepAlive();
+      return;
+    }
 
     if (child.exitCode === null && child.signalCode === null) {
       child.stdin?.end();
+    }
+    await this.#waitForConnectionClose(this.#closeTimeoutMs);
+
+    if (child.exitCode === null && child.signalCode === null) {
       const exitedGracefully = await this.#waitForExit(this.#closeTimeoutMs);
       if (!exitedGracefully) {
-        child.kill("SIGTERM");
+        killProcessTree(child, "SIGTERM");
         const terminated = await this.#waitForExit(this.#closeTimeoutMs);
         if (!terminated) {
-          child.kill("SIGKILL");
+          killProcessTree(child, "SIGKILL");
           await this.#waitForExit(this.#closeTimeoutMs);
         }
       }
     }
 
+    await killRemainingProcessGroup(child);
+    this.#clearKeepAlive();
     this.#child = undefined;
+  }
+
+  async #waitForConnectionClose(timeoutMs: number): Promise<void> {
+    if (!this.#connectionTask) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        this.#connectionTask.catch(() => undefined),
+        new Promise<void>((resolvePromise) => {
+          timer = setTimeout(resolvePromise, timeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async #waitForExit(timeoutMs: number): Promise<boolean> {
@@ -662,6 +696,13 @@ export class AcpHarness implements Harness {
     }
   }
 
+  #clearKeepAlive(): void {
+    if (this.#keepAlive) {
+      clearInterval(this.#keepAlive);
+      this.#keepAlive = undefined;
+    }
+  }
+
   #writeStderr(chunk: string): void {
     this.#stderrText = `${this.#stderrText}${chunk}`.slice(-MAX_STDERR_CHARS);
     if (this.#options.onStderr) {
@@ -697,4 +738,95 @@ function expandEnvironment(
     });
   }
   return expanded;
+}
+
+function killProcessTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals
+): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+
+  if (process.platform === "win32") {
+    if (signal === "SIGKILL") {
+      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore"
+      });
+    } else {
+      child.kill(signal);
+    }
+    return;
+  }
+
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // The process group may already be gone.
+    }
+  }
+}
+
+async function killRemainingProcessGroup(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore"
+    });
+    return;
+  }
+
+  killProcessTree(child, "SIGTERM");
+  await new Promise<void>((resolvePromise) => {
+    const timer = setTimeout(resolvePromise, 50);
+    timer.unref?.();
+  });
+  killProcessTree(child, "SIGKILL");
+}
+
+type AbortableResult<T> =
+  | { aborted: false; value: T }
+  | { aborted: true };
+
+function waitForAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined
+): Promise<AbortableResult<T>> {
+  if (!signal) return promise.then((value) => ({ aborted: false, value }));
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.resolve({ aborted: true });
+  }
+
+  return new Promise<AbortableResult<T>>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const cleanup = (): void => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    const finish = (result: AbortableResult<T>): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(result);
+    };
+    const onAbort = (): void => finish({ aborted: true });
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => finish({ aborted: false, value }),
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (signal.aborted) {
+          resolvePromise({ aborted: true });
+        } else {
+          rejectPromise(error);
+        }
+      }
+    );
+  });
 }

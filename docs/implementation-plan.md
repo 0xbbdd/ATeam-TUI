@@ -12,8 +12,8 @@
 | Custom harness descriptors | Done | `.ateam/team.yaml` `harnesses` section |
 | SQLite persistence | Done | runs, tasks, results, reviews using `node:sqlite` |
 | Workspace isolation | Done | Git worktree, retained/cleanup modes, path checks |
-| Permission policy | Done | safe/ask/deny/allow, read auto-approval, path allow/deny |
-| Task timeout and cancellation | Done | propagates to downstream ACP sessions |
+| Permission policy | Done | safe/ask/deny/allow, canonical path allow/deny, symlink checks |
+| Task timeout and cancellation | Done | request/disconnect propagation, scheduler grace, process-tree cleanup |
 | Unit and integration tests | Done | fake ACP harness and real stdio CLI ACP test |
 | CI | Done | Node 24, pnpm install, typecheck, tests, build |
 

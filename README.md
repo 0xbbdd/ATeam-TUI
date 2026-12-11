@@ -292,8 +292,8 @@ Workers return:
 }
 ```
 
-Invalid JSON is repaired only by a bounded parse/fallback path; the orchestrator never loops
-forever on malformed model output.
+Malformed worker JSON is not treated as success. The task fails validation and can be retried
+only within the configured retry budget; malformed planner output fails the run.
 
 ## Architecture
 
@@ -323,6 +323,15 @@ pnpm check
 
 The integration suite includes a fake ACP harness and an in-process ACP server test. It does not
 require a real model account.
+
+## Security model
+
+- ACP session working directories must be inside the `--cwd` root when using `ateam acp`.
+- Worker processes are launched in their own process group on POSIX and the group is terminated
+  during shutdown to avoid orphaned tools.
+- Path allow/deny rules are checked against canonicalized paths, including symlink targets.
+- If an allow-list is configured, permission requests without file locations fail closed.
+- Upstream request cancellation and connection closure abort the active orchestration run.
 
 ## Current limitations
 

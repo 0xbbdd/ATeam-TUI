@@ -133,7 +133,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         permissionHandler: broker.handler
       });
       try {
-        await serveAcp(runtime.orchestrator, broker);
+        await serveAcp(runtime.orchestrator, broker, parent.cwd);
       } finally {
         await runtime.close();
       }

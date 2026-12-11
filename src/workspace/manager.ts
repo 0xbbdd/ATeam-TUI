@@ -387,21 +387,24 @@ export class WorkspaceManager {
         gitRoot,
         signal
       );
+      throwIfAborted(signal);
+      return {
+        taskId,
+        path: worktreePath,
+        mode: "isolated",
+        managed: true,
+        kind: "git-worktree",
+        gitRoot
+      };
     } catch (error) {
       await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+      await runGit(
+        ["-C", gitRoot, "worktree", "remove", "--force", worktreePath],
+        gitRoot
+      ).catch(() => "");
       await runGit(["-C", gitRoot, "worktree", "prune"], gitRoot).catch(() => "");
       throw error;
     }
-
-    throwIfAborted(signal);
-    return {
-      taskId,
-      path: worktreePath,
-      mode: "isolated",
-      managed: true,
-      kind: "git-worktree",
-      gitRoot
-    };
   }
 
   async #createTempWorkspace(

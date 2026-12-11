@@ -1,4 +1,5 @@
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import readline from "node:readline/promises";
 import type {
   AcpPermissionHandler,
@@ -56,33 +57,67 @@ function evaluatePaths(
   options: PermissionOptions
 ): "allow" | "deny" | undefined {
   const locations = request.toolCall.locations ?? [];
-  if (locations.length === 0) return undefined;
-  const paths = locations.map((location) =>
-    resolve(options.cwd, String(location.path))
-  );
+  const allowed = options.config?.allowedPaths ?? [];
   const denied = options.config?.deniedPaths ?? [];
+  if (locations.length === 0) {
+    // A path allow-list cannot be enforced when the harness does not report
+    // locations. Fail closed rather than auto-approving an unknown read.
+    return allowed.length > 0 ? "deny" : undefined;
+  }
+
+  const paths = locations.map((location) =>
+    canonicalizePath(options.cwd, String(location.path))
+  );
   if (
     paths.some((path) =>
       denied.some((deniedPath) =>
-        isInside(resolve(options.cwd, deniedPath), path)
+        isInside(
+          canonicalizePath(options.cwd, deniedPath),
+          path
+        )
       )
     )
   ) {
     return "deny";
   }
-  const allowed = options.config?.allowedPaths ?? [];
   if (
     allowed.length > 0 &&
     paths.some(
       (path) =>
         !allowed.some((allowedPath) =>
-          isInside(resolve(options.cwd, allowedPath), path)
+          isInside(
+            canonicalizePath(options.cwd, allowedPath),
+            path
+          )
         )
     )
   ) {
     return "deny";
   }
   return undefined;
+}
+
+function canonicalizePath(cwd: string, path: string): string {
+  const absolute = resolve(cwd, path);
+  if (existsSync(absolute)) {
+    try {
+      return realpathSync.native(absolute);
+    } catch {
+      return absolute;
+    }
+  }
+
+  const suffix: string[] = [];
+  let current = absolute;
+  while (!existsSync(current) && dirname(current) !== current) {
+    suffix.unshift(basename(current));
+    current = dirname(current);
+  }
+  try {
+    return join(realpathSync.native(current), ...suffix);
+  } catch {
+    return absolute;
+  }
 }
 
 function isInside(root: string, candidate: string): boolean {

@@ -122,6 +122,7 @@ describe("SqliteRunStore", () => {
             role: "tester",
             title: "test",
             instruction: "test",
+            workspace: "shared",
             acceptance: ["done"]
           }
         ]

@@ -345,12 +345,16 @@ function parseTaskResult(
   } catch {
     return {
       taskId,
-      status: stopReason === "refusal" ? "blocked" : "done",
+      status: stopReason === "refusal" ? "blocked" : "failed",
       summary: text.trim(),
       changedFiles: [],
       artifacts: [],
       tests: [],
-      blockers: stopReason === "refusal" ? ["Worker refused or could not complete the task"] : []
+      blockers: [
+        stopReason === "refusal"
+          ? "Worker refused or could not complete the task"
+          : "Worker returned an invalid structured result"
+      ]
     };
   }
 }

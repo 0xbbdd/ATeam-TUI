@@ -146,7 +146,7 @@ describe("TaskScheduler", () => {
   });
 
   it("cancels running and queued tasks when the scheduler is cancelled", async () => {
-    const scheduler = new TaskScheduler({ maxConcurrency: 1 });
+    const scheduler = new TaskScheduler({ maxConcurrency: 1, cancellationGraceMs: 20 });
     const started = deferred<void>();
     let receivedSignal: AbortSignal | undefined;
 
@@ -184,4 +184,37 @@ describe("TaskScheduler", () => {
       scheduler.schedule([task("a", ["b"])], async (current) => done(current.id))
     ).rejects.toMatchObject({ code: "missing_dependency" });
   });
+  it("waits for an aborted executor to finish cleanup", async () => {
+    const scheduler = new TaskScheduler({
+      maxConcurrency: 1,
+      cancellationGraceMs: 500
+    });
+    const started = deferred<void>();
+    let executorActive = false;
+
+    const running = scheduler.schedule([task("a")], async (_current, signal) => {
+      executorActive = true;
+      started.resolve();
+      await new Promise<void>((resolvePromise) => {
+        signal.addEventListener(
+          "abort",
+          () => {
+            setTimeout(() => {
+              executorActive = false;
+              resolvePromise();
+            }, 30);
+          },
+          { once: true }
+        );
+      });
+      return done("a");
+    });
+
+    await started.promise;
+    scheduler.cancel(new Error("cancel"));
+    const result = await running;
+    expect(result.status).toBe("cancelled");
+    expect(executorActive).toBe(false);
+  });
+
 });

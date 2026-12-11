@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import type { OrchestratorEvent, RunStatus, TaskStatus } from "../protocol/events.js";
@@ -36,14 +36,20 @@ interface SessionState {
 export class ATeamAcpAgent {
   readonly #service: AcpRunService;
   readonly #permissions: AcpPermissionBroker | undefined;
+  readonly #allowedRoot: string | undefined;
   readonly #sessions = new Map<string, SessionState>();
   #activeRunSessionId: string | undefined;
   #supportsSubagents = false;
   #supportsPlanUpdates = false;
 
-  constructor(service: AcpRunService, permissions?: AcpPermissionBroker) {
+  constructor(
+    service: AcpRunService,
+    permissions?: AcpPermissionBroker,
+    allowedRoot?: string
+  ) {
     this.#service = service;
     this.#permissions = permissions;
+    this.#allowedRoot = allowedRoot === undefined ? undefined : resolve(allowedRoot);
   }
 
   async initialize(params: acp.InitializeRequest): Promise<acp.InitializeResponse> {
@@ -68,11 +74,18 @@ export class ATeamAcpAgent {
         `cwd must be an absolute path: ${params.cwd}`
       );
     }
+    const sessionCwd = resolve(params.cwd);
+    if (this.#allowedRoot && !isInside(this.#allowedRoot, sessionCwd)) {
+      throw acp.RequestError.invalidParams(
+        { cwd: params.cwd },
+        `cwd must be inside the configured ATeam root: ${this.#allowedRoot}`
+      );
+    }
 
     const sessionId = `ateam-${randomUUID()}`;
     this.#sessions.set(sessionId, {
       sessionId,
-      cwd: params.cwd,
+      cwd: sessionCwd,
       supportsSubagents: this.#supportsSubagents,
       supportsPlanUpdates: this.#supportsPlanUpdates,
       abort: null,
@@ -85,7 +98,8 @@ export class ATeamAcpAgent {
 
   async prompt(
     params: acp.PromptRequest,
-    client: acp.AgentContext
+    client: acp.AgentContext,
+    requestSignal?: AbortSignal
   ): Promise<acp.PromptResponse> {
     const session = this.#sessions.get(params.sessionId);
     if (!session) {
@@ -98,54 +112,61 @@ export class ATeamAcpAgent {
       );
     }
 
-    this.#activeRunSessionId = session.sessionId;
     const abort = new AbortController();
-    session.abort = abort;
     const runId = `run-${randomUUID()}`;
+    const runSignal = requestSignal
+      ? AbortSignal.any([abort.signal, requestSignal])
+      : abort.signal;
+    this.#activeRunSessionId = session.sessionId;
+    session.abort = abort;
     session.runId = runId;
-    const goal = promptText(params.prompt);
-
-    await client.notify(acp.methods.client.session.update, {
-      sessionId: session.sessionId,
-      update: {
-        sessionUpdate: "agent_message_chunk",
-        content: {
-          type: "text",
-          text: "Planner is analyzing the goal and building a task graph...\n"
-        }
-      }
-    });
-
-    const deactivatePermissions = this.#permissions?.activate((request) =>
-      client.request(acp.methods.client.session.requestPermission, {
-        sessionId: session.sessionId,
-        toolCall: request.toolCall,
-        options: request.options
-      })
-    );
+    let deactivatePermissions: (() => void) | undefined;
 
     try {
+      deactivatePermissions = this.#permissions?.activate((request) =>
+        client.request(acp.methods.client.session.requestPermission, {
+          sessionId: session.sessionId,
+          toolCall: request.toolCall,
+          options: request.options
+        })
+      );
+
+      await client.notify(acp.methods.client.session.update, {
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "Planner is analyzing the goal and building a task graph...\n"
+          }
+        }
+      });
+
       const result = await this.#service.runGoal({
         runId,
-        goal,
+        goal: promptText(params.prompt),
         cwd: session.cwd,
-        signal: abort.signal,
+        signal: runSignal,
         emit: (event) => this.#handleEvent(session, client, event)
       });
 
-      if (abort.signal.aborted || result.status === "cancelled") {
-        await this.#agentText(client, session.sessionId, "\nRun cancelled.\n");
+      if (runSignal.aborted || result.status === "cancelled") {
+        await this.#safeAgentText(client, session.sessionId, "\nRun cancelled.\n");
         return { stopReason: "cancelled" };
       }
 
       const summary = result.summary.trim();
       if (summary.length > 0) {
-        await this.#agentText(client, session.sessionId, `\n${summary}\n`);
+        await this.#safeAgentText(client, session.sessionId, `\n${summary}\n`);
       }
       return { stopReason: result.status === "completed" ? "end_turn" : "refusal" };
     } catch (error) {
+      if (runSignal.aborted) {
+        await this.#safeAgentText(client, session.sessionId, "\nRun cancelled.\n");
+        return { stopReason: "cancelled" };
+      }
       const message = error instanceof Error ? error.message : String(error);
-      await this.#agentText(
+      await this.#safeAgentText(
         client,
         session.sessionId,
         `\nATeam run failed: ${message}\n`
@@ -165,6 +186,12 @@ export class ATeamAcpAgent {
 
   cancel(params: acp.CancelNotification): void {
     this.#sessions.get(params.sessionId)?.abort?.abort();
+  }
+
+  cancelAll(): void {
+    for (const session of this.#sessions.values()) {
+      session.abort?.abort(new Error("ACP connection closed"));
+    }
   }
 
   async #handleEvent(
@@ -225,40 +252,52 @@ export class ATeamAcpAgent {
               content: { type: "text", text: event.text }
             }
           });
+        } else if (event.text.trim().length > 0) {
+          await this.#agentText(
+            client,
+            session.sessionId,
+            `\n[worker ${event.taskId}] ${event.text}`
+          );
         }
         break;
       }
       case "task.finished": {
-        if (session.supportsSubagents) {
-          const childId = childSessionId(event.taskId);
+        if (!session.supportsSubagents) {
+          await this.#agentText(
+            client,
+            session.sessionId,
+            `\n[worker ${event.taskId}] ${event.result.status}: ${event.result.summary}\n`
+          );
+          break;
+        }
+        const childId = childSessionId(event.taskId);
+        await client.notify(acp.methods.client.session.update, {
+          sessionId: childId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `\n[${event.result.status}] ${event.result.summary}\n`
+            }
+          }
+        });
+        if (session.announcedChildren.has(childId)) {
           await client.notify(acp.methods.client.session.update, {
-            sessionId: childId,
+            sessionId: session.sessionId,
             update: {
-              sessionUpdate: "agent_message_chunk",
-              content: {
-                type: "text",
-                text: `\n[${event.result.status}] ${event.result.summary}\n`
+              sessionUpdate: "subagent_update",
+              sessionId: childId,
+              state: {
+                state: "idle",
+                stopReason:
+                  event.result.status === "done"
+                    ? "end_turn"
+                    : event.result.status === "cancelled"
+                      ? "cancelled"
+                      : "refusal"
               }
             }
           });
-          if (session.announcedChildren.has(childId)) {
-            await client.notify(acp.methods.client.session.update, {
-              sessionId: session.sessionId,
-              update: {
-                sessionUpdate: "subagent_update",
-                sessionId: childId,
-                state: {
-                  state: "idle",
-                  stopReason:
-                    event.result.status === "done"
-                      ? "end_turn"
-                      : event.result.status === "cancelled"
-                        ? "cancelled"
-                        : "refusal"
-                }
-              }
-            });
-          }
         }
         break;
       }
@@ -280,15 +319,30 @@ export class ATeamAcpAgent {
 
   async #sendPlan(client: acp.AgentContext, session: SessionState): Promise<void> {
     if (session.planEntries.size === 0) return;
+    const entries = [...session.planEntries.entries()].map(([taskId, entry]) => ({
+      content: `${taskId}: ${entry.title}`,
+      priority: entry.priority,
+      status: entry.status
+    }));
+    if (session.supportsPlanUpdates) {
+      await client.notify(acp.methods.client.session.update, {
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            type: "items",
+            planId: "ateam-plan",
+            entries
+          }
+        }
+      });
+      return;
+    }
     await client.notify(acp.methods.client.session.update, {
       sessionId: session.sessionId,
       update: {
         sessionUpdate: "plan",
-        entries: [...session.planEntries.entries()].map(([taskId, entry]) => ({
-          content: `${taskId}: ${entry.title}`,
-          priority: entry.priority,
-          status: entry.status
-        }))
+        entries
       }
     });
   }
@@ -306,19 +360,31 @@ export class ATeamAcpAgent {
       }
     });
   }
+
+  async #safeAgentText(
+    client: acp.AgentContext,
+    sessionId: string,
+    text: string
+  ): Promise<void> {
+    await this.#agentText(client, sessionId, text).catch(() => undefined);
+  }
 }
 
 export function createAcpApp(
   service: AcpRunService,
-  permissions?: AcpPermissionBroker
+  permissions?: AcpPermissionBroker,
+  allowedRoot?: string
 ): acp.AgentApp {
-  const app = new ATeamAcpAgent(service, permissions);
+  return bindAcpAgent(new ATeamAcpAgent(service, permissions, allowedRoot));
+}
+
+function bindAcpAgent(app: ATeamAcpAgent): acp.AgentApp {
   return acp
     .agent({ name: "ateam-cli" })
     .onRequest(acp.methods.agent.initialize, (ctx) => app.initialize(ctx.params))
     .onRequest(acp.methods.agent.session.new, (ctx) => app.newSession(ctx.params))
     .onRequest(acp.methods.agent.session.prompt, (ctx) =>
-      app.prompt(ctx.params, ctx.client)
+      app.prompt(ctx.params, ctx.client, ctx.signal)
     )
     .onNotification(acp.methods.agent.session.cancel, (ctx) =>
       app.cancel(ctx.params)
@@ -327,13 +393,19 @@ export function createAcpApp(
 
 export async function serveAcp(
   service: AcpRunService,
-  permissions?: AcpPermissionBroker
+  permissions?: AcpPermissionBroker,
+  allowedRoot?: string
 ): Promise<void> {
   const input = Writable.toWeb(process.stdout);
   const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
   const stream = acp.ndJsonStream(input, output);
-  const connection = createAcpApp(service, permissions).connect(stream);
-  await connection.closed;
+  const agent = new ATeamAcpAgent(service, permissions, allowedRoot);
+  const connection = bindAcpAgent(agent).connect(stream);
+  try {
+    await connection.closed;
+  } finally {
+    agent.cancelAll();
+  }
 }
 
 function promptText(blocks: acp.ContentBlock[]): string {
@@ -362,4 +434,9 @@ function childSessionId(taskId: string): string {
 
 export function statusLabel(status: RunStatus): string {
   return status.replaceAll("_", " ");
+}
+
+function isInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel.length === 0 || (!rel.startsWith("..") && !isAbsolute(rel));
 }

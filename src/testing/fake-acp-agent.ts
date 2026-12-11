@@ -32,17 +32,18 @@ function extractPromptText(blocks: acp.ContentBlock[]): string {
 
 function fakeTeamResponse(prompt: string): string | undefined {
   if (prompt.includes("You are the ATeam planner") && prompt.includes("Required JSON shape")) {
+    const isolated = prompt.includes("__isolated__");
     return "```json\n" + JSON.stringify({
       version: 1,
       intent: "complete the requested task",
       tasks: [
         {
           id: "t1",
-          role: "researcher",
+          role: isolated ? "coder" : "researcher",
           title: "Inspect and complete task",
           instruction: "Produce a bounded result for the goal",
           dependsOn: [],
-          workspace: "readonly",
+          workspace: isolated ? "isolated" : "readonly",
           acceptance: ["Return a concrete result"],
           priority: "high"
         }

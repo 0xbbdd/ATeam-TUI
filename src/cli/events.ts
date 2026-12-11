@@ -50,6 +50,11 @@ export class ConsoleEventSink implements EventSink {
         this.#console.log(
           `\n[${event.taskId}] ${event.result.status}: ${event.result.summary}`
         );
+        for (const artifact of event.result.artifacts) {
+          if (artifact.startsWith("workspace:")) {
+            this.#console.log(`[${event.taskId}] ${artifact}`);
+          }
+        }
         break;
       case "review.finished":
         this.#console.log(

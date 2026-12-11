@@ -23,6 +23,7 @@ export type ScheduledTaskExecutor = (
 export interface TaskSchedulerOptions {
   maxConcurrency?: number;
   signal?: AbortSignal;
+  cancellationGraceMs?: number;
 }
 
 export interface TaskSchedulerRunOptions {
@@ -130,6 +131,7 @@ const DEFAULT_MAX_CONCURRENCY = 4;
 export class TaskScheduler {
   readonly #maxConcurrency: number;
   readonly #baseSignal: AbortSignal | undefined;
+  readonly #cancellationGraceMs: number;
   readonly #activeControllers = new Set<AbortController>();
 
   constructor(options: TaskSchedulerOptions = {}) {
@@ -139,6 +141,10 @@ export class TaskScheduler {
     }
     this.#maxConcurrency = maxConcurrency;
     this.#baseSignal = options.signal;
+    this.#cancellationGraceMs = options.cancellationGraceMs ?? 2_000;
+    if (!Number.isFinite(this.#cancellationGraceMs) || this.#cancellationGraceMs < 0) {
+      throw new RangeError("cancellationGraceMs must be a non-negative number");
+    }
   }
 
   /**
@@ -229,7 +235,8 @@ export class TaskScheduler {
                 );
               }),
               signal,
-              () => cancelledResult(task, signal.reason)
+              () => cancelledResult(task, signal.reason),
+              this.#cancellationGraceMs
             );
           } catch (error) {
             result = failedResult(task, error);
@@ -378,7 +385,8 @@ function raceTaskWithAbort(
   taskSpec: TaskSpec,
   task: Promise<TaskResult>,
   signal: AbortSignal,
-  cancelled: () => TaskResult
+  cancelled: () => TaskResult,
+  cancellationGraceMs: number
 ): Promise<TaskResult> {
   if (signal.aborted) {
     // Observe late rejection so a cancelled executor cannot create an
@@ -389,13 +397,18 @@ function raceTaskWithAbort(
 
   return new Promise<TaskResult>((resolve) => {
     let settled = false;
+    let graceTimer: NodeJS.Timeout | undefined;
     const finish = (result: TaskResult): void => {
       if (settled) return;
       settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
       signal.removeEventListener("abort", onAbort);
-      resolve(result);
+      resolve(signal.aborted ? cancelled() : result);
     };
-    const onAbort = (): void => finish(cancelled());
+    const onAbort = (): void => {
+      graceTimer = setTimeout(() => finish(cancelled()), cancellationGraceMs);
+      graceTimer.unref?.();
+    };
 
     signal.addEventListener("abort", onAbort, { once: true });
     task.then(
