@@ -1,0 +1,122 @@
+import { checkHarness, mergeHarnesses } from "../adapters/index.js";
+import {
+  globalDatabasePath,
+  readGlobalConfig,
+  writeGlobalConfig
+} from "../config/index.js";
+import type { TeamConfig } from "../config/schema.js";
+import type { WorkerRole } from "../config/schema.js";
+import { SqliteRunStore } from "../storage/store.js";
+import type {
+  TuiAgentStatus,
+  TuiManagementController,
+  TuiManagementSnapshot,
+  TuiManagementUpdate,
+  TuiPermissionPolicy
+} from "../tui/index.js";
+
+export interface ManagementControllerOptions {
+  configPath: string;
+  databasePath?: string;
+}
+
+export function createManagementController(
+  options: ManagementControllerOptions
+): TuiManagementController {
+  const databasePath = options.databasePath ?? globalDatabasePath();
+
+  const refresh = async (): Promise<TuiManagementSnapshot> => {
+    const config = readGlobalConfig(options.configPath);
+    const harnesses = mergeHarnesses(config.harnesses);
+    const agents: TuiAgentStatus[] = harnesses.map((harness) => {
+      const health = checkHarness(harness);
+      return {
+        id: harness.id,
+        name: harness.name,
+        protocol: harness.protocol,
+        installed: health.installed,
+        command: [harness.command, ...harness.args].join(" "),
+        ...(health.error === undefined ? {} : { error: health.error })
+      };
+    });
+    const store = new SqliteRunStore(databasePath);
+    let runs;
+    try {
+      runs = store
+        .listRuns()
+        .slice(-20)
+        .reverse()
+        .map((run) => ({
+          id: run.id,
+          status: run.status,
+          goal: run.goal,
+          createdAt: run.createdAt
+        }));
+    } finally {
+      store.close();
+    }
+
+    return {
+      configPath: options.configPath,
+      plannerHarness: config.planner.harness,
+      workerHarness: config.defaultWorker.harness,
+      permissionPolicy: toTuiPermissionPolicy(config.permissions.defaultPolicy),
+      maxConcurrency: config.orchestration.maxConcurrency,
+      agents,
+      runs
+    };
+  };
+
+  return {
+    refresh,
+    async save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const next: TeamConfig = {
+        ...config,
+        planner: {
+          ...config.planner,
+          harness: update.plannerHarness
+        },
+        defaultWorker: {
+          ...config.defaultWorker,
+          harness: update.workerHarness
+        },
+        reviewer: {
+          ...(config.reviewer ?? { harness: update.workerHarness }),
+          harness: update.workerHarness
+        },
+        workers: Object.fromEntries(
+          Object.keys(config.workers).map((role) => [
+            role,
+            {
+              ...(config.workers[role as WorkerRole] ?? {}),
+              harness: update.workerHarness
+            }
+          ])
+        ) as TeamConfig["workers"],
+        orchestration: {
+          ...config.orchestration,
+          maxConcurrency: update.maxConcurrency
+        },
+        permissions: {
+          ...config.permissions,
+          defaultPolicy: fromTuiPermissionPolicy(update.permissionPolicy)
+        }
+      };
+      writeGlobalConfig(next, options.configPath);
+      return refresh();
+    }
+  };
+}
+
+function toTuiPermissionPolicy(
+  policy: TeamConfig["permissions"]["defaultPolicy"]
+): TuiPermissionPolicy {
+  return policy === "confirm" ? "ask" : policy;
+}
+
+function fromTuiPermissionPolicy(
+  policy: TuiPermissionPolicy
+): TeamConfig["permissions"]["defaultPolicy"] {
+  return policy === "ask" ? "confirm" : policy;
+}

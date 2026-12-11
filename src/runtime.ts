@@ -30,6 +30,7 @@ export interface RuntimeOptions {
   permissionHandler?: AcpPermissionHandler;
   customHarnesses?: HarnessDescriptor[];
   databasePath?: string;
+  workspaceRoot?: string;
 }
 
 export interface ATeamRuntime {
@@ -112,7 +113,9 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     let manager = workspaceManagers.get(absolute);
     if (!manager) {
       manager = new WorkspaceManager(absolute, {
-        workspace: options.config.workspace
+        workspace: options.workspaceRoot === undefined
+          ? options.config.workspace
+          : { ...options.config.workspace, root: options.workspaceRoot }
       });
       workspaceManagers.set(absolute, manager);
     }

@@ -54,7 +54,7 @@ export const workspaceConfigSchema = z
   })
   .strict();
 
-export const permissionPolicySchema = z.enum(["safe", "confirm", "deny"]);
+export const permissionPolicySchema = z.enum(["safe", "confirm", "deny", "allow"]);
 
 export const permissionsConfigSchema = z
   .object({
@@ -102,12 +102,12 @@ export const harnessDescriptorSchema = z
   .strict();
 
 
-const defaultPlanner = { harness: "claude" } as const;
+const defaultPlanner = { harness: "agy" } as const;
 const defaultWorkers = {
   coder: { harness: "codex" },
-  researcher: { harness: "gemini" }
+  researcher: { harness: "codex" }
 } as const;
-const defaultReviewer = { harness: "claude" } as const;
+const defaultReviewer = { harness: "codex" } as const;
 const defaultWorker = { harness: "codex" } as const;
 
 export const teamConfigSchema = z
@@ -116,7 +116,7 @@ export const teamConfigSchema = z
     harnesses: z.array(harnessDescriptorSchema).default([]),
     planner: plannerConfigSchema.default(defaultPlanner),
     workers: workersConfigSchema.default(defaultWorkers),
-    reviewer: reviewerConfigSchema.optional(),
+    reviewer: reviewerConfigSchema.default(defaultReviewer),
     defaultWorker: defaultWorkerConfigSchema.default(defaultWorker),
     orchestration: orchestrationConfigSchema.default({
       maxConcurrency: 4,

@@ -18,12 +18,12 @@ export const defaultConfig: TeamConfig = deepFreeze(
   teamConfigSchema.parse({
     version: 1,
     harnesses: [],
-    planner: { harness: "claude" },
+    planner: { harness: "agy" },
     workers: {
       coder: { harness: "codex" },
-      researcher: { harness: "gemini" }
+      researcher: { harness: "codex" }
     },
-    reviewer: { harness: "claude" },
+    reviewer: { harness: "codex" },
     defaultWorker: { harness: "codex" },
     orchestration: {
       maxConcurrency: 4,

@@ -44,6 +44,8 @@ export function permissionModeFromConfig(
       return "safe";
     case "deny":
       return "deny";
+    case "allow":
+      return "allow";
     default:
       return "ask";
   }

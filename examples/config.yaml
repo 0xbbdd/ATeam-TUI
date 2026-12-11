@@ -1,16 +1,18 @@
 version: 1
 
+harnesses: []
+
 planner:
-  harness: claude
+  harness: agy
 
 workers:
   coder:
     harness: codex
   researcher:
-    harness: gemini
+    harness: codex
 
 reviewer:
-  harness: claude
+  harness: codex
 
 defaultWorker:
   harness: codex

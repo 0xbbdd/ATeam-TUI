@@ -32,9 +32,9 @@ describe("config", () => {
     const config = loadConfig(cwd);
 
     expect(config).toEqual(defaultConfig);
-    expect(config.planner).toEqual({ harness: "claude" });
+    expect(config.planner).toEqual({ harness: "agy" });
     expect(config.workers.coder).toEqual({ harness: "codex" });
-    expect(config.workers.researcher).toEqual({ harness: "gemini" });
+    expect(config.workers.researcher).toEqual({ harness: "codex" });
     expect(config.defaultWorker).toEqual({ harness: "codex" });
     expect(config.orchestration.maxConcurrency).toBe(4);
     expect(config.orchestration.maxRetries).toBe(2);
@@ -74,7 +74,7 @@ describe("config", () => {
       prompt: "prompts/planner.md"
     });
     expect(config.workers.coder).toEqual({ harness: "claude" });
-    expect(config.workers.researcher).toEqual({ harness: "gemini" });
+    expect(config.workers.researcher).toEqual({ harness: "codex" });
     expect(config.reviewer).toEqual({ harness: "gemini" });
     expect(config.defaultWorker).toEqual({ harness: "codex" });
     expect(config.orchestration).toEqual({
@@ -128,7 +128,7 @@ describe("config", () => {
     expect(existsSync(configPath)).toBe(true);
     expect(loadConfig(cwd)).toEqual(defaultConfig);
     expect(() => saveDefaultConfig(cwd)).toThrow(ConfigError);
-    expect(readFileSync(configPath, "utf8")).toContain("harness: claude");
+    expect(readFileSync(configPath, "utf8")).toContain("harness: agy");
 
     const project = makeTempDirectory();
     const initialized = initProject(project);

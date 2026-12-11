@@ -7,7 +7,23 @@ import {
   usePaste,
   useWindowSize
 } from "ink";
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from "react";
+import type {
+  TuiAgentStatus,
+  TuiManagementController,
+  TuiManagementSnapshot,
+  TuiManagementUpdate,
+  TuiPermissionPolicy,
+  TuiRunSummary,
+  TuiTab
+} from "./management.js";
 import type { TuiState, TuiStore, TuiTask, TuiWorker } from "./store.js";
 
 export interface TuiRunResult {
@@ -25,6 +41,7 @@ export interface ATeamAppProps {
   runGoal: TuiRunGoal;
   cwd?: string;
   onExit?: () => void;
+  managementController?: TuiManagementController;
 }
 
 export interface RunTuiOptions {
@@ -32,6 +49,7 @@ export interface RunTuiOptions {
   cwd: string;
   runGoal: TuiRunGoal;
   close?: () => void | Promise<void>;
+  managementController?: TuiManagementController;
 }
 
 interface ComposerState {
@@ -39,13 +57,50 @@ interface ComposerState {
   cursor: number;
 }
 
+interface SaveState {
+  status: "idle" | "saving" | "saved" | "error";
+  message: string;
+}
+
+interface RefreshState {
+  status: "idle" | "refreshing" | "error";
+  message: string;
+}
+
+type ConfigField = keyof TuiManagementUpdate;
+
 const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
+const EMPTY_SAVE_STATE: SaveState = { status: "idle", message: "" };
+const EMPTY_REFRESH_STATE: RefreshState = { status: "idle", message: "" };
+
+const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
+  { id: "dashboard", label: "Dashboard", short: "Dash" },
+  { id: "chat", label: "Chat", short: "Chat" },
+  { id: "config", label: "Config", short: "Config" },
+  { id: "agents", label: "Agents", short: "Agents" },
+  { id: "runs", label: "Runs", short: "Runs" }
+];
+
+const CONFIG_FIELDS: ReadonlyArray<{ key: ConfigField; label: string }> = [
+  { key: "plannerHarness", label: "Planner harness" },
+  { key: "workerHarness", label: "Worker harness" },
+  { key: "permissionPolicy", label: "Permission policy" },
+  { key: "maxConcurrency", label: "Max concurrency" }
+];
+
+const PERMISSION_POLICIES: ReadonlyArray<TuiPermissionPolicy> = [
+  "ask",
+  "allow",
+  "deny",
+  "safe"
+];
 
 export function ATeamApp({
   store,
   runGoal,
   cwd,
-  onExit
+  onExit,
+  managementController
 }: ATeamAppProps): React.JSX.Element {
   const state = useSyncExternalStore(
     store.subscribe,
@@ -54,19 +109,73 @@ export function ATeamApp({
   );
   const { exit } = useApp();
   const { columns, rows } = useWindowSize();
+  const displayCwd = cwd ?? state.cwd;
+  const [activeTab, setActiveTab] = useState<TuiTab>("dashboard");
+  const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
+    fallbackManagementSnapshot(store.getSnapshot())
+  );
+  const [selectedConfigField, setSelectedConfigField] = useState(0);
+  const [saveState, setSaveState] = useState<SaveState>(EMPTY_SAVE_STATE);
+  const [refreshState, setRefreshState] =
+    useState<RefreshState>(EMPTY_REFRESH_STATE);
+  const [configDirty, setConfigDirty] = useState(false);
   const [composer, setComposer] = useState<ComposerState>(EMPTY_COMPOSER);
   const [scrollOffset, setScrollOffset] = useState(0);
   const composerRef = useRef(composer);
   const quittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const previousBusyRef = useRef(state.busy);
 
-  const transcriptLimit = Math.max(4, Math.min(16, rows - 18));
+  const transcriptLimit = Math.max(4, Math.min(16, rows - 20));
   const visibleTranscript = useMemo(
     () => getVisibleTranscript(state.transcript, transcriptLimit, scrollOffset),
     [state.transcript, transcriptLimit, scrollOffset]
   );
-  const hiddenOlder = state.transcript.length > visibleTranscript.length + scrollOffset;
+  const hiddenOlder =
+    state.transcript.length > visibleTranscript.length + scrollOffset;
   const hiddenNewer = scrollOffset > 0;
-  const displayCwd = cwd ?? state.cwd;
+
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    []
+  );
+
+  const refreshManagement = useCallback(async (): Promise<void> => {
+    if (!managementController) return;
+    setRefreshState({ status: "refreshing", message: "" });
+    try {
+      const next = await managementController.refresh();
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setConfigDirty(false);
+      setSaveState(EMPTY_SAVE_STATE);
+      setRefreshState(EMPTY_REFRESH_STATE);
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setRefreshState({
+        status: "error",
+        message: `Refresh failed: ${errorMessage(error)}`
+      });
+    }
+  }, [managementController]);
+
+  useEffect(() => {
+    void refreshManagement();
+  }, [refreshManagement]);
+
+  useEffect(() => {
+    if (previousBusyRef.current && !state.busy) {
+      void refreshManagement();
+    }
+    previousBusyRef.current = state.busy;
+  }, [refreshManagement, state.busy]);
+
+  const switchTab = useCallback((tab: TuiTab): void => {
+    setActiveTab(tab);
+    if (tab !== "chat") setScrollOffset(0);
+  }, []);
 
   const updateComposer = useCallback(
     (updater: (current: ComposerState) => ComposerState): void => {
@@ -95,7 +204,7 @@ export function ATeamApp({
       if (goal.length === 0) return;
 
       if (goal.startsWith("/")) {
-        executeSlashCommand(goal, state, store, quit);
+        executeSlashCommand(goal, state, store, quit, switchTab);
         return;
       }
       if (state.busy) {
@@ -118,18 +227,55 @@ export function ATeamApp({
           store.failRun(error);
         });
     },
-    [quit, runGoal, state, store, updateComposer]
+    [quit, runGoal, state, store, switchTab, updateComposer]
   );
+
+  const changeConfigValue = useCallback(
+    (delta: number): void => {
+      const field = CONFIG_FIELDS[selectedConfigField]?.key;
+      if (!field) return;
+      setManagement((current) => adjustManagement(current, field, delta));
+      setConfigDirty(true);
+      setSaveState(EMPTY_SAVE_STATE);
+    },
+    [selectedConfigField]
+  );
+
+  const saveConfig = useCallback(async (): Promise<void> => {
+    if (!managementController) {
+      setSaveState({
+        status: "error",
+        message: "Save failed: management controller is not connected."
+      });
+      return;
+    }
+
+    setSaveState({ status: "saving", message: "Saving configuration…" });
+    const update = managementUpdate(management);
+    try {
+      const next = await managementController.save(update);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setConfigDirty(false);
+      setSaveState({ status: "saved", message: "Saved." });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setSaveState({
+        status: "error",
+        message: `Save failed: ${errorMessage(error)}`
+      });
+    }
+  }, [management, managementController]);
 
   usePaste(
     (text) => {
-      if (state.permissionModal) return;
+      if (activeTab !== "chat" || state.permissionModal) return;
       updateComposer((current) => {
         const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
         return insertText(current, normalized);
       });
     },
-    { isActive: state.permissionModal === null }
+    { isActive: activeTab === "chat" && state.permissionModal === null }
   );
 
   useInput((input, key) => {
@@ -159,6 +305,10 @@ export function ATeamApp({
       return;
     }
 
+    // Ctrl+C is reserved for cancellation/exit. In legacy terminals Ctrl+1
+    // and Ctrl+3 can be indistinguishable from Ctrl+A/C, so numbered tab
+    // shortcuts are recognized when the terminal reports them distinctly
+    // (for example, through the Kitty keyboard protocol).
     if (key.ctrl && input.toLowerCase() === "c") {
       if (state.busy) {
         store.cancelActiveRun();
@@ -167,6 +317,52 @@ export function ATeamApp({
       }
       return;
     }
+
+    const shortcutTab = tabFromShortcut(input, key.ctrl);
+    if (shortcutTab) {
+      switchTab(shortcutTab);
+      return;
+    }
+
+    if (key.tab) {
+      switchTab(cycleTab(activeTab, key.shift ? -1 : 1));
+      return;
+    }
+
+    if (key.ctrl && input.toLowerCase() === "r") {
+      void refreshManagement();
+      return;
+    }
+
+    if (activeTab === "config") {
+      if (key.ctrl && input.toLowerCase() === "s") {
+        void saveConfig();
+        return;
+      }
+      if (key.upArrow) {
+        setSelectedConfigField((current) =>
+          wrapIndex(current - 1, CONFIG_FIELDS.length)
+        );
+        return;
+      }
+      if (key.downArrow) {
+        setSelectedConfigField((current) =>
+          wrapIndex(current + 1, CONFIG_FIELDS.length)
+        );
+        return;
+      }
+      if (key.leftArrow) {
+        changeConfigValue(-1);
+        return;
+      }
+      if (key.rightArrow) {
+        changeConfigValue(1);
+        return;
+      }
+      return;
+    }
+
+    if (activeTab !== "chat") return;
 
     if (key.ctrl && (input.toLowerCase() === "j" || input === "\n")) {
       updateComposer((current) => insertText(current, "\n"));
@@ -241,11 +437,243 @@ export function ATeamApp({
     <Box flexDirection="column" width="100%" paddingX={1}>
       <Header
         state={state}
+        snapshot={management}
         cwd={displayCwd}
+        columns={columns}
+        activeTab={activeTab}
         statusColor={statusColor}
         busyLabel={busyLabel}
       />
 
+      {activeTab === "dashboard" ? (
+        <DashboardPage snapshot={management} wide={wide} />
+      ) : null}
+      {activeTab === "chat" ? (
+        <ChatPage
+          state={state}
+          composer={composer}
+          visibleTranscript={visibleTranscript}
+          hiddenOlder={hiddenOlder}
+          hiddenNewer={hiddenNewer}
+          wide={wide}
+        />
+      ) : null}
+      {activeTab === "config" ? (
+        <ConfigPage
+          snapshot={management}
+          selectedIndex={selectedConfigField}
+          saveState={saveState}
+          dirty={configDirty}
+          hasController={managementController !== undefined}
+        />
+      ) : null}
+      {activeTab === "agents" ? (
+        <AgentsPage agents={management.agents} />
+      ) : null}
+      {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
+
+      {state.permissionModal ? (
+        <PermissionModal state={state.permissionModal} />
+      ) : null}
+
+      <Footer
+        activeTab={activeTab}
+        state={state}
+        columns={columns}
+        refreshState={refreshState}
+      />
+    </Box>
+  );
+}
+
+export const TuiApp = ATeamApp;
+
+export async function runTui(options: RunTuiOptions): Promise<void> {
+  const { store, cwd, runGoal, close, managementController } = options;
+  const instance = render(
+    <ATeamApp
+      store={store}
+      cwd={cwd}
+      runGoal={runGoal}
+      {...(managementController ? { managementController } : {})}
+    />,
+    {
+      exitOnCtrlC: false,
+      patchConsole: true,
+      // Ctrl+1..5 is only distinguishable from Ctrl+A/C in enhanced-keyboard
+      // terminals, so opt into Ink's guarded Kitty protocol auto-detection.
+      kittyKeyboard: {
+        mode: "auto",
+        flags: ["disambiguateEscapeCodes", "reportAllKeysAsEscapeCodes"]
+      }
+    }
+  );
+
+  try {
+    await instance.waitUntilExit();
+  } finally {
+    store.cancelActiveRun("TUI closed");
+    try {
+      if (close) await close();
+    } finally {
+      instance.unmount();
+    }
+  }
+}
+
+function Header({
+  state,
+  snapshot,
+  cwd,
+  columns,
+  activeTab,
+  statusColor,
+  busyLabel
+}: {
+  state: TuiState;
+  snapshot: TuiManagementSnapshot;
+  cwd: string;
+  columns: number;
+  activeTab: TuiTab;
+  statusColor: string;
+  busyLabel: string;
+}): React.JSX.Element {
+  const wide = columns >= 92;
+  return (
+    <Box
+      flexDirection="column"
+      borderStyle="round"
+      borderColor={statusColor}
+      paddingX={1}
+    >
+      <Box justifyContent="space-between">
+        <Box>
+          <Text bold color="cyan">
+            ATeam-TUI
+          </Text>
+          <Text dimColor>
+            {wide ? " · unified agent team workbench" : ` · ${activeTab}`}
+          </Text>
+        </Box>
+        <Text color={statusColor} bold>
+          {statusIcon(state.runStatus)} {state.runStatus} · {busyLabel}
+        </Text>
+      </Box>
+
+      <Box marginTop={1}>
+        {TABS.map((tab, index) => {
+          const selected = tab.id === activeTab;
+          const label = wide ? tab.label : tab.short;
+          return (
+            <Text
+              key={tab.id}
+              {...(selected
+                ? { color: "black", backgroundColor: "cyan" }
+                : { dimColor: true })}
+              bold={selected}
+            >
+              {` ${index + 1} ${label} `}
+            </Text>
+          );
+        })}
+      </Box>
+
+      <Box justifyContent="space-between">
+        <Text dimColor wrap="truncate-middle">
+          cwd: {cwd} · planner:{" "}
+          <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
+          <Text color="white">{snapshot.workerHarness}</Text>
+        </Text>
+        <Text dimColor>Tab / Ctrl+1..5 switch · Ctrl+R refresh</Text>
+      </Box>
+    </Box>
+  );
+}
+
+function DashboardPage({
+  snapshot,
+  wide
+}: {
+  snapshot: TuiManagementSnapshot;
+  wide: boolean;
+}): React.JSX.Element {
+  const installed = snapshot.agents.filter((agent) => agent.installed).length;
+  const unavailable = snapshot.agents.length - installed;
+  const recentRuns = snapshot.runs.slice(0, 5);
+
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Box flexDirection={wide ? "row" : "column"}>
+        <Panel title="Configuration" width={wide ? "50%" : "100%"}>
+          <Text wrap="truncate-middle">
+            <Text dimColor>file </Text>
+            <Text color="white">{snapshot.configPath}</Text>
+          </Text>
+          <Text>
+            <Text dimColor>planner </Text>
+            <Text color="cyan">{snapshot.plannerHarness}</Text>
+            <Text dimColor> · worker </Text>
+            <Text color="magenta">{snapshot.workerHarness}</Text>
+          </Text>
+          <Text>
+            <Text dimColor>permissions </Text>
+            {snapshot.permissionPolicy}
+            <Text dimColor> · concurrency </Text>
+            {snapshot.maxConcurrency}
+          </Text>
+        </Panel>
+
+        <Panel
+          title="Team health"
+          width={wide ? "50%" : "100%"}
+          marginLeft={wide ? 1 : 0}
+          marginTop={wide ? 0 : 1}
+        >
+          <Text>
+            <Text color={unavailable === 0 ? "green" : "yellow"}>
+              {unavailable === 0 ? "✓" : "!"}
+            </Text>{" "}
+            {installed}/{snapshot.agents.length} harnesses ready
+          </Text>
+          <Text dimColor>
+            {snapshot.agents.length === 0
+              ? "No harness information available."
+              : unavailable === 0
+                ? "All configured agents are available."
+                : `${unavailable} harness${unavailable === 1 ? "" : "es"} need attention.`}
+          </Text>
+          <Text dimColor>Press 4 to inspect Agents.</Text>
+        </Panel>
+      </Box>
+
+      <Panel title="Recent runs" marginTop={1}>
+        {recentRuns.length === 0 ? (
+          <Text dimColor>No runs recorded yet.</Text>
+        ) : (
+          recentRuns.map((run) => <RunRow key={run.id} run={run} compact />)
+        )}
+      </Panel>
+    </Box>
+  );
+}
+
+function ChatPage({
+  state,
+  composer,
+  visibleTranscript,
+  hiddenOlder,
+  hiddenNewer,
+  wide
+}: {
+  state: TuiState;
+  composer: ComposerState;
+  visibleTranscript: TuiState["transcript"];
+  hiddenOlder: boolean;
+  hiddenNewer: boolean;
+  wide: boolean;
+}): React.JSX.Element {
+  return (
+    <Box flexDirection="column">
       <Box
         marginTop={1}
         flexDirection="column"
@@ -274,36 +702,19 @@ export function ATeamApp({
       </Box>
 
       <Box flexDirection={wide ? "row" : "column"} marginTop={1}>
-        <Box
-          flexGrow={1}
-          width={wide ? "50%" : "100%"}
-          flexDirection="column"
-          borderStyle="round"
-          borderColor="gray"
-          paddingX={1}
-        >
-          <Text bold color="cyan">
-            Task graph
-          </Text>
+        <Panel title="Task graph" width={wide ? "50%" : "100%"}>
           {state.tasks.length === 0 ? (
             <Text dimColor>No plan yet.</Text>
           ) : (
             state.tasks.map((task) => <TaskRow key={task.id} task={task} />)
           )}
-        </Box>
-        <Box
-          flexGrow={1}
+        </Panel>
+        <Panel
+          title="Workers"
           width={wide ? "50%" : "100%"}
-          flexDirection="column"
-          borderStyle="round"
-          borderColor="gray"
-          paddingX={1}
           marginLeft={wide ? 1 : 0}
           marginTop={wide ? 0 : 1}
         >
-          <Text bold color="cyan">
-            Workers
-          </Text>
           {state.workers.length === 0 ? (
             <Text dimColor>Workers appear here after planning.</Text>
           ) : (
@@ -311,12 +722,8 @@ export function ATeamApp({
               <WorkerRow key={worker.taskId} worker={worker} />
             ))
           )}
-        </Box>
+        </Panel>
       </Box>
-
-      {state.permissionModal ? (
-        <PermissionModal state={state.permissionModal} />
-      ) : null}
 
       <Box
         marginTop={1}
@@ -332,82 +739,243 @@ export function ATeamApp({
           <ComposerView composer={composer} />
         </Box>
         <Text dimColor wrap="truncate-end">
-          Enter send · Ctrl+J newline · Ctrl+C {state.busy ? "cancel" : "quit"} ·
-          PgUp/PgDn scroll · /help
+          Enter send · Ctrl+J newline · Ctrl+C{" "}
+          {state.busy ? "cancel" : "quit"} · PgUp/PgDn scroll · /help
         </Text>
-      </Box>
-
-      <Box justifyContent="space-between" marginTop={0}>
-        <Text dimColor>
-          {state.busy
-            ? "Planner is coordinating the team. Cancel with Ctrl+C."
-            : "Planner ready. Workers are managed automatically."}
-        </Text>
-        <Text dimColor>{columns > 0 ? `${columns} cols` : ""}</Text>
       </Box>
     </Box>
   );
 }
 
-export const TuiApp = ATeamApp;
-
-export async function runTui(options: RunTuiOptions): Promise<void> {
-  const { store, cwd, runGoal, close } = options;
-  const instance = render(<ATeamApp store={store} cwd={cwd} runGoal={runGoal} />, {
-    exitOnCtrlC: false,
-    patchConsole: true
-  });
-
-  try {
-    await instance.waitUntilExit();
-  } finally {
-    store.cancelActiveRun("TUI closed");
-    try {
-      if (close) await close();
-    } finally {
-      instance.unmount();
-    }
-  }
-}
-
-function Header({
-  state,
-  cwd,
-  statusColor,
-  busyLabel
+function ConfigPage({
+  snapshot,
+  selectedIndex,
+  saveState,
+  dirty,
+  hasController
 }: {
-  state: TuiState;
-  cwd: string;
-  statusColor: string;
-  busyLabel: string;
+  snapshot: TuiManagementSnapshot;
+  selectedIndex: number;
+  saveState: SaveState;
+  dirty: boolean;
+  hasController: boolean;
 }): React.JSX.Element {
   return (
     <Box
+      marginTop={1}
       flexDirection="column"
       borderStyle="round"
-      borderColor={statusColor}
+      borderColor="cyan"
       paddingX={1}
     >
       <Box justifyContent="space-between">
-        <Box>
-          <Text bold color="cyan">
-            ATeam
-          </Text>
-          <Text dimColor> · planner-worker orchestration</Text>
-        </Box>
-        <Text color={statusColor} bold>
-          {statusIcon(state.runStatus)} {state.runStatus} · {busyLabel}
+        <Text bold color="cyan">
+          Configuration
+        </Text>
+        <Text dimColor wrap="truncate-middle">
+          {snapshot.configPath}
         </Text>
       </Box>
-      <Text dimColor wrap="truncate-middle">
-        cwd: {cwd}
-      </Text>
-      <Text dimColor>
-        planner: <Text color="white">{state.plannerHarness}</Text> · protocol:{" "}
-        <Text color="white">{state.protocolVersion}</Text>
-        {state.runId ? ` · run: ${state.runId}` : ""}
-      </Text>
+
+      <Box flexDirection="column" marginTop={1}>
+        {CONFIG_FIELDS.map((field, index) => {
+          const selected = index === selectedIndex;
+          return (
+            <Text
+              key={field.key}
+              {...(selected ? { color: "cyan" } : {})}
+              wrap="truncate-middle"
+            >
+              {selected ? "›" : " "} {field.label.padEnd(20)}
+              <Text dimColor>◂ </Text>
+              <Text bold>{configValue(snapshot, field.key)}</Text>
+              <Text dimColor> ▸</Text>
+            </Text>
+          );
+        })}
+      </Box>
+
+      <Box marginTop={1} justifyContent="space-between">
+        <Text
+          color={
+            saveState.status === "error"
+              ? "red"
+              : saveState.status === "saved"
+                ? "green"
+                : saveState.status === "saving"
+                  ? "yellow"
+                  : "gray"
+          }
+        >
+          {saveState.message ||
+            (dirty
+              ? "Unsaved changes"
+              : hasController
+                ? "Configuration synchronized"
+                : "Management controller not connected")}
+        </Text>
+        <Text dimColor>↑/↓ field · ←/→ value · Ctrl+S save</Text>
+      </Box>
     </Box>
+  );
+}
+
+function AgentsPage({ agents }: { agents: TuiAgentStatus[] }): React.JSX.Element {
+  const ready = agents.filter((agent) => agent.installed).length;
+  return (
+    <Box
+      marginTop={1}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="gray"
+      paddingX={1}
+    >
+      <Box justifyContent="space-between">
+        <Text bold color="cyan">
+          Agent health
+        </Text>
+        <Text color={ready === agents.length ? "green" : "yellow"}>
+          {ready}/{agents.length} ready
+        </Text>
+      </Box>
+      {agents.length === 0 ? (
+        <Text dimColor>No harnesses configured.</Text>
+      ) : (
+        agents.map((agent) => <AgentRow key={agent.id} agent={agent} />)
+      )}
+    </Box>
+  );
+}
+
+function RunsPage({ runs }: { runs: TuiRunSummary[] }): React.JSX.Element {
+  return (
+    <Box
+      marginTop={1}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="gray"
+      paddingX={1}
+    >
+      <Box justifyContent="space-between">
+        <Text bold color="cyan">
+          Run history
+        </Text>
+        <Text dimColor>{runs.length} total</Text>
+      </Box>
+      {runs.length === 0 ? (
+        <Text dimColor>No runs recorded yet.</Text>
+      ) : (
+        runs.map((run) => <RunRow key={run.id} run={run} />)
+      )}
+    </Box>
+  );
+}
+
+function Footer({
+  activeTab,
+  state,
+  columns,
+  refreshState
+}: {
+  activeTab: TuiTab;
+  state: TuiState;
+  columns: number;
+  refreshState: RefreshState;
+}): React.JSX.Element {
+  let hint: string;
+  switch (activeTab) {
+    case "chat":
+      hint = state.busy
+        ? "Planner is coordinating the team · Ctrl+C cancel · Tab switch"
+        : "Planner ready · Ctrl+J newline · PgUp/PgDn scroll · Tab switch";
+      break;
+    case "config":
+      hint = "↑/↓ fields · ←/→ values · Ctrl+S save · Tab switch";
+      break;
+    default:
+      hint = "Ctrl+R refresh · Ctrl+1..5/Tab switch · Ctrl+C quit";
+  }
+
+  return (
+    <Box justifyContent="space-between" marginTop={1}>
+      <Text color={refreshState.status === "error" ? "red" : "gray"}>
+        {refreshState.message || hint}
+      </Text>
+      <Text dimColor>{columns > 0 ? `${columns} cols` : ""}</Text>
+    </Box>
+  );
+}
+
+function Panel({
+  title,
+  children,
+  width = "100%",
+  marginLeft = 0,
+  marginTop = 0
+}: {
+  title: string;
+  children: React.ReactNode;
+  width?: number | `${number}%`;
+  marginLeft?: number;
+  marginTop?: number;
+}): React.JSX.Element {
+  return (
+    <Box
+      width={width}
+      marginLeft={marginLeft}
+      marginTop={marginTop}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="gray"
+      paddingX={1}
+    >
+      <Text bold color="cyan">
+        {title}
+      </Text>
+      {children}
+    </Box>
+  );
+}
+
+function AgentRow({ agent }: { agent: TuiAgentStatus }): React.JSX.Element {
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Text wrap="truncate-middle">
+        <Text color={agent.installed ? "green" : "red"}>
+          {agent.installed ? "✓" : "✗"}
+        </Text>{" "}
+        <Text bold>{agent.id}</Text>{" "}
+        <Text dimColor>
+          {agent.name} · {agent.protocol}
+        </Text>
+      </Text>
+      <Text dimColor wrap="truncate-middle">
+        {agent.command}
+      </Text>
+      {agent.error ? (
+        <Text color="red" wrap="truncate-middle">
+          {agent.error}
+        </Text>
+      ) : null}
+    </Box>
+  );
+}
+
+function RunRow({
+  run,
+  compact = false
+}: {
+  run: TuiRunSummary;
+  compact?: boolean;
+}): React.JSX.Element {
+  const presentation = runPresentation(run.status);
+  return (
+    <Text wrap="truncate-middle">
+      <Text color={presentation.color}>{presentation.icon}</Text>{" "}
+      <Text bold>{run.id}</Text> <Text dimColor>{run.status}</Text>{" "}
+      {compact ? "" : `${run.createdAt} `}
+      {run.goal}
+    </Text>
   );
 }
 
@@ -465,7 +1033,10 @@ function PermissionModal({
 }: {
   state: NonNullable<TuiState["permissionModal"]>;
 }): React.JSX.Element {
-  const title = state.request.toolCall.title ?? state.request.toolCall.name ?? "Tool request";
+  const title =
+    state.request.toolCall.title ??
+    state.request.toolCall.name ??
+    "Tool request";
   const kind = state.request.toolCall.kind ?? "unknown";
   return (
     <Box
@@ -532,7 +1103,8 @@ function executeSlashCommand(
   commandLine: string,
   state: TuiState,
   store: TuiStore,
-  quit: () => void
+  quit: () => void,
+  switchTab: (tab: TuiTab) => void
 ): void {
   const [command = "", ...args] = commandLine.trim().split(/\s+/);
   switch (command.toLowerCase()) {
@@ -545,6 +1117,21 @@ function executeSlashCommand(
       return;
     case "/workers":
       store.addSystemMessage(workersText(state));
+      return;
+    case "/dashboard":
+      switchTab("dashboard");
+      return;
+    case "/chat":
+      switchTab("chat");
+      return;
+    case "/config":
+      switchTab("config");
+      return;
+    case "/agents":
+      switchTab("agents");
+      return;
+    case "/runs":
+      switchTab("runs");
       return;
     case "/help":
       store.addSystemMessage(helpText());
@@ -592,8 +1179,11 @@ function workersText(state: TuiState): string {
 function helpText(): string {
   return [
     "Commands: /new, /status, /workers, /help, /quit",
+    "Navigate: /dashboard, /chat, /config, /agents, /runs",
+    "Tabs: Ctrl+1..5, Tab, Shift+Tab.",
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
+    "Ctrl+R refreshes management data.",
     "Ctrl+C cancels while busy; otherwise it exits.",
     "PageUp/PageDown scrolls the conversation.",
     "Permission dialog: ↑/↓ select, Enter confirm, Esc cancel."
@@ -653,6 +1243,23 @@ function taskStatusPresentation(status: TuiTask["status"]): {
   }
 }
 
+function runPresentation(status: string): { icon: string; color: string } {
+  switch (status) {
+    case "completed":
+      return { icon: "✓", color: "green" };
+    case "failed":
+      return { icon: "✗", color: "red" };
+    case "cancelled":
+      return { icon: "−", color: "yellow" };
+    case "running":
+    case "executing":
+    case "planning":
+      return { icon: "◐", color: "cyan" };
+    default:
+      return { icon: "○", color: "gray" };
+  }
+}
+
 function runStatusColor(status: TuiState["runStatus"]): string {
   switch (status) {
     case "completed":
@@ -683,6 +1290,115 @@ function statusIcon(status: TuiState["runStatus"]): string {
   }
 }
 
+function fallbackManagementSnapshot(
+  state: TuiState
+): TuiManagementSnapshot {
+  return {
+    configPath: "~/.ateam/config.yaml",
+    plannerHarness: state.plannerHarness,
+    workerHarness: "codex",
+    permissionPolicy: "ask",
+    maxConcurrency: 4,
+    agents: [],
+    runs: []
+  };
+}
+
+function managementUpdate(
+  snapshot: TuiManagementSnapshot
+): TuiManagementUpdate {
+  return {
+    plannerHarness: snapshot.plannerHarness,
+    workerHarness: snapshot.workerHarness,
+    permissionPolicy: snapshot.permissionPolicy,
+    maxConcurrency: snapshot.maxConcurrency
+  };
+}
+
+function adjustManagement(
+  snapshot: TuiManagementSnapshot,
+  field: ConfigField,
+  delta: number
+): TuiManagementSnapshot {
+  switch (field) {
+    case "plannerHarness":
+      return {
+        ...snapshot,
+        plannerHarness: cycleHarness(snapshot, snapshot.plannerHarness, delta)
+      };
+    case "workerHarness":
+      return {
+        ...snapshot,
+        workerHarness: cycleHarness(snapshot, snapshot.workerHarness, delta)
+      };
+    case "permissionPolicy":
+      return {
+        ...snapshot,
+        permissionPolicy: cycleValue(
+          PERMISSION_POLICIES,
+          snapshot.permissionPolicy,
+          delta
+        )
+      };
+    case "maxConcurrency":
+      return {
+        ...snapshot,
+        maxConcurrency: Math.max(
+          1,
+          Math.min(32, snapshot.maxConcurrency + delta)
+        )
+      };
+  }
+}
+
+function cycleHarness(
+  snapshot: TuiManagementSnapshot,
+  current: string,
+  delta: number
+): string {
+  const choices = unique([
+    ...snapshot.agents.map((agent) => agent.id),
+    current
+  ]);
+  return cycleValue(choices, current, delta);
+}
+
+function cycleValue<T extends string>(
+  values: ReadonlyArray<T>,
+  current: T,
+  delta: number
+): T {
+  if (values.length === 0) return current;
+  const index = values.indexOf(current);
+  if (index < 0) return values[0] ?? current;
+  return values[wrapIndex(index + delta, values.length)] ?? current;
+}
+
+function configValue(
+  snapshot: TuiManagementSnapshot,
+  field: ConfigField
+): string {
+  return String(snapshot[field]);
+}
+
+function tabFromShortcut(input: string, ctrl: boolean): TuiTab | undefined {
+  if (!ctrl || !/^[1-5]$/.test(input)) return undefined;
+  return TABS[Number(input) - 1]?.id;
+}
+
+function cycleTab(current: TuiTab, delta: number): TuiTab {
+  const index = TABS.findIndex((tab) => tab.id === current);
+  return TABS[wrapIndex(index + delta, TABS.length)]?.id ?? current;
+}
+
+function wrapIndex(index: number, length: number): number {
+  return ((index % length) + length) % length;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function insertText(current: ComposerState, text: string): ComposerState {
   return {
     draft:
@@ -706,4 +1422,8 @@ function deleteText(current: ComposerState, backspace: boolean): ComposerState {
 
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
 }

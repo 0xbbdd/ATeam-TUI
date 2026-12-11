@@ -1,74 +1,58 @@
-# ATeam CLI
+# ATeam-TUI
 
-ATeam CLI is a planner-worker agent team that connects to coding-agent harnesses through the
-[Agent Client Protocol (ACP)](https://agentclientprotocol.com/). The user talks only to the
-planner. The planner decomposes work into a task graph, ATeam schedules worker sessions, and
-reviewers verify results before the planner answers.
+ATeam-TUI is a terminal workbench for a planner-worker agent team. Running `ateam` opens a
+Codex-inspired Ink TUI where you can chat with the planner, edit global configuration, inspect
+agent health, and monitor persisted runs.
 
 ```text
-User / ACP frontend
-        │
-        ▼
-   ATeam planner ──────── event stream / final answer
-        │
-        ▼
-  deterministic orchestrator
-   ├── task DAG scheduler
-   ├── permission broker
-   ├── workspace isolation
-   └── SQLite state store
-        │
-        ├── Claude ACP session
-        ├── Codex ACP session
-        ├── Gemini ACP session
-        └── OpenCode ACP session
+ateam
+  ├── Dashboard   health, active config, recent runs
+  ├── Chat        planner conversation, task DAG, workers, permissions
+  ├── Config      edit planner/worker harness and orchestration defaults
+  ├── Agents      inspect ACP harness installation and protocol
+  └── Runs        inspect persisted runs and task history
 ```
 
-ATeam is a bidirectional ACP application:
+ATeam is still a bidirectional ACP application internally:
 
-- **ACP Agent upward**: `ateam acp` negotiates ACP v1 or ACP v2 and exposes a planner session to Zed or another ACP client.
-- **ACP Client downward**: ATeam launches and manages ACP v1 or ACP v2 coding-agent harnesses over stdio.
-- **Worker isolation**: workers cannot talk to the user directly; all results return to the
-  planner through the orchestrator.
+- the planner and workers are executed through ACP v1 or ACP v2 downstream clients;
+- the orchestrator owns the DAG, retries, reviews, permissions, timeouts and worktrees;
+- the user only talks to the planner.
 
 ## Features
 
-- Planner / worker / reviewer role orchestration
-- Dual ACP v1/v2 upstream negotiation over stdio
+- Codex-inspired unified Ink TUI
+- Global home-level configuration at `~/.ateam/config.yaml`
+- First launch automatically creates the config directory and file
+- Planner defaults to `agy`
+- Worker, reviewer and default worker agents default to `codex`
+- Planner / worker / reviewer task orchestration
 - ACP v1 and ACP v2 downstream harness support
-- Codex-inspired Ink TUI with streaming task and worker panels
-- Built-in harness presets for Claude Agent, Codex, Gemini CLI, OpenCode and GitHub Copilot CLI
-- Custom harness descriptors in `.ateam/team.yaml`
-- Validated task DAGs with dependency-aware concurrency
-- Structured planner and worker contracts with JSON-schema validation
-- Cancellation propagation and task timeouts
-- Conservative permission handling with optional upstream ACP approval
-- Git worktree isolation for write tasks
-- SQLite run, task, result and review persistence
-- Interactive planner chat and one-shot CLI modes
-- JSON-lines event output for automation
-- Subagent progress exposure when the upstream ACP client advertises `subagents`
+- Dual ACP v1/v2 agent API remains available to library users
+- Live task graph, worker panel and permission modal
+- Git worktree isolation and SQLite run persistence
+- Config editing, agent health checks and run monitoring from the TUI
 
 ## Requirements
 
-- Node.js **22.13+** (`node:sqlite` is used by the state store)
+- Node.js **22.13+**
 - pnpm 11+
-- At least one ACP-capable coding harness installed and authenticated
+- At least one compatible ACP harness installed and authenticated
 
-The built-in presets are:
+Built-in harnesses:
 
-| ID | Harness | Default command |
-|---|---|---|
-| `claude` | Claude Agent | `claude-agent-acp` |
-| `codex` | Codex | `codex-acp` |
-| `gemini` | Gemini CLI | `gemini --acp` |
-| `opencode` | OpenCode | `opencode acp` |
-| `copilot` | GitHub Copilot CLI | `copilot --acp --stdio` |
+| ID | Harness | Command | Protocol |
+|---|---|---|---|
+| `agy` | Antigravity | `agy acp` | ACP v1 |
+| `claude` | Claude Agent | `claude-agent-acp` | ACP v1 |
+| `codex` | Codex | `codex-acp` | ACP v1 |
+| `gemini` | Gemini CLI | `gemini --acp` | ACP v1 |
+| `opencode` | OpenCode | `opencode acp` | ACP v1 |
+| `copilot` | GitHub Copilot CLI | `copilot --acp --stdio` | ACP v1 |
 
-Use `ateam agent doctor` to check which executables are available. Authentication is handled by
-the harness itself or its ACP adapter.
+Custom harnesses can use either `protocol: acp-v1` or `protocol: acp-v2`.
 
-## Install from source
+## Install
 
 ```bash
 pnpm install
@@ -76,118 +60,99 @@ pnpm build
 npm link
 ```
 
-After linking:
+Launch:
 
 ```bash
-ateam --help
+ateam
 ```
 
-You can also run directly from source:
-
-```bash
-pnpm dev --help
-```
-
-## Quick start
-
-```bash
-# 1. Create project configuration and prompt templates
-ateam init
-
-# 2. Check harness availability
-ateam agent doctor
-
-# 3. Run one goal
-ateam run "Add an ACP client health check command"
-
-# 4. Or stay in a planner-only interactive session
-ateam chat
-```
-
-`ateam run` defaults to the permission policy in `.ateam/team.yaml`. Override it explicitly:
-
-```bash
-ateam run --permissions safe "Inspect the repository"
-ateam run --permissions allow "Implement and test the change"
-```
-
-Permission modes:
-
-- `safe`: allow read/search operations only
-- `ask`: prompt for every non-read operation
-- `deny`: reject all approval requests
-- `allow`: approve every offered option, including writes and commands
-
-Use `allow` only in a trusted workspace.
-
-## Connect an ACP frontend
-
-Start ATeam as an ACP agent over stdio:
-
-```bash
-ateam --cwd /path/to/project acp
-```
-
-Example Zed agent-server configuration:
-
-```json
-{
-  "agent_servers": {
-    "ATeam": {
-      "command": "ateam",
-      "args": ["--cwd", "/path/to/project", "acp"]
-    }
-  }
-}
-```
-
-The frontend sees the planner root session. If it advertises `subagents`, worker sessions are
-also exposed as child sessions with `subagent_update` announcements. If it does not, worker
-events stay on the planner session.
-
-Stdout is reserved for ACP JSON-RPC messages. Harness stderr and diagnostics go to stderr.
-
-## Configuration
-
-Running `ateam init` creates:
+The first launch creates:
 
 ```text
-.ateam/
-  team.yaml
-  prompts/
-    planner.md
-    reviewer.md
-    worker.md
+~/.ateam/
+  config.yaml
+  state.sqlite
   runs/
+  workspaces/
 ```
 
-Example:
+Use a different home/config location:
+
+```bash
+ATEAM_HOME=/path/to/home ateam
+ateam --config /path/to/config.yaml
+```
+
+Use a project directory different from the current shell:
+
+```bash
+ateam --cwd /path/to/project
+```
+
+## TUI navigation
+
+| Key | Action |
+|---|---|
+| `Ctrl+1` | Dashboard |
+| `Ctrl+2` | Chat |
+| `Ctrl+3` | Config |
+| `Ctrl+4` | Agents |
+| `Ctrl+5` | Runs |
+| `Tab` / `Shift+Tab` | Cycle tabs |
+| `Ctrl+R` | Refresh management data |
+| `Ctrl+C` | Cancel active run or quit |
+| `PgUp` / `PgDn` | Scroll transcript |
+
+Chat composer:
+
+| Key | Action |
+|---|---|
+| `Enter` | Send prompt |
+| `Ctrl+J` | Insert newline |
+| `Esc` | Clear composer |
+| `/help` | Chat help |
+| `/dashboard` | Open Dashboard |
+| `/config` | Open Config |
+| `/agents` | Open Agents |
+| `/runs` | Open Runs |
+| `/status` | Show current run status |
+| `/workers` | Show worker state |
+| `/new` | Reset conversation |
+| `/quit` | Exit ATeam-TUI |
+
+Config screen:
+
+- Up/Down selects a field.
+- Left/Right changes the value.
+- `Ctrl+S` saves to `~/.ateam/config.yaml`.
+- Changes apply to the next planner run.
+
+Permission modal:
+
+- Up/Down selects an option.
+- Enter confirms.
+- Esc cancels the request.
+
+## Global configuration
+
+Default `~/.ateam/config.yaml`:
 
 ```yaml
 version: 1
 
-# Optional custom ACP harnesses. Built-in IDs can be overridden here.
-harnesses:
-  - id: my-agent
-    name: My ACP Agent
-    command: my-agent
-    args: ["acp"]
-    env:
-      MY_AGENT_HOME: "${MY_AGENT_HOME}"
-    roles: [planner, worker, coder, researcher, reviewer]
-    protocol: acp-v1
+harnesses: []
 
 planner:
-  harness: claude
+  harness: agy
 
 workers:
   coder:
     harness: codex
   researcher:
-    harness: gemini
+    harness: codex
 
 reviewer:
-  harness: claude
+  harness: codex
 
 defaultWorker:
   harness: codex
@@ -211,139 +176,66 @@ permissions:
   deniedPaths: []
 ```
 
-Credentials should be supplied through environment variables or the harness's own credential
-store. Do not commit secrets to `team.yaml`.
+Add a custom harness:
 
-### Workspace behavior
-
-- `readonly` and `shared` tasks run in the project working directory.
-- `isolated` Git tasks run in a detached Git worktree under `.ateam/workspaces`.
-- `cleanup: false` retains worktrees so changes can be reviewed or merged manually.
-- `cleanup: true` removes ATeam-managed workspaces after the task.
-- Non-Git isolated tasks fall back to an empty temporary directory; ATeam intentionally does not
-  copy the complete project tree because that can include caches, credentials and large vendor
-  directories.
-- Automatic merge/conflict resolution is not part of the current release.
-
-## Commands
-
-| Command | Description |
-|---|---|
-| `ateam init` | Create `.ateam/team.yaml`, prompt templates and state directories |
-| `ateam run <goal>` | Run one planner-worker-reviewer turn |
-| `ateam chat` | Interactive planner-only conversation |
-| `ateam acp` | Serve ATeam as a dual ACP v1/v2 Agent over stdio |
-| `ateam agent list` | List built-in and configured harnesses |
-| `ateam agent doctor [id]` | Check configured harness executable availability |
-| `ateam team show` | Print the resolved configuration |
-| `ateam runs list` | List persisted runs |
-| `ateam task list <run-id>` | List tasks for a run |
-
-Global options:
-
-```bash
-ateam --cwd /path/to/project --config custom/team.yaml <command>
+```yaml
+harnesses:
+  - id: internal-v2
+    name: Internal ACP v2 Agent
+    command: internal-agent
+    args: ["acp"]
+    roles: [planner, worker, coder, researcher, reviewer]
+    protocol: acp-v2
 ```
 
-`run` options:
+Then select it from the TUI Config screen or bind it directly:
 
-```bash
-ateam run --json --permissions safe "goal"
+```yaml
+planner:
+  harness: internal-v2
 ```
 
-`--json` emits orchestration events as JSON lines followed by the final result object.
+## CLI surface
 
-## TUI
+ATeam-TUI intentionally no longer exposes `init`, `run`, `chat`, `acp`, `agent`, `team`, `runs`
+or `task` subcommands. The TUI is the primary surface.
 
-When `ateam chat` runs in a real TTY, it launches the Ink-based TUI instead of the fallback
-readline prompt. The TUI is inspired by Codex CLI's approach:
+Available flags:
 
-- header with cwd, planner harness, selected ACP protocol and run state
-- streaming conversation transcript with PgUp/PgDn scrolling
-- planner task checklist and worker status panel
-- live worker output and permission modal
-- multiline composer with slash-command discovery
-- `Enter` send, `Ctrl+J` newline, `Ctrl+C` cancel/quit
-- `/new`, `/status`, `/workers`, `/help`, `/quit`
-
-Permission requests are rendered as modal choices. In `safe`, `allow` or `deny` mode the modal
-is bypassed according to the configured policy. Non-TTY environments automatically use the
-readline fallback, which keeps CI and piped automation stable.
-
-## ACP versions
-
-ATeam serves both protocol versions from the same `ateam acp` process through the official
-protocol router:
-
-- clients requesting ACP v2 negotiate v2 and receive v2 prompt/state semantics;
-- clients requesting ACP v1 continue to use the stable v1 lifecycle;
-- custom downstream harnesses select their protocol with `protocol: acp-v1` or
-  `protocol: acp-v2`.
-
-ACP v2 prompts are acknowledged immediately with a `messageId`; foreground completion is
-reported through `state_update: idle`. ATeam handles this difference internally so the
-orchestrator keeps the same planner/worker contract for both protocol versions.
-
-## Team protocol
-
-The planner must return a JSON plan:
-
-```json
-{
-  "version": 1,
-  "intent": "short intent",
-  "tasks": [
-    {
-      "id": "t1",
-      "role": "researcher",
-      "title": "Inspect the codebase",
-      "instruction": "Find the relevant implementation",
-      "dependsOn": [],
-      "workspace": "readonly",
-      "acceptance": ["Relevant files and constraints are identified"],
-      "priority": "high"
-    }
-  ],
-  "finalization": {
-    "instruction": "Combine the results",
-    "reviewerRequired": false
-  }
-}
+```text
+-V, --version   show version
+--cwd <path>    project working directory
+--config <path> global config file
+-h, --help      show help
 ```
 
-Workers return:
-
-```json
-{
-  "taskId": "t1",
-  "status": "done",
-  "summary": "Result summary",
-  "changedFiles": [],
-  "artifacts": [],
-  "tests": [{ "command": "pnpm test", "status": "passed" }],
-  "blockers": []
-}
-```
-
-Malformed worker JSON is not treated as success. The task fails validation and can be retried
-only within the configured retry budget; malformed planner output fails the run.
+Non-interactive terminals print a short launcher summary instead of starting Ink.
 
 ## Architecture
 
-Detailed design notes are in [docs/architecture.md](docs/architecture.md).
-
-Core state machines:
+Detailed notes are in [docs/architecture.md](docs/architecture.md).
 
 ```text
-Run:   planning -> executing -> reviewing -> integrating -> completed
-                              └─────────> failed
-                              └─────────> cancelled
-
-Task:  queued -> running -> reviewing -> completed
-                     ├──────> blocked
-                     ├──────> failed
-                     └──────> cancelled
+Ink TUI
+  ├── Dashboard / Config / Agents / Runs
+  └── Chat screen
+        │
+        ▼
+  ATeam TUI store / event bus
+        │
+        ▼
+  deterministic orchestrator
+        ├── task DAG scheduler
+        ├── permission broker
+        ├── SQLite state
+        └── workspace manager
+              │
+              ├── ACP v1/v2 Planner
+              └── ACP v1/v2 Workers
 ```
+
+The upstream dual ACP v1/v2 agent router remains in the codebase for embedding ATeam in ACP
+clients, but it is no longer exposed as a CLI subcommand.
 
 ## Development
 
@@ -354,29 +246,11 @@ pnpm build
 pnpm check
 ```
 
-The integration suite includes a fake ACP harness and an in-process ACP server test. It does not
-require a real model account.
-
-## Security model
-
-- ACP session working directories must be inside the `--cwd` root when using `ateam acp`.
-- Worker processes are launched in their own process group on POSIX and the group is terminated
-  during shutdown to avoid orphaned tools.
-- Path allow/deny rules are checked against canonicalized paths, including symlink targets.
-- If an allow-list is configured, permission requests without file locations fail closed.
-- Upstream request cancellation and connection closure abort the active orchestration run.
-
 ## Current limitations
 
-- ACP v2 is a Preview protocol; ATeam pins the SDK version because v2 wire/API details may still change.
-- One active prompt turn per upstream ACP connection.
-- Worker-to-worker direct communication is intentionally unsupported.
-- Nested delegation is represented in configuration but capped at one level in the current
-  orchestrator.
-- `runBudgetUSD` is reserved for the usage-pricing layer and is not yet enforced.
+- ACP v2 is a Preview protocol and the SDK version is pinned.
+- One active prompt turn per session.
+- Worker-to-worker direct communication is unsupported.
+- `runBudgetUSD` is reserved but not yet enforced.
 - Automatic worktree merge is not implemented.
-- Real harness compatibility depends on the installed adapter version and its ACP capabilities.
-
-## License
-
-MIT
+- Real harness compatibility depends on the installed adapter and authentication state.

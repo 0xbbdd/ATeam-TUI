@@ -1,7 +1,7 @@
 {
-  "name": "@0xbbdd/ateam-cli",
-  "version": "0.2.0",
-  "description": "Agent team orchestration CLI over the Agent Client Protocol (ACP)",
+  "name": "@0xbbdd/ateam-tui",
+  "version": "0.3.0",
+  "description": "ATeam-TUI unified planner-worker agent workbench over ACP",
   "type": "module",
   "bin": {
     "ateam": "./dist/cli/index.js"
@@ -45,11 +45,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/0xbbdd/ATeam-CLI.git"
+    "url": "git+https://github.com/0xbbdd/ATeam-TUI.git"
   },
-  "homepage": "https://github.com/0xbbdd/ATeam-CLI",
+  "homepage": "https://github.com/0xbbdd/ATeam-TUI",
   "bugs": {
-    "url": "https://github.com/0xbbdd/ATeam-CLI/issues"
+    "url": "https://github.com/0xbbdd/ATeam-TUI/issues"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.14.0",

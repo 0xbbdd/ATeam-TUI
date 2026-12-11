@@ -13,6 +13,23 @@ const allRoles = [
 
 export const builtinHarnesses: readonly HarnessDescriptor[] = [
   {
+    id: "agy",
+    name: "Antigravity",
+    command: "agy",
+    args: ["acp"],
+    roles: [...allRoles],
+    protocol: "acp-v1",
+    description: "Google Antigravity CLI in native ACP mode.",
+    requiresLogin: true,
+    capabilities: {
+      sessionLoad: true,
+      fsRead: true,
+      fsWrite: true,
+      terminal: true,
+      subagents: false
+    }
+  },
+  {
     id: "claude",
     name: "Claude Agent",
     command: "claude-agent-acp",

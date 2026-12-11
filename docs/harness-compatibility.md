@@ -1,41 +1,22 @@
 # Harness Compatibility
 
-ATeam supports both stable ACP v1 and Preview ACP v2. The protocol is selected per harness in
-`.ateam/team.yaml`.
+ATeam-TUI supports ACP v1 and Preview ACP v2. Harnesses are configured in
+`~/.ateam/config.yaml`.
 
-## v1 harness requirements
+## Built-in harnesses
 
-- complete `initialize`
-- create a session with `session/new`
-- accept text prompts with `session/prompt`
-- stream `session/update`
-- handle `session/cancel`
-- expose permission requests when tools require approval
-
-## v2 harness requirements
-
-- complete v2 `initialize` with `protocolVersion: 2`
-- create a session with `session/new`
-- acknowledge `session/prompt` with a `messageId`
-- report foreground completion with `state_update: idle`
-- stream message, plan and tool-call updates
-- handle `session/cancel`
-- bridge v2 permission requests when needed
-
-ATeam's v2 client treats the prompt response as an acknowledgement and waits for the root
-session's idle snapshot before considering the worker turn complete.
-
-## Built-in presets
-
-| Harness | Command | ACP mode | Typical auth owner |
+| ID | Harness | Command | Protocol |
 |---|---|---|---|
-| Claude Agent | `claude-agent-acp` | v1 | Claude Agent SDK / environment |
-| Codex | `codex-acp` | v1 | Codex CLI |
-| Gemini CLI | `gemini --acp` | v1 | Gemini CLI |
-| OpenCode | `opencode acp` | v1 | OpenCode |
-| GitHub Copilot CLI | `copilot --acp --stdio` | v1 | GitHub Copilot CLI |
+| `agy` | Antigravity | `agy acp` | ACP v1 |
+| `claude` | Claude Agent | `claude-agent-acp` | ACP v1 |
+| `codex` | Codex | `codex-acp` | ACP v1 |
+| `gemini` | Gemini CLI | `gemini --acp` | ACP v1 |
+| `opencode` | OpenCode | `opencode acp` | ACP v1 |
+| `copilot` | GitHub Copilot CLI | `copilot --acp --stdio` | ACP v1 |
 
-ACP v2 is available immediately for custom or updated adapters:
+The default planner is `agy`. Other agent roles default to `codex`.
+
+## Custom ACP v2 harness
 
 ```yaml
 harnesses:
@@ -43,20 +24,27 @@ harnesses:
     name: Internal ACP v2 Agent
     command: internal-agent
     args: ["acp"]
-    roles: [planner, worker, coder, reviewer]
+    roles: [planner, worker, coder, researcher, reviewer]
     protocol: acp-v2
 ```
 
-Use `ateam agent doctor` to distinguish "not installed" from "installed but not
-authenticated". Authentication diagnostics are owned by the harness.
+ACP v2 requires:
 
-## Capability differences
+- v2 `initialize`
+- `session/new`
+- prompt acknowledgement with `messageId`
+- `state_update: idle` completion
+- plan and tool/message updates
+- `session/cancel`
+- optional permission bridging
 
-ATeam does not require every optional ACP feature:
+## Health checks
 
-- session load/resume is optional downstream
-- terminal proxying is not advertised in 0.2.0
-- v1 subagent exposure depends on the upstream client capability
-- v2 subagent sessions are part of the v2 baseline
-- plan updates are supported in both versions
-- tool and message update shapes are normalized internally
+The TUI Agents tab probes configured commands and shows:
+
+- installed / missing state
+- protocol
+- command line
+- diagnostic error
+
+Authentication remains owned by each harness.
