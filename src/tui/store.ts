@@ -118,6 +118,7 @@ export class InkTuiStore implements TuiStore {
   readonly #finalizedRuns = new Set<string>();
   #state: TuiState;
   #pendingPermission: PendingPermission | undefined;
+  readonly #permissionQueue: PendingPermission[] = [];
   #entrySequence = 0;
   #permissionSequence = 0;
 
@@ -164,7 +165,7 @@ export class InkTuiStore implements TuiStore {
     if (previous && !previous.signal.aborted) {
       previous.abort(new Error("Superseded by a new planner turn"));
     }
-    this.#finishPermission("cancelled");
+    this.#cancelAllPermissions();
 
     const controller = new AbortController();
     const runId = `run-ui-${randomUUID()}`;
@@ -202,7 +203,7 @@ export class InkTuiStore implements TuiStore {
     if (!controller || controller.signal.aborted) return;
 
     controller.abort(new Error(reason));
-    this.#finishPermission("cancelled");
+    this.#cancelAllPermissions();
     const entry = this.#makeEntry("system", "Cancellation requested. Waiting for workers to stop...");
     this.#state = {
       ...this.#state,
@@ -218,7 +219,7 @@ export class InkTuiStore implements TuiStore {
     if (controller && !controller.signal.aborted) {
       controller.abort(new Error("Conversation reset"));
     }
-    this.#finishPermission("cancelled");
+    this.#cancelAllPermissions();
     this.#finalizedRuns.clear();
     this.#state = {
       ...this.#state,
@@ -247,31 +248,36 @@ export class InkTuiStore implements TuiStore {
   requestPermission(
     request: AcpPermissionRequest
   ): Promise<PermissionDecision> {
-    this.#finishPermission("cancelled");
+    if (request.signal?.aborted) {
+      return Promise.resolve("cancelled");
+    }
 
     return new Promise<PermissionDecision>((resolve) => {
-      const modal: PermissionModalState = {
-        id: `permission-${++this.#permissionSequence}`,
-        request,
-        options: request.options,
-        selectedIndex: 0
-      };
-
       const pending: PendingPermission = { request, resolve };
-      this.#pendingPermission = pending;
       if (request.signal) {
-        pending.onAbort = () => this.#finishPermission("cancelled");
-        if (request.signal.aborted) {
-          this.#finishPermission("cancelled");
-          return;
-        }
+        pending.onAbort = () => {
+          if (this.#pendingPermission === pending) {
+            this.#finishPermission("cancelled");
+            return;
+          }
+          const index = this.#permissionQueue.indexOf(pending);
+          if (index >= 0) {
+            this.#permissionQueue.splice(index, 1);
+            this.#detachPermissionAbort(pending);
+            pending.resolve("cancelled");
+          }
+        };
         request.signal.addEventListener("abort", pending.onAbort, {
           once: true
         });
       }
 
-      this.#state = { ...this.#state, permissionModal: modal };
-      this.#notify();
+      if (this.#pendingPermission !== undefined) {
+        this.#permissionQueue.push(pending);
+        return;
+      }
+
+      this.#activatePermission(pending);
     });
   }
 
@@ -414,7 +420,7 @@ export class InkTuiStore implements TuiStore {
                 updatedAt
               )
             : workers;
-        const transcriptId = `worker-output:${event.taskId}`;
+        const transcriptId = `worker-output:${event.runId}:${event.taskId}`;
         const existing = this.#state.transcript.find(
           (entry) => entry.id === transcriptId
         );
@@ -468,7 +474,7 @@ export class InkTuiStore implements TuiStore {
               }
             : worker
         );
-        const transcriptId = `worker-output:${event.taskId}`;
+        const transcriptId = `worker-output:${event.runId}:${event.taskId}`;
         const existing = this.#state.transcript.find(
           (entry) => entry.id === transcriptId
         );
@@ -535,7 +541,7 @@ export class InkTuiStore implements TuiStore {
     }
     if (runId !== null) this.#finalizedRuns.add(runId);
 
-    this.#finishPermission("cancelled");
+    this.#cancelAllPermissions();
     const trimmed = summary.trim();
     const transcript = trimmed
       ? this.#limitTranscript([
@@ -580,15 +586,55 @@ export class InkTuiStore implements TuiStore {
     this.#notify();
   }
 
+  #activatePermission(pending: PendingPermission): void {
+    const modal: PermissionModalState = {
+      id: `permission-${++this.#permissionSequence}`,
+      request: pending.request,
+      options: pending.request.options,
+      selectedIndex: 0
+    };
+    this.#pendingPermission = pending;
+    this.#state = { ...this.#state, permissionModal: modal };
+    this.#notify();
+  }
+
+  #detachPermissionAbort(pending: PendingPermission): void {
+    if (pending.request.signal && pending.onAbort) {
+      pending.request.signal.removeEventListener("abort", pending.onAbort);
+    }
+  }
+
+  #cancelAllPermissions(): void {
+    const queued = this.#permissionQueue.splice(0);
+    const active = this.#pendingPermission;
+    this.#pendingPermission = undefined;
+    if (this.#state.permissionModal !== null) {
+      this.#state = { ...this.#state, permissionModal: null };
+      this.#notify();
+    }
+    if (active) {
+      this.#detachPermissionAbort(active);
+      active.resolve("cancelled");
+    }
+    for (const pending of queued) {
+      this.#detachPermissionAbort(pending);
+      pending.resolve("cancelled");
+    }
+  }
+
   #finishPermission(decision: PermissionDecision): void {
     const pending = this.#pendingPermission;
     if (!pending) return;
     this.#pendingPermission = undefined;
-    if (pending.request.signal && pending.onAbort) {
-      pending.request.signal.removeEventListener("abort", pending.onAbort);
+    this.#detachPermissionAbort(pending);
+
+    const next = this.#permissionQueue.shift();
+    if (next) {
+      this.#activatePermission(next);
+    } else {
+      this.#state = { ...this.#state, permissionModal: null };
+      this.#notify();
     }
-    this.#state = { ...this.#state, permissionModal: null };
-    this.#notify();
     pending.resolve(decision);
   }
 

@@ -974,4 +974,134 @@ describe("ATeam TUI management workbench", () => {
     });
   });
 
+  it("renders string-returning plugin panels without crashing and handles q/Esc safely while editing", async () => {
+    const { controller } = createManagementController(
+      managementSnapshot({ plannerModel: "" })
+    );
+    const registry = new PluginRegistry();
+    await registry.activate({
+      manifest: {
+        id: "@local/string-panel",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION
+      },
+      activate(ctx) {
+        ctx.register({
+          kind: "panel",
+          id: "string-panel",
+          title: "String Panel",
+          location: "right",
+          render: () => "Plain string panel body"
+        });
+      }
+    });
+    const onExit = vi.fn();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        pluginRegistry={registry}
+        viewport={{ columns: 100, rows: 32 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+        onExit={onExit}
+      />
+    );
+
+    try {
+      await waitFor(() => expect(frame(app)).toContain("String Panel"));
+      clickText(app, "String Panel");
+      await waitFor(() => {
+        expect(frame(app)).toContain("Plain string panel");
+        expect(frame(app)).toContain("body");
+        expect(frame(app)).not.toContain("pane failed");
+      });
+      app.stdin.write("\u001B");
+      await waitFor(() =>
+        expect(frame(app)).not.toContain("Plain string panel")
+      );
+
+      // Typing "q" in Chat with an empty composer must type "q", not quit.
+      await switchToChat(app);
+      app.stdin.write("quick fix");
+      await waitFor(() => expect(frame(app)).toContain("quick fix"));
+      expect(onExit).not.toHaveBeenCalled();
+
+      // Clear draft, switch to Config, edit model with "q" and cancel with Esc.
+      app.stdin.write("\u001B");
+      await waitFor(() => expect(frame(app)).not.toContain("quick fix"));
+      await moveTab(app, "next");
+      await waitFor(() => expect(frame(app)).toContain("Planner harness"));
+      app.stdin.write("\u001B[B");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      app.stdin.write("\r");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      app.stdin.write("qwen-2.5");
+      await waitFor(() => expect(frame(app)).toContain("qwen-2.5"));
+      app.stdin.write("\u001B");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(onExit).not.toHaveBeenCalled();
+    } finally {
+      app.unmount();
+      await registry.dispose();
+    }
+  });
+
+  it("queues concurrent permission requests and isolates worker transcript entries per run", async () => {
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const req1 = permissionRequest();
+    const req2: AcpPermissionRequest = {
+      ...permissionRequest(),
+      sessionId: "session-2",
+      toolCall: {
+        ...permissionRequest().toolCall,
+        toolCallId: "tool-2",
+        title: "Write second file"
+      }
+    };
+
+    const p1 = store.requestPermission(req1);
+    const p2 = store.requestPermission(req2);
+    expect(store.getSnapshot().permissionModal?.request.toolCall.title).toBe(
+      "Write generated file"
+    );
+
+    store.selectPermissionOption(0);
+    await expect(p1).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow" }
+    });
+    expect(store.getSnapshot().permissionModal?.request.toolCall.title).toBe(
+      "Write second file"
+    );
+
+    store.selectPermissionOption(1);
+    await expect(p2).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "deny" }
+    });
+    expect(store.getSnapshot().permissionModal).toBeNull();
+
+    store.beginUserTurn("goal 1");
+    store.events.emit({
+      type: "task.output",
+      runId: "run-1",
+      taskId: "t1",
+      text: "run1-output"
+    });
+    store.completeRun("done 1", "completed");
+
+    store.beginUserTurn("goal 2");
+    store.events.emit({
+      type: "task.output",
+      runId: "run-2",
+      taskId: "t1",
+      text: "run2-output"
+    });
+
+    const workerEntries = store
+      .getSnapshot()
+      .transcript.filter((entry) => entry.kind === "worker");
+    expect(workerEntries).toHaveLength(2);
+    expect(workerEntries[0]?.text).toBe("run1-output");
+    expect(workerEntries[1]?.text).toBe("run2-output");
+  });
+
 });

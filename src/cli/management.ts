@@ -6,6 +6,7 @@ import {
   type HarnessInstallResult
 } from "../adapters/index.js";
 import type { HarnessDescriptor } from "../adapters/types.js";
+import type { PluginRegistry } from "../plugins/index.js";
 import {
   globalDatabasePath,
   readGlobalConfig,
@@ -25,6 +26,7 @@ import type {
 export interface ManagementControllerOptions {
   configPath: string;
   databasePath?: string;
+  pluginRegistry?: PluginRegistry;
   install?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
   update?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
 }
@@ -35,10 +37,15 @@ export function createManagementController(
   const databasePath = options.databasePath ?? globalDatabasePath();
   const install = options.install ?? installHarness;
   const update = options.update ?? updateHarness;
+  const allHarnesses = (config: TeamConfig): HarnessDescriptor[] => {
+    const pluginHarnesses =
+      options.pluginRegistry?.list("harness").map((item) => item.descriptor) ?? [];
+    return mergeHarnesses([...config.harnesses, ...pluginHarnesses]);
+  };
 
   const refresh = async (): Promise<TuiManagementSnapshot> => {
     const config = readGlobalConfig(options.configPath);
-    const harnesses = mergeHarnesses(config.harnesses);
+    const harnesses = allHarnesses(config);
     const agents: TuiAgentStatus[] = harnesses.map((harness) => {
       const health = checkHarness(harness);
       return {
@@ -105,6 +112,44 @@ export function createManagementController(
     refresh,
     async save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot> {
       const config = readGlobalConfig(options.configPath);
+      const previousDefaultWorker = config.defaultWorker;
+      const workerChanged =
+        previousDefaultWorker.harness !== update.workerHarness ||
+        (previousDefaultWorker.model ?? "") !== update.workerModel.trim();
+      const updatedWorkers = Object.fromEntries(
+        Object.entries(config.workers).map(([role, binding]) => {
+          if (
+            !workerChanged ||
+            binding === undefined ||
+            !matchesBinding(binding, previousDefaultWorker)
+          ) {
+            return [role, binding];
+          }
+          return [
+            role,
+            withOptionalModel(
+              {
+                ...binding,
+                harness: update.workerHarness
+              },
+              update.workerModel
+            )
+          ];
+        })
+      ) as TeamConfig["workers"];
+      const updatedReviewer =
+        workerChanged &&
+        config.reviewer !== undefined &&
+        matchesBinding(config.reviewer, previousDefaultWorker)
+          ? withOptionalModel(
+              {
+                ...config.reviewer,
+                harness: update.workerHarness
+              },
+              update.workerModel
+            )
+          : config.reviewer;
+
       const next: TeamConfig = {
         ...config,
         planner: withOptionalModel(
@@ -121,25 +166,8 @@ export function createManagementController(
           },
           update.workerModel
         ),
-        reviewer: withOptionalModel(
-          {
-            ...(config.reviewer ?? { harness: update.workerHarness }),
-            harness: update.workerHarness
-          },
-          update.workerModel
-        ),
-        workers: Object.fromEntries(
-          Object.keys(config.workers).map((role) => [
-            role,
-            withOptionalModel(
-              {
-                ...(config.workers[role as WorkerRole] ?? {}),
-                harness: update.workerHarness
-              },
-              update.workerModel
-            )
-          ])
-        ) as TeamConfig["workers"],
+        ...(updatedReviewer === undefined ? {} : { reviewer: updatedReviewer }),
+        workers: updatedWorkers,
         orchestration: {
           ...config.orchestration,
           maxConcurrency: update.maxConcurrency
@@ -154,7 +182,7 @@ export function createManagementController(
     },
     async installAgent(id: string): Promise<TuiManagementSnapshot> {
       const config = readGlobalConfig(options.configPath);
-      const harness = mergeHarnesses(config.harnesses).find(
+      const harness = allHarnesses(config).find(
         (candidate) => candidate.id === id
       );
       if (!harness) {
@@ -165,7 +193,7 @@ export function createManagementController(
     },
     async updateAgent(id: string): Promise<TuiManagementSnapshot> {
       const config = readGlobalConfig(options.configPath);
-      const harness = mergeHarnesses(config.harnesses).find(
+      const harness = allHarnesses(config).find(
         (candidate) => candidate.id === id
       );
       if (!harness) {
@@ -176,7 +204,7 @@ export function createManagementController(
     },
     async installAll(): Promise<TuiManagementSnapshot> {
       const config = readGlobalConfig(options.configPath);
-      const missing = mergeHarnesses(config.harnesses).filter(
+      const missing = allHarnesses(config).filter(
         (harness) => !checkHarness(harness).installed && harness.install !== undefined
       );
       for (const harness of missing) {
@@ -200,7 +228,12 @@ function fromTuiPermissionPolicy(
 }
 
 function withOptionalModel(binding: AgentBinding, model: string): AgentBinding {
-  if (model.trim().length > 0) return { ...binding, model };
+  const trimmed = model.trim();
+  if (trimmed.length > 0) return { ...binding, model: trimmed };
   const { model: _model, ...rest } = binding;
   return rest;
+}
+
+function matchesBinding(left: AgentBinding, right: AgentBinding): boolean {
+  return left.harness === right.harness && (left.model ?? "") === (right.model ?? "");
 }

@@ -803,9 +803,40 @@ export function ATeamApp({
       return;
     }
 
-    const canUseQuitShortcut =
-      activeTab !== "chat" || composerRef.current.draft.length === 0;
-    if (canUseQuitShortcut && (key.escape || input === "q")) {
+    if (activeTab === "config" && editingModelField) {
+      if (key.return) {
+        setManagement((current) => ({
+          ...current,
+          [editingModelField]: modelDraft.trim()
+        }));
+        setConfigDirty(true);
+        setSaveState(EMPTY_SAVE_STATE);
+        setEditingModelField(null);
+        return;
+      }
+      if (key.escape) {
+        setEditingModelField(null);
+        setModelDraft("");
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setModelDraft((current) =>
+          key.backspace ? current.slice(0, -1) : ""
+        );
+        return;
+      }
+      if (input.length > 0 && !key.ctrl && !key.meta) {
+        setModelDraft((current) => `${current}${input}`);
+        return;
+      }
+      return;
+    }
+
+    if (
+      (activeTab !== "chat" && input === "q") ||
+      (key.escape &&
+        (activeTab !== "chat" || composerRef.current.draft.length === 0))
+    ) {
       quit();
       return;
     }
@@ -849,35 +880,6 @@ export function ATeamApp({
       }
       if (input === "I" && key.shift) {
         void installAllAgents();
-        return;
-      }
-      return;
-    }
-
-    if (activeTab === "config" && editingModelField) {
-      if (key.return) {
-        setManagement((current) => ({
-          ...current,
-          [editingModelField]: modelDraft.trim()
-        }));
-        setConfigDirty(true);
-        setSaveState(EMPTY_SAVE_STATE);
-        setEditingModelField(null);
-        return;
-      }
-      if (key.escape) {
-        setEditingModelField(null);
-        setModelDraft("");
-        return;
-      }
-      if (key.backspace || key.delete) {
-        setModelDraft((current) =>
-          key.backspace ? current.slice(0, -1) : ""
-        );
-        return;
-      }
-      if (input.length > 0 && !key.ctrl && !key.meta) {
-        setModelDraft((current) => `${current}${input}`);
         return;
       }
       return;
@@ -2039,7 +2041,13 @@ function PluginDockPanel({
   onFocus: () => void;
   onClose: () => void;
 }): React.JSX.Element {
-  const content = panel.render() as React.ReactNode;
+  const rawContent = panel.render();
+  const content =
+    typeof rawContent === "string" || typeof rawContent === "number" ? (
+      <Text wrap="wrap">{String(rawContent)}</Text>
+    ) : (
+      (rawContent as React.ReactNode)
+    );
   return (
     <Box
       width={width}
@@ -2562,7 +2570,7 @@ function helpText(pluginRegistry?: PluginRegistry): string {
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
     "Navigate: /dashboard, /chat, /config, /agents, /runs",
-    "Tabs: Ctrl+1..5, Tab, Shift+Tab.",
+    "Tabs: [ / ] switch tabs.",
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
     "Ctrl+R refreshes management data.",

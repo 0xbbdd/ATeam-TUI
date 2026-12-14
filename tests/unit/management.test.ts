@@ -6,8 +6,10 @@ import { createManagementController } from "../../src/cli/management.js";
 import {
   ensureGlobalConfig,
   globalDatabasePath,
-  readGlobalConfig
+  readGlobalConfig,
+  writeGlobalConfig
 } from "../../src/config/index.js";
+import { PLUGIN_API_VERSION, PluginRegistry } from "../../src/plugins/index.js";
 
 const tempDirs: string[] = [];
 const originalHome = process.env.ATEAM_HOME;
@@ -73,5 +75,71 @@ describe("TUI management controller", () => {
     await controller.installAgent("agy");
     expect(install).toHaveBeenCalledWith(expect.objectContaining({ id: "agy" }));
     await controller.installAll();
+  });
+
+  it("preserves custom per-role workers and surfaces plugin harnesses", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ateam-management-custom-"));
+    tempDirs.push(home);
+    process.env.ATEAM_HOME = home;
+    const { configPath, config } = ensureGlobalConfig();
+    writeGlobalConfig(
+      {
+        ...config,
+        workers: {
+          ...config.workers,
+          coder: { harness: "claude", model: "claude-opus" }
+        },
+        reviewer: { harness: "gemini", model: "gemini-pro" }
+      },
+      configPath
+    );
+
+    const registry = new PluginRegistry();
+    await registry.activate({
+      manifest: {
+        id: "@test/plugin-harness",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION
+      },
+      activate(ctx) {
+        ctx.register({
+          kind: "harness",
+          id: "custom-plugin-harness",
+          descriptor: {
+            id: "custom-plugin",
+            name: "Custom Plugin Agent",
+            command: "custom-plugin-bin",
+            args: [],
+            roles: ["worker"],
+            protocol: "acp-v2"
+          }
+        });
+      }
+    });
+
+    const controller = createManagementController({
+      configPath,
+      databasePath: globalDatabasePath(),
+      pluginRegistry: registry
+    });
+
+    const snapshot = await controller.refresh();
+    expect(snapshot.agents.some((agent) => agent.id === "custom-plugin")).toBe(true);
+
+    // Updating only maxConcurrency must not overwrite custom coder/reviewer bindings.
+    await controller.save({
+      plannerHarness: snapshot.plannerHarness,
+      plannerModel: snapshot.plannerModel,
+      workerHarness: snapshot.workerHarness,
+      workerModel: snapshot.workerModel,
+      permissionPolicy: snapshot.permissionPolicy,
+      maxConcurrency: 8
+    });
+
+    const saved = readGlobalConfig(configPath);
+    expect(saved.orchestration.maxConcurrency).toBe(8);
+    expect(saved.workers.coder).toEqual({ harness: "claude", model: "claude-opus" });
+    expect(saved.reviewer).toEqual({ harness: "gemini", model: "gemini-pro" });
+    await registry.dispose();
   });
 });
