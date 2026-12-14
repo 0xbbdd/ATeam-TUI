@@ -12,5 +12,6 @@ export * from "./orchestrator/index.js";
 export * from "./storage/index.js";
 export * from "./workspace/index.js";
 export * from "./tui/index.js";
+export * from "./plugins/index.js";
 export * from "./acp/v2-harness.js";
 export * from "./acp/v2-server.js";
