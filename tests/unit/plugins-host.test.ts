@@ -159,4 +159,62 @@ describe("plugin host", () => {
     const discovery = await discoverPluginPackages(root);
     expect(discovery.errors[0]?.error).toContain("escapes the plugin directory");
   });
+
+  it("hot-reloads local plugins without disrupting running built-ins", async () => {
+    const root = await pluginRoot();
+    await writePlugin(root);
+
+    let builtinDisposed = false;
+    const host = new PluginHost({
+      root,
+      builtins: [
+        {
+          manifest: {
+            id: "@ateam/builtin-demo",
+            version: "1.0.0",
+            apiVersion: PLUGIN_API_VERSION
+          },
+          activate(ctx) {
+            ctx.register({
+              kind: "command",
+              id: "builtin-cmd",
+              name: "builtin",
+              description: "Built-in command",
+              execute: () => "ok"
+            });
+            return () => {
+              builtinDisposed = true;
+            };
+          }
+        }
+      ]
+    });
+
+    await host.load();
+    expect(host.registry.list("command").map((c) => c.name)).toEqual([
+      "builtin",
+      "hello"
+    ]);
+
+    await setPluginEnabled(root, "@local/example", false);
+    const disabledSnap = await host.reload();
+    expect(builtinDisposed).toBe(false);
+    expect(host.registry.list("command").map((c) => c.name)).toEqual(["builtin"]);
+    expect(
+      disabledSnap.plugins.find((p) => p.id === "@local/example")
+    ).toMatchObject({ enabled: false, loaded: false });
+
+    await setPluginEnabled(root, "@local/example", true);
+    const reenabledSnap = await host.reload();
+    expect(host.registry.list("command").map((c) => c.name)).toEqual([
+      "builtin",
+      "hello"
+    ]);
+    expect(
+      reenabledSnap.plugins.find((p) => p.id === "@local/example")
+    ).toMatchObject({ enabled: true, loaded: true, contributionCount: 2 });
+
+    await host.dispose();
+    expect(builtinDisposed).toBe(true);
+  });
 });

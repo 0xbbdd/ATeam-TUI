@@ -136,7 +136,7 @@ describe("built-in Web UI plugin", () => {
       })
     );
     const store = createTuiStore({ cwd: dir });
-    const save = vi.fn(async () => ({
+    const snapshot = {
       configPath: "/tmp/config.yaml",
       plannerHarness: "agy",
       plannerModel: "",
@@ -145,8 +145,13 @@ describe("built-in Web UI plugin", () => {
       permissionPolicy: "ask" as const,
       maxConcurrency: 4,
       agents: [],
-      runs: []
-    }));
+      runs: [],
+      pluginRoot: "/tmp/plugins",
+      plugins: []
+    };
+    const save = vi.fn(async () => snapshot);
+    const setPluginEnabled = vi.fn(async () => snapshot);
+    const reloadPlugins = vi.fn(async () => snapshot);
     const bridge: TuiWebBridge = {
       store,
       fileController: createFileController(dir),
@@ -155,7 +160,9 @@ describe("built-in Web UI plugin", () => {
         save,
         installAgent: save,
         updateAgent: save,
-        installAll: save
+        installAll: save,
+        setPluginEnabled,
+        reloadPlugins
       },
       submitGoal: () => true,
       navigate: () => undefined,
@@ -202,6 +209,25 @@ describe("built-in Web UI plugin", () => {
     });
     expect(badSave.status).toBe(400);
     expect(save).not.toHaveBeenCalled();
+
+    // Plugin toggle & reload endpoints map to managementController.
+    const toggleRes = await fetch(`${origin}/api/plugins/toggle`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ id: "@local/demo", enabled: false })
+    });
+    expect(toggleRes.status).toBe(200);
+    expect(setPluginEnabled).toHaveBeenCalledWith("@local/demo", false);
+
+    const reloadRes = await fetch(`${origin}/api/plugins/reload`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-token" }
+    });
+    expect(reloadRes.status).toBe(200);
+    expect(reloadPlugins).toHaveBeenCalledTimes(1);
 
     // Open an SSE stream and verify dispose() completes without hanging.
     const sseAbort = new AbortController();

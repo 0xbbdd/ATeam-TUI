@@ -6,7 +6,7 @@ import {
   type PluginDiscoveryError,
   type PluginPackage
 } from "./loader.js";
-import { PluginRegistry } from "./registry.js";
+import { PluginRegistry, type ActivatedPlugin } from "./registry.js";
 import {
   PLUGIN_API_VERSION,
   type Plugin,
@@ -44,6 +44,9 @@ export class PluginHost {
   readonly registry = new PluginRegistry();
   readonly root: string;
   readonly #builtins: readonly Plugin[];
+  readonly #builtinStatuses = new Map<string, PluginStatus>();
+  readonly #localHandles: ActivatedPlugin[] = [];
+  #builtinsLoaded = false;
   #snapshot: PluginHostSnapshot | null = null;
   #disposed = false;
 
@@ -52,39 +55,70 @@ export class PluginHost {
     this.#builtins = options.builtins ?? [];
   }
 
+  get snapshot(): PluginHostSnapshot | null {
+    return this.#snapshot;
+  }
+
   async load(): Promise<PluginHostSnapshot> {
     if (this.#snapshot) return this.#snapshot;
     if (this.#disposed) throw new Error("Plugin host is disposed.");
+    return this.#loadInternal(false);
+  }
+
+  /**
+   * Re-discover and reload local plugins from disk without disrupting running
+   * built-in plugins (such as the local Web UI server).
+   */
+  async reload(): Promise<PluginHostSnapshot> {
+    if (this.#disposed) throw new Error("Plugin host is disposed.");
+    return this.#loadInternal(true);
+  }
+
+  async #loadInternal(disposeExistingLocals: boolean): Promise<PluginHostSnapshot> {
+    if (!this.#builtinsLoaded) {
+      this.#builtinsLoaded = true;
+      for (const builtin of this.#builtins) {
+        const before = this.registry.list().length;
+        try {
+          await this.registry.activate(builtin);
+          this.#builtinStatuses.set(builtin.manifest.id, {
+            id: builtin.manifest.id,
+            version: builtin.manifest.version,
+            path: "builtin",
+            enabled: true,
+            loaded: true,
+            contributionCount: this.registry.list().length - before,
+            error: null
+          });
+        } catch (error: unknown) {
+          this.#builtinStatuses.set(builtin.manifest.id, {
+            id: builtin.manifest.id,
+            version: builtin.manifest.version,
+            path: "builtin",
+            enabled: true,
+            loaded: false,
+            contributionCount: this.registry.list().length - before,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+    }
+
+    if (disposeExistingLocals) {
+      const handles = this.#localHandles.splice(0).reverse();
+      for (const handle of handles) {
+        try {
+          await handle.dispose();
+        } catch {
+          // Keep reloading remaining plugins even if one teardown failed.
+        }
+      }
+    }
+
     const discovery = await discoverPluginPackages(this.root);
     const state = await readPluginState(this.root);
     const disabled = new Set(state.disabled);
-    const statuses: PluginStatus[] = [];
-
-    for (const builtin of this.#builtins) {
-      const before = this.registry.list().length;
-      try {
-        await this.registry.activate(builtin);
-        statuses.push({
-          id: builtin.manifest.id,
-          version: builtin.manifest.version,
-          path: "builtin",
-          enabled: true,
-          loaded: true,
-          contributionCount: this.registry.list().length - before,
-          error: null
-        });
-      } catch (error: unknown) {
-        statuses.push({
-          id: builtin.manifest.id,
-          version: builtin.manifest.version,
-          path: "builtin",
-          enabled: true,
-          loaded: false,
-          contributionCount: this.registry.list().length - before,
-          error: error instanceof Error ? error.message : String(error)
-        });
-      }
-    }
+    const statuses: PluginStatus[] = [...this.#builtinStatuses.values()];
 
     for (const plugin of discovery.plugins) {
       statuses.push(this.#placeholder(plugin, !disabled.has(plugin.manifest.id)));
@@ -110,7 +144,8 @@ export class PluginHost {
       const before = this.registry.list().length;
       try {
         const loaded = await loadPluginPackage(plugin);
-        await this.registry.activate(loaded);
+        const handle = await this.registry.activate(loaded);
+        this.#localHandles.push(handle);
         const contributionCount = this.registry.list().length - before;
         statuses[statusIndex] = {
           ...statuses[statusIndex]!,
@@ -136,6 +171,7 @@ export class PluginHost {
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#localHandles.splice(0);
     await this.registry.dispose();
   }
 

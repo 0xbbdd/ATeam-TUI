@@ -136,6 +136,27 @@ function managementSnapshot(
         createdAt: "2026-12-10T08:30:00.000Z"
       }
     ],
+    pluginRoot: "/home/test/.ateam/plugins",
+    plugins: [
+      {
+        id: "@ateam/builtin-web-ui",
+        version: "1.0.0",
+        path: "builtin",
+        builtin: true,
+        enabled: true,
+        loaded: true,
+        contributionCount: 4
+      },
+      {
+        id: "@local/hello",
+        version: "1.0.0",
+        path: "/home/test/.ateam/plugins/hello",
+        builtin: false,
+        enabled: true,
+        loaded: true,
+        contributionCount: 3
+      }
+    ],
     ...overrides
   };
 }
@@ -149,6 +170,8 @@ function createManagementController(
   installAgent: ReturnType<typeof vi.fn>;
   updateAgent: ReturnType<typeof vi.fn>;
   installAll: ReturnType<typeof vi.fn>;
+  setPluginEnabled: ReturnType<typeof vi.fn>;
+  reloadPlugins: ReturnType<typeof vi.fn>;
 } {
   let snapshot = initial;
   const refresh = vi.fn(async () => snapshot);
@@ -185,13 +208,39 @@ function createManagementController(
     };
     return snapshot;
   });
+  const setPluginEnabled = vi.fn(async (id: string, enabled: boolean) => {
+    snapshot = {
+      ...snapshot,
+      plugins: (snapshot.plugins ?? []).map((plugin) =>
+        plugin.id === id
+          ? {
+              ...plugin,
+              enabled,
+              loaded: enabled
+            }
+          : plugin
+      )
+    };
+    return snapshot;
+  });
+  const reloadPlugins = vi.fn(async () => snapshot);
   return {
-    controller: { refresh, save, installAgent, updateAgent, installAll },
+    controller: {
+      refresh,
+      save,
+      installAgent,
+      updateAgent,
+      installAll,
+      setPluginEnabled,
+      reloadPlugins
+    },
     refresh,
     save,
     installAgent,
     updateAgent,
-    installAll
+    installAll,
+    setPluginEnabled,
+    reloadPlugins
   };
 }
 
@@ -455,6 +504,9 @@ describe("ATeam TUI management workbench", () => {
 
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Run history"));
+
+    await moveTab(app, "next");
+    await waitFor(() => expect(frame(app)).toContain("Plugin management"));
 
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Team health"));
@@ -1102,6 +1154,61 @@ describe("ATeam TUI management workbench", () => {
     expect(workerEntries).toHaveLength(2);
     expect(workerEntries[0]?.text).toBe("run1-output");
     expect(workerEntries[1]?.text).toBe("run2-output");
+  });
+
+  it("manages plugins in the Plugins tab with keyboard toggle and reload", async () => {
+    const { controller, setPluginEnabled, reloadPlugins } =
+      createManagementController();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        viewport={{ columns: 100, rows: 30 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    // Open Plugins tab via [ from Dashboard (wraps to last tab: Plugins)
+    app.stdin.write("[");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Plugin management");
+      expect(output).toContain("@ateam/builtin-web-ui");
+      expect(output).toContain("@local/hello");
+      expect(output).toContain("2/2 loaded");
+    });
+
+    // Attempting to toggle a built-in plugin shows a clear notice.
+    app.stdin.write("\r");
+    await waitFor(() =>
+      expect(frame(app)).toContain("built-in plugin and cannot be disabled")
+    );
+    expect(setPluginEnabled).not.toHaveBeenCalled();
+
+    // Move selection down to @local/hello and disable it.
+    app.stdin.write("\u001B[B");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    app.stdin.write("e");
+    await waitFor(() => {
+      expect(setPluginEnabled).toHaveBeenCalledWith("@local/hello", false);
+      expect(frame(app)).toContain("Disabled @local/hello.");
+      expect(frame(app)).toContain("1/2 loaded · 1 disabled");
+    });
+
+    // Reload plugins with 'r'.
+    app.stdin.write("r");
+    await waitFor(() => {
+      expect(reloadPlugins).toHaveBeenCalledTimes(1);
+      expect(frame(app)).toContain("Plugins reloaded.");
+    });
+
+    // Switch via /plugins slash command from Chat.
+    await moveTab(app, "next", 2);
+    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+    app.stdin.write("/plugins");
+    app.stdin.write("\r");
+    await waitFor(() => expect(frame(app)).toContain("Plugin management"));
   });
 
 });

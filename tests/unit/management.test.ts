@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,11 @@ import {
   readGlobalConfig,
   writeGlobalConfig
 } from "../../src/config/index.js";
-import { PLUGIN_API_VERSION, PluginRegistry } from "../../src/plugins/index.js";
+import {
+  PLUGIN_API_VERSION,
+  PluginHost,
+  PluginRegistry
+} from "../../src/plugins/index.js";
 
 const tempDirs: string[] = [];
 const originalHome = process.env.ATEAM_HOME;
@@ -141,5 +145,78 @@ describe("TUI management controller", () => {
     expect(saved.workers.coder).toEqual({ harness: "claude", model: "claude-opus" });
     expect(saved.reviewer).toEqual({ harness: "gemini", model: "gemini-pro" });
     await registry.dispose();
+  });
+
+  it("lists, toggles, and reloads plugins through PluginHost", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ateam-management-plugins-"));
+    tempDirs.push(home);
+    process.env.ATEAM_HOME = home;
+    const { configPath } = ensureGlobalConfig();
+    const pluginsRoot = join(home, "plugins");
+    const pluginDir = join(pluginsRoot, "demo");
+    await mkdir(pluginDir, { recursive: true });
+    await writeFile(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({
+        id: "@local/demo",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION,
+        main: "./index.mjs"
+      }),
+      "utf8"
+    );
+    await writeFile(
+      join(pluginDir, "index.mjs"),
+      `export function activate(ctx) {
+        ctx.register({
+          kind: "command",
+          id: "demo-cmd",
+          name: "demo",
+          description: "demo",
+          execute: () => "ok"
+        });
+      }`,
+      "utf8"
+    );
+
+    const host = new PluginHost({ root: pluginsRoot });
+    await host.load();
+    const controller = createManagementController({
+      configPath,
+      databasePath: globalDatabasePath(),
+      pluginHost: host
+    });
+
+    const initial = await controller.refresh();
+    expect(initial.pluginRoot).toBe(pluginsRoot);
+    expect(initial.plugins).toEqual([
+      expect.objectContaining({
+        id: "@local/demo",
+        builtin: false,
+        enabled: true,
+        loaded: true,
+        contributionCount: 1
+      })
+    ]);
+
+    const disabled = await controller.setPluginEnabled!("@local/demo", false);
+    expect(disabled.plugins?.[0]).toMatchObject({
+      id: "@local/demo",
+      enabled: false,
+      loaded: false
+    });
+    expect(host.registry.list("command")).toEqual([]);
+
+    const reenabled = await controller.setPluginEnabled!("@local/demo", true);
+    expect(reenabled.plugins?.[0]).toMatchObject({
+      id: "@local/demo",
+      enabled: true,
+      loaded: true
+    });
+    expect(host.registry.list("command")).toHaveLength(1);
+
+    const reloaded = await controller.reloadPlugins!();
+    expect(reloaded.plugins?.[0]?.loaded).toBe(true);
+    await host.dispose();
   });
 });

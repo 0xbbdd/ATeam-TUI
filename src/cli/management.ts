@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import {
   checkHarness,
   installHarness,
@@ -6,27 +7,37 @@ import {
   type HarnessInstallResult
 } from "../adapters/index.js";
 import type { HarnessDescriptor } from "../adapters/types.js";
-import type { PluginRegistry } from "../plugins/index.js";
 import {
+  discoverPluginPackages,
+  readPluginState,
+  setPluginEnabled,
+  type PluginHost,
+  type PluginRegistry,
+  type PluginStatus
+} from "../plugins/index.js";
+import {
+  ateamHome,
   globalDatabasePath,
   readGlobalConfig,
   writeGlobalConfig
 } from "../config/index.js";
 import type { AgentBinding, TeamConfig } from "../config/schema.js";
-import type { WorkerRole } from "../config/schema.js";
 import { SqliteRunStore } from "../storage/store.js";
 import type {
   TuiAgentStatus,
   TuiManagementController,
   TuiManagementSnapshot,
   TuiManagementUpdate,
-  TuiPermissionPolicy
+  TuiPermissionPolicy,
+  TuiPluginStatus
 } from "../tui/index.js";
 
 export interface ManagementControllerOptions {
   configPath: string;
   databasePath?: string;
+  pluginHost?: PluginHost;
   pluginRegistry?: PluginRegistry;
+  pluginRoot?: string;
   install?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
   update?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
 }
@@ -37,10 +48,51 @@ export function createManagementController(
   const databasePath = options.databasePath ?? globalDatabasePath();
   const install = options.install ?? installHarness;
   const update = options.update ?? updateHarness;
+  const pluginRegistry = options.pluginHost?.registry ?? options.pluginRegistry;
+  const resolvePluginRoot = (): string =>
+    options.pluginHost?.root ?? options.pluginRoot ?? join(ateamHome(), "plugins");
   const allHarnesses = (config: TeamConfig): HarnessDescriptor[] => {
     const pluginHarnesses =
-      options.pluginRegistry?.list("harness").map((item) => item.descriptor) ?? [];
+      pluginRegistry?.list("harness").map((item) => item.descriptor) ?? [];
     return mergeHarnesses([...config.harnesses, ...pluginHarnesses]);
+  };
+  const readPluginsSnapshot = async (): Promise<{
+    pluginRoot: string;
+    plugins: TuiPluginStatus[];
+  }> => {
+    if (options.pluginHost) {
+      const snapshot = options.pluginHost.snapshot ?? (await options.pluginHost.load());
+      return {
+        pluginRoot: snapshot.root,
+        plugins: snapshot.plugins.map(toTuiPluginStatus)
+      };
+    }
+    const root = resolvePluginRoot();
+    const discovery = await discoverPluginPackages(root);
+    const state = await readPluginState(root);
+    const disabled = new Set(state.disabled);
+    const plugins: TuiPluginStatus[] = [
+      ...discovery.plugins.map((plugin) => ({
+        id: plugin.manifest.id,
+        version: plugin.manifest.version,
+        path: plugin.directory,
+        builtin: false,
+        enabled: !disabled.has(plugin.manifest.id),
+        loaded: false,
+        contributionCount: 0
+      })),
+      ...discovery.errors.map((error) => ({
+        id: error.directory.split(/[\\/]/).at(-1) ?? error.directory,
+        version: null,
+        path: error.directory,
+        builtin: false,
+        enabled: true,
+        loaded: false,
+        contributionCount: 0,
+        error: error.error
+      }))
+    ].sort((left, right) => left.id.localeCompare(right.id));
+    return { pluginRoot: root, plugins };
   };
 
   const refresh = async (): Promise<TuiManagementSnapshot> => {
@@ -95,6 +147,8 @@ export function createManagementController(
       store.close();
     }
 
+    const pluginInfo = await readPluginsSnapshot();
+
     return {
       configPath: options.configPath,
       plannerHarness: config.planner.harness,
@@ -104,7 +158,9 @@ export function createManagementController(
       permissionPolicy: toTuiPermissionPolicy(config.permissions.defaultPolicy),
       maxConcurrency: config.orchestration.maxConcurrency,
       agents,
-      runs
+      runs,
+      pluginRoot: pluginInfo.pluginRoot,
+      plugins: pluginInfo.plugins
     };
   };
 
@@ -211,7 +267,37 @@ export function createManagementController(
         await install(harness);
       }
       return refresh();
+    },
+    async setPluginEnabled(
+      id: string,
+      enabled: boolean
+    ): Promise<TuiManagementSnapshot> {
+      const root = resolvePluginRoot();
+      await setPluginEnabled(root, id, enabled);
+      if (options.pluginHost) {
+        await options.pluginHost.reload();
+      }
+      return refresh();
+    },
+    async reloadPlugins(): Promise<TuiManagementSnapshot> {
+      if (options.pluginHost) {
+        await options.pluginHost.reload();
+      }
+      return refresh();
     }
+  };
+}
+
+function toTuiPluginStatus(plugin: PluginStatus): TuiPluginStatus {
+  return {
+    id: plugin.id,
+    version: plugin.version,
+    path: plugin.path,
+    builtin: plugin.path === "builtin",
+    enabled: plugin.enabled,
+    loaded: plugin.loaded,
+    contributionCount: plugin.contributionCount,
+    ...(plugin.error === null ? {} : { error: plugin.error })
   };
 }
 

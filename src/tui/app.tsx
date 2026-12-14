@@ -26,6 +26,7 @@ import type {
   TuiManagementSnapshot,
   TuiManagementUpdate,
   TuiPermissionPolicy,
+  TuiPluginStatus,
   TuiRunSummary,
   TuiTab
 } from "./management.js";
@@ -106,6 +107,11 @@ interface InstallState {
   message: string;
 }
 
+interface PluginActionState {
+  status: "idle" | "working" | "done" | "error";
+  message: string;
+}
+
 type ConfigField = keyof TuiManagementUpdate;
 
 interface ClickRegistration {
@@ -128,6 +134,10 @@ const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
 const EMPTY_SAVE_STATE: SaveState = { status: "idle", message: "" };
 const EMPTY_REFRESH_STATE: RefreshState = { status: "idle", message: "" };
 const EMPTY_INSTALL_STATE: InstallState = { status: "idle", message: "" };
+const EMPTY_PLUGIN_ACTION_STATE: PluginActionState = {
+  status: "idle",
+  message: ""
+};
 export const MIN_TUI_COLUMNS = 80;
 export const MIN_TUI_ROWS = 24;
 const DEFAULT_WORKBENCH_PANELS: TuiWorkbenchPanelState = {
@@ -141,7 +151,8 @@ const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
   { id: "chat", label: "Chat", short: "Chat" },
   { id: "config", label: "Config", short: "Config" },
   { id: "agents", label: "Agents", short: "Agents" },
-  { id: "runs", label: "Runs", short: "Runs" }
+  { id: "runs", label: "Runs", short: "Runs" },
+  { id: "plugins", label: "Plugins", short: "Plug" }
 ];
 
 const CONFIG_FIELDS: ReadonlyArray<{ key: ConfigField; label: string }> = [
@@ -197,9 +208,12 @@ export function ATeamApp({
   const [activePluginPanelId, setActivePluginPanelId] = useState<string | null>(
     null
   );
+  const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
+    fallbackManagementSnapshot(store.getSnapshot())
+  );
   const pluginPanels = useMemo(
     () => pluginRegistry?.list("panel") ?? [],
-    [pluginRegistry]
+    [pluginRegistry, management.plugins]
   );
   const activePluginPanel =
     pluginPanels.find((panel) => panel.id === activePluginPanelId) ?? null;
@@ -228,9 +242,6 @@ export function ATeamApp({
     },
     []
   );
-  const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
-    fallbackManagementSnapshot(store.getSnapshot())
-  );
   const [selectedConfigField, setSelectedConfigField] = useState(0);
   const [saveState, setSaveState] = useState<SaveState>(EMPTY_SAVE_STATE);
   const [refreshState, setRefreshState] =
@@ -238,6 +249,10 @@ export function ATeamApp({
   const [installState, setInstallState] =
     useState<InstallState>(EMPTY_INSTALL_STATE);
   const [selectedAgentIndex, setSelectedAgentIndex] = useState(0);
+  const [selectedPluginIndex, setSelectedPluginIndex] = useState(0);
+  const [pluginActionState, setPluginActionState] = useState<PluginActionState>(
+    EMPTY_PLUGIN_ACTION_STATE
+  );
   const [configDirty, setConfigDirty] = useState(false);
   const [editingModelField, setEditingModelField] = useState<
     "plannerModel" | "workerModel" | null
@@ -700,6 +715,96 @@ export function ATeamApp({
     }
   }, [managementController]);
 
+  const managedPlugins = useMemo(
+    () => management.plugins ?? [],
+    [management.plugins]
+  );
+  const clampedPluginIndex =
+    managedPlugins.length === 0
+      ? 0
+      : Math.min(selectedPluginIndex, managedPlugins.length - 1);
+
+  useEffect(() => {
+    if (
+      activePluginPanelId !== null &&
+      !pluginPanels.some((panel) => panel.id === activePluginPanelId)
+    ) {
+      setActivePluginPanelId(null);
+      updateFocusArea((current) => (current === "plugin" ? "main" : current));
+    }
+  }, [activePluginPanelId, pluginPanels, updateFocusArea]);
+
+  const toggleSelectedPlugin = useCallback(async (): Promise<void> => {
+    const plugin = managedPlugins[clampedPluginIndex];
+    if (!plugin) return;
+    if (!managementController?.setPluginEnabled) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin management is not connected."
+      });
+      return;
+    }
+    if (plugin.builtin) {
+      setPluginActionState({
+        status: "error",
+        message: `${plugin.id} is a built-in plugin and cannot be disabled.`
+      });
+      return;
+    }
+    const nextEnabled = !plugin.enabled;
+    setPluginActionState({
+      status: "working",
+      message: `${nextEnabled ? "Enabling" : "Disabling"} ${plugin.id}…`
+    });
+    try {
+      const next = await managementController.setPluginEnabled(
+        plugin.id,
+        nextEnabled
+      );
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setPluginActionState({
+        status: "done",
+        message: `${nextEnabled ? "Enabled" : "Disabled"} ${plugin.id}.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Plugin update failed: ${errorMessage(error)}`
+      });
+    }
+  }, [clampedPluginIndex, managedPlugins, managementController]);
+
+  const reloadAllPlugins = useCallback(async (): Promise<void> => {
+    if (!managementController?.reloadPlugins) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin reload is not connected."
+      });
+      return;
+    }
+    setPluginActionState({
+      status: "working",
+      message: "Reloading plugins…"
+    });
+    try {
+      const next = await managementController.reloadPlugins();
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setPluginActionState({
+        status: "done",
+        message: "Plugins reloaded."
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Reload failed: ${errorMessage(error)}`
+      });
+    }
+  }, [managementController]);
+
   usePaste(
     (text) => {
       if (
@@ -880,6 +985,34 @@ export function ATeamApp({
       }
       if (input === "I" && key.shift) {
         void installAllAgents();
+        return;
+      }
+      return;
+    }
+
+    if (activeTab === "plugins") {
+      if (key.upArrow) {
+        setSelectedPluginIndex((current) =>
+          wrapIndex(current - 1, Math.max(1, managedPlugins.length))
+        );
+        return;
+      }
+      if (key.downArrow) {
+        setSelectedPluginIndex((current) =>
+          wrapIndex(current + 1, Math.max(1, managedPlugins.length))
+        );
+        return;
+      }
+      if (
+        key.return ||
+        (input === " " && !key.ctrl && !key.meta) ||
+        (input === "e" && !key.ctrl && !key.meta)
+      ) {
+        void toggleSelectedPlugin();
+        return;
+      }
+      if (input === "r" && !key.ctrl && !key.meta) {
+        void reloadAllPlugins();
         return;
       }
       return;
@@ -1166,6 +1299,17 @@ export function ATeamApp({
             />
           ) : null}
           {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
+          {activeTab === "plugins" ? (
+            <PluginsPage
+              plugins={managedPlugins}
+              pluginRoot={management.pluginRoot ?? "~/.ateam/plugins"}
+              selectedIndex={clampedPluginIndex}
+              actionState={pluginActionState}
+              registerClick={registerClick}
+              onToggleSelected={() => void toggleSelectedPlugin()}
+              onReload={() => void reloadAllPlugins()}
+            />
+          ) : null}
         </Box>
 
         {pluginLocation === "right" && activePluginPanel ? (
@@ -1902,6 +2046,178 @@ function RunsPage({ runs }: { runs: TuiRunSummary[] }): React.JSX.Element {
   );
 }
 
+function PluginsPage({
+  plugins,
+  pluginRoot,
+  selectedIndex,
+  actionState,
+  registerClick,
+  onToggleSelected,
+  onReload
+}: {
+  plugins: readonly TuiPluginStatus[];
+  pluginRoot: string;
+  selectedIndex: number;
+  actionState: PluginActionState;
+  registerClick: RegisterClick;
+  onToggleSelected: () => void;
+  onReload: () => void;
+}): React.JSX.Element {
+  const loaded = plugins.filter((plugin) => plugin.loaded).length;
+  const disabled = plugins.filter((plugin) => !plugin.enabled).length;
+  const errors = plugins.filter((plugin) => plugin.error !== undefined).length;
+  const selectedPlugin = plugins[selectedIndex];
+  const toggleLabel =
+    selectedPlugin && !selectedPlugin.builtin
+      ? selectedPlugin.enabled
+        ? " Disable selected "
+        : " Enable selected "
+      : " Toggle selected ";
+
+  return (
+    <Box
+      marginTop={1}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="gray"
+      paddingX={1}
+    >
+      <Box justifyContent="space-between">
+        <Text bold color="cyan">
+          Plugin management
+        </Text>
+        <Text color={errors > 0 ? "red" : "green"}>
+          {loaded}/{plugins.length} loaded
+          {disabled > 0 ? ` · ${disabled} disabled` : ""}
+          {errors > 0 ? ` · ${errors} error${errors === 1 ? "" : "s"}` : ""}
+        </Text>
+      </Box>
+      <Text dimColor wrap="truncate-middle">
+        root {pluginRoot}
+      </Text>
+      {plugins.length === 0 ? (
+        <Text dimColor>
+          No plugins found. Add trusted local plugins under {pluginRoot}.
+        </Text>
+      ) : (
+        plugins.map((plugin, index) => (
+          <PluginRow
+            key={`${plugin.id}:${plugin.path}`}
+            plugin={plugin}
+            selected={index === selectedIndex}
+          />
+        ))
+      )}
+      <Box marginTop={1}>
+        <Clickable
+          id="plugin-toggle-selected"
+          registerClick={registerClick}
+          onClick={onToggleSelected}
+        >
+          <Text color="black" backgroundColor="cyan" bold>
+            {toggleLabel}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="plugin-reload-all"
+          registerClick={registerClick}
+          onClick={onReload}
+        >
+          <Text color="black" backgroundColor="green" bold>
+            {" Reload plugins "}
+          </Text>
+        </Clickable>
+      </Box>
+      <Text
+        color={
+          actionState.status === "error"
+            ? "red"
+            : actionState.status === "done"
+              ? "green"
+              : actionState.status === "working"
+                ? "yellow"
+                : "gray"
+        }
+      >
+        {actionState.message ||
+          "↑/↓ select · Enter/e enable or disable · r reload · Ctrl+R refresh"}
+      </Text>
+      <Text dimColor>● loaded · ○ disabled · ✗ error · builtin/local</Text>
+    </Box>
+  );
+}
+
+function PluginRow({
+  plugin,
+  selected
+}: {
+  plugin: TuiPluginStatus;
+  selected: boolean;
+}): React.JSX.Element {
+  const icon = plugin.error
+    ? "✗"
+    : !plugin.enabled
+      ? "○"
+      : plugin.loaded
+        ? "●"
+        : "!";
+  const stateColor = plugin.error
+    ? "red"
+    : !plugin.enabled
+      ? "gray"
+      : plugin.loaded
+        ? "green"
+        : "yellow";
+  const stateLabel = plugin.error
+    ? "error"
+    : !plugin.enabled
+      ? "disabled"
+      : plugin.loaded
+        ? `loaded (${plugin.contributionCount})`
+        : "not loaded";
+
+  return (
+    <Box flexDirection="column">
+      <Box
+        width="100%"
+        justifyContent="space-between"
+        {...(selected ? { backgroundColor: "blue" as const } : {})}
+      >
+        <Text
+          wrap="truncate-end"
+          {...(selected ? { color: "black" as const } : {})}
+        >
+          {selected ? "› " : "  "}
+          <Text color={selected ? "black" : stateColor} bold>
+            {icon}
+          </Text>{" "}
+          <Text bold>{plugin.id}</Text>
+          <Text dimColor={!selected}>
+            @{plugin.version ?? "?"} · {plugin.builtin ? "builtin" : "local"}
+          </Text>
+        </Text>
+        <Box flexShrink={0}>
+          <Text color={selected ? "black" : stateColor} bold>
+            {stateLabel}
+          </Text>
+        </Box>
+      </Box>
+      {plugin.error ? (
+        <Text color="red" wrap="truncate-end">
+          {"  "}
+          {plugin.error}
+        </Text>
+      ) : (
+        <Text dimColor wrap="truncate-middle">
+          {"  "}
+          {plugin.path}
+        </Text>
+      )}
+    </Box>
+  );
+}
+
 function Footer({
   activeTab,
   state,
@@ -1943,7 +2259,9 @@ function Footer({
       default:
         hint = activeTab === "agents"
           ? "↑/↓ select · i install · u update · I install all · Ctrl+B/E/T docks · q quit"
-          : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
+          : activeTab === "plugins"
+            ? "↑/↓ select · Enter/e toggle · r reload · Ctrl+B/E/T docks · q quit"
+            : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
     }
   }
 
@@ -2455,7 +2773,11 @@ async function executeSlashCommand(
       switchTab("runs");
       return;
     case "/plugins":
-      store.addSystemMessage(pluginHelpText(pluginRegistry));
+      if (args[0]?.toLowerCase() === "status") {
+        store.addSystemMessage(pluginHelpText(pluginRegistry));
+      } else {
+        switchTab("plugins");
+      }
       return;
     case "/help":
       store.addSystemMessage(helpText(pluginRegistry));
@@ -2565,11 +2887,11 @@ function workersText(state: TuiState): string {
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /plugins, /help, /quit",
+    "Commands: /new, /status, /workers, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
-    "Navigate: /dashboard, /chat, /config, /agents, /runs",
+    "Navigate: /dashboard, /chat, /config, /agents, /runs, /plugins",
     "Tabs: [ / ] switch tabs.",
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
@@ -2693,7 +3015,9 @@ function fallbackManagementSnapshot(
     permissionPolicy: "ask",
     maxConcurrency: 4,
     agents: [],
-    runs: []
+    runs: [],
+    pluginRoot: "~/.ateam/plugins",
+    plugins: []
   };
 }
 

@@ -112,7 +112,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       const management = createManagementController({
         configPath,
         databasePath: globalDatabasePath(),
-        pluginRegistry
+        pluginHost
       });
       const fileController = createFileController(cwd);
       const terminalController = new TuiTerminalController({ cwd });

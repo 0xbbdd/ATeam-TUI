@@ -1,4 +1,10 @@
-export type TuiTab = "dashboard" | "chat" | "config" | "agents" | "runs";
+export type TuiTab =
+  | "dashboard"
+  | "chat"
+  | "config"
+  | "agents"
+  | "runs"
+  | "plugins";
 
 export type TuiPermissionPolicy = "ask" | "allow" | "deny" | "safe";
 
@@ -25,6 +31,17 @@ export interface TuiRunSummary {
   cwd?: string;
 }
 
+export interface TuiPluginStatus {
+  id: string;
+  version: string | null;
+  path: string;
+  builtin: boolean;
+  enabled: boolean;
+  loaded: boolean;
+  contributionCount: number;
+  error?: string;
+}
+
 export interface TuiManagementSnapshot {
   configPath: string;
   plannerHarness: string;
@@ -35,6 +52,8 @@ export interface TuiManagementSnapshot {
   maxConcurrency: number;
   agents: TuiAgentStatus[];
   runs: TuiRunSummary[];
+  pluginRoot?: string;
+  plugins?: TuiPluginStatus[];
 }
 
 export type TuiManagementUpdate = Pick<
@@ -58,4 +77,6 @@ export interface TuiManagementController {
   installAgent(id: string): Promise<TuiManagementSnapshot>;
   updateAgent(id: string): Promise<TuiManagementSnapshot>;
   installAll(): Promise<TuiManagementSnapshot>;
+  setPluginEnabled?(id: string, enabled: boolean): Promise<TuiManagementSnapshot>;
+  reloadPlugins?(): Promise<TuiManagementSnapshot>;
 }
