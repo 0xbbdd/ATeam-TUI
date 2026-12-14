@@ -13,5 +13,7 @@ export * from "./storage/index.js";
 export * from "./workspace/index.js";
 export * from "./tui/index.js";
 export * from "./plugins/index.js";
+export * from "./cli/file-controller.js";
+export * from "./cli/terminal-controller.js";
 export * from "./acp/v2-harness.js";
 export * from "./acp/v2-server.js";

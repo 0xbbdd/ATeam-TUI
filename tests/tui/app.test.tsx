@@ -1,9 +1,22 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render } from "ink-testing-library";
 import type { AcpPermissionRequest } from "../../src/acp/permission.js";
+import type { TuiFileController } from "../../src/cli/file-controller.js";
+import {
+  TuiTerminalController,
+  type TuiTerminalProcess,
+  type TuiTerminalSpawn
+} from "../../src/cli/terminal-controller.js";
 import {
   ATeamApp,
+  MIN_TUI_COLUMNS,
+  MIN_TUI_ROWS,
+  TooSmallScreen,
+  agentIconPresentation,
   createTuiStore,
+  isTuiViewportTooSmall,
   parseMouseClicks,
   type TuiManagementController,
   type TuiManagementSnapshot,
@@ -71,6 +84,7 @@ function managementSnapshot(
         protocol: "ACP v2",
         installed: true,
         command: "/usr/local/bin/agy",
+        updateAvailable: true,
         installable: true,
         installCommand: "bash -lc 'curl -fsSL https://antigravity.google/cli/install.sh | bash'",
         updatable: true,
@@ -82,6 +96,7 @@ function managementSnapshot(
         protocol: "ACP v2",
         installed: true,
         command: "/usr/local/bin/codex-acp",
+        updateAvailable: false,
         installable: true,
         installCommand: "npm install -g @agentclientprotocol/codex-acp",
         updatable: true,
@@ -93,6 +108,7 @@ function managementSnapshot(
         protocol: "ACP v1",
         installed: false,
         command: "claude-agent-acp",
+        updateAvailable: false,
         installable: true,
         installCommand: "npm install -g @agentclientprotocol/claude-agent-acp",
         updatable: true,
@@ -138,7 +154,14 @@ function createManagementController(
     snapshot = {
       ...snapshot,
       agents: snapshot.agents.map((agent) =>
-        agent.id === id ? { ...agent, installed: true, error: undefined } : agent
+        agent.id === id
+          ? {
+              ...agent,
+              installed: true,
+              updateAvailable: agent.updatable,
+              error: undefined
+            }
+          : agent
       )
     };
     return snapshot;
@@ -150,6 +173,7 @@ function createManagementController(
       agents: snapshot.agents.map((agent) => ({
         ...agent,
         installed: true,
+        updateAvailable: agent.updatable,
         error: undefined
       }))
     };
@@ -178,6 +202,54 @@ async function moveTab(
   for (let index = 0; index < count; index += 1) {
     app.stdin.write(direction === "next" ? "]" : "[");
     await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+
+function clickText(app: ReturnType<typeof render>, text: string): void {
+  const lines = frame(app).split("\n");
+  const rowIndex = lines.findIndex((line) => line.includes(text));
+  const columnIndex = lines[rowIndex]?.indexOf(text) ?? -1;
+  if (rowIndex < 0 || columnIndex < 0) {
+    throw new Error(`Unable to find clickable text: ${text}`);
+  }
+  clickCell(app, columnIndex, rowIndex);
+}
+
+function clickCloseBeside(
+  app: ReturnType<typeof render>,
+  title: string
+): void {
+  const lines = frame(app).split("\n");
+  const rowIndex = lines.findIndex(
+    (line) => line.includes(title) && line.includes("×")
+  );
+  const columnIndex = lines[rowIndex]?.indexOf("×") ?? -1;
+  if (rowIndex < 0 || columnIndex < 0) {
+    throw new Error(`Unable to find close button for: ${title}`);
+  }
+  clickCell(app, columnIndex, rowIndex);
+}
+
+function clickCell(
+  app: ReturnType<typeof render>,
+  columnIndex: number,
+  rowIndex: number
+): void {
+  const column = columnIndex + 1;
+  const row = rowIndex + 1;
+  app.stdin.write(`\u001B[<0;${column};${row}M\u001B[<0;${column};${row}m`);
+}
+
+
+class AppFakeTerminalProcess extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly kill = vi.fn((_signal?: NodeJS.Signals): boolean => true);
+
+  asProcess(): TuiTerminalProcess {
+    return this as unknown as TuiTerminalProcess;
   }
 }
 
@@ -215,6 +287,65 @@ describe("ATeam TUI management workbench", () => {
     expect(output).toContain("2/3 harnesses ready");
     expect(output).toContain("Recent runs");
     expect(output).toContain("Harden the ACP lifecycle");
+  });
+
+  it("opens with Sessions and Files closed by default", async () => {
+    const { controller } = createManagementController();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    const output = frame(app);
+    expect(output).toContain("□ Sessions");
+    expect(output).toContain("□ Files");
+    expect(output).toContain("□ Terminal");
+    expect(output).not.toContain("No sessions yet.");
+    expect(output).not.toContain("ATeam-TUI / ./");
+  });
+
+  it("rejects viewports below the minimum size with a clear message", async () => {
+    expect(MIN_TUI_COLUMNS).toBe(80);
+    expect(MIN_TUI_ROWS).toBe(24);
+    expect(isTuiViewportTooSmall(79, 24)).toBe(true);
+    expect(isTuiViewportTooSmall(80, 23)).toBe(true);
+    expect(isTuiViewportTooSmall(80, 24)).toBe(false);
+    expect(isTuiViewportTooSmall(0, 0)).toBe(false);
+
+    const screen = render(<TooSmallScreen columns={79} rows={20} />);
+    await waitFor(() => {
+      const output = frame(screen);
+      expect(output).toContain("window too small");
+      expect(output).toContain("Current 79x20");
+      expect(output).toContain("minimum 80x24");
+    });
+  });
+
+  it("gates the full workbench when the app viewport is too small", async () => {
+    const { controller } = createManagementController();
+    const onExit = vi.fn();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        viewport={{ columns: 79, rows: 20 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+        onExit={onExit}
+      />
+    );
+
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("window too small");
+      expect(output).not.toContain("Team health");
+    });
+
+    app.stdin.write("q");
+    await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
   });
 
   it("switches all tabs with [ and ] plus Chat slash commands", async () => {
@@ -313,7 +444,22 @@ describe("ATeam TUI management workbench", () => {
       expect(output).toContain("agy");
       expect(output).toContain("claude");
       expect(output).toContain("Executable not found on PATH");
+      expect(output).toContain("◈");
+      expect(output).toContain("⌘");
+      expect(output).toContain("✳");
+      expect(output).toContain("● installed");
+      expect(output).toContain("○ missing");
+      expect(output).toContain("↻ update");
+      expect(output).toContain("✓ current");
+      expect(output).not.toContain("npm install -g");
+      expect(output).not.toContain("agy update");
+      expect(output).not.toContain("install:");
+      expect(output).not.toContain("update:");
     });
+
+    expect(agentIconPresentation("agy")).toEqual({ icon: "◈", color: "cyan" });
+    expect(agentIconPresentation("copilot")).toEqual({ icon: "◉", color: "white" });
+    expect(agentIconPresentation("custom-agent")).toEqual({ icon: "◆", color: "gray" });
 
     await moveTab(app, "next");
     await waitFor(() => {
@@ -558,6 +704,150 @@ describe("ATeam TUI management workbench", () => {
       await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
       app.unmount();
     }
+  });
+
+  it("opens and closes the session, file and terminal docks from the keyboard", async () => {
+    const { controller } = createManagementController();
+    const fileController: TuiFileController = {
+      root: "/work/ateam",
+      list: vi.fn(async () => [
+        { name: "README.md", path: "README.md", type: "file", size: 12 }
+      ]),
+      read: vi.fn(async (path: string) => ({
+        path,
+        content: "hello world\n",
+        size: 12,
+        truncated: false,
+        binary: false
+      })),
+      write: vi.fn(async (path: string, content: string) => ({
+        path,
+        bytesWritten: content.length
+      }))
+    };
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        fileController={fileController}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    const header = frame(app);
+    expect(header).toContain("Sessions");
+    expect(header).toContain("Files");
+    expect(header).toContain("Terminal");
+
+    app.stdin.write("\u0002");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Harden the ACP lifecycle");
+      expect(frame(app)).toContain("Sessions focused");
+    });
+    app.stdin.write("c");
+    await waitFor(() =>
+      expect(frame(app)).not.toContain("Sessions focused")
+    );
+
+    app.stdin.write("\u0005");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Files");
+      expect(frame(app)).toContain("README.md");
+      expect(frame(app)).toContain("Files focused");
+    });
+    app.stdin.write("q");
+    await waitFor(() => expect(frame(app)).not.toContain("Files focused"));
+
+    app.stdin.write("\u0014");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Controller is not connected.");
+      expect(frame(app)).toContain("Terminal focused");
+    });
+    app.stdin.write("\u0014");
+    await waitFor(() =>
+      expect(frame(app)).not.toContain("Controller is not connected.")
+    );
+  });
+
+  it("keeps the real terminal dock mounted while commands are typed", async () => {
+    const { controller } = createManagementController();
+    const terminalProcess = new AppFakeTerminalProcess();
+    const spawn = vi.fn<TuiTerminalSpawn>(() => terminalProcess.asProcess());
+    const terminalController = new TuiTerminalController({
+      cwd: "/work/ateam",
+      spawn
+    });
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        terminalController={terminalController}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    app.stdin.write("\u0014");
+    await waitFor(() => {
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(frame(app)).toContain("Terminal focused");
+      expect(frame(app)).toContain("running");
+    });
+
+    app.stdin.write("cd src");
+    await waitFor(() => expect(frame(app)).toContain("cd src"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(frame(app)).toContain("Terminal focused");
+    expect(frame(app)).toContain("running");
+
+    app.stdin.write("\u0017");
+    await waitFor(() => {
+      expect(frame(app)).not.toContain("Terminal focused");
+      expect(terminalProcess.kill).toHaveBeenCalledWith("SIGTERM");
+    });
+  });
+
+  it("does not quit when the terminal is opened and Escape or q arrives immediately", async () => {
+    const { controller } = createManagementController();
+    const onExit = vi.fn();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+        onExit={onExit}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    app.stdin.write("\u0014");
+    app.stdin.write("\u001B");
+    app.stdin.write("q");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(onExit).not.toHaveBeenCalled();
+    expect(frame(app)).toContain("Terminal focused");
+  });
+
+  it("opens and closes docks by clicking their header buttons", async () => {
+    const { controller } = createManagementController();
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    clickText(app, "Sessions");
+    await waitFor(() => expect(frame(app)).toContain("Sessions focused"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    clickCloseBeside(app, "Sessions");
+    await waitFor(() =>
+      expect(frame(app)).not.toContain("Sessions focused")
+    );
   });
 
   it("edits the planner and worker default models in Config", async () => {

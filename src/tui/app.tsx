@@ -10,12 +10,15 @@ import {
   useWindowSize
 } from "ink";
 import {
+  Component,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore
+  useSyncExternalStore,
+  type ErrorInfo,
+  type ReactNode
 } from "react";
 import type {
   TuiAgentStatus,
@@ -27,6 +30,11 @@ import type {
   TuiTab
 } from "./management.js";
 import type { TuiState, TuiStore, TuiTask, TuiWorker } from "./store.js";
+import { SessionBrowser } from "./session-browser.js";
+import { FileViewer } from "./file-viewer.js";
+import { TerminalPanel } from "./terminal-panel.js";
+import type { TuiFileController } from "../cli/file-controller.js";
+import type { TuiTerminalController } from "../cli/terminal-controller.js";
 
 export interface TuiRunResult {
   status: "completed" | "failed" | "cancelled";
@@ -38,12 +46,26 @@ export type TuiRunGoal = (
   signal: AbortSignal
 ) => Promise<TuiRunResult>;
 
+export type TuiWorkbenchPanel = "sessions" | "files" | "terminal";
+export type TuiWorkbenchFocus = "main" | TuiWorkbenchPanel;
+
+export type TuiWorkbenchPanelState = Record<TuiWorkbenchPanel, boolean>;
+
+export interface TuiViewport {
+  columns: number;
+  rows: number;
+}
+
 export interface ATeamAppProps {
   store: TuiStore;
   runGoal: TuiRunGoal;
   cwd?: string;
   onExit?: () => void;
   managementController?: TuiManagementController;
+  fileController?: TuiFileController;
+  terminalController?: TuiTerminalController;
+  initialPanels?: Partial<TuiWorkbenchPanelState>;
+  viewport?: TuiViewport;
 }
 
 export interface RunTuiOptions {
@@ -52,6 +74,9 @@ export interface RunTuiOptions {
   runGoal: TuiRunGoal;
   close?: () => void | Promise<void>;
   managementController?: TuiManagementController;
+  fileController?: TuiFileController;
+  terminalController?: TuiTerminalController;
+  initialPanels?: Partial<TuiWorkbenchPanelState>;
 }
 
 interface ComposerState {
@@ -96,6 +121,13 @@ const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
 const EMPTY_SAVE_STATE: SaveState = { status: "idle", message: "" };
 const EMPTY_REFRESH_STATE: RefreshState = { status: "idle", message: "" };
 const EMPTY_INSTALL_STATE: InstallState = { status: "idle", message: "" };
+export const MIN_TUI_COLUMNS = 80;
+export const MIN_TUI_ROWS = 24;
+const DEFAULT_WORKBENCH_PANELS: TuiWorkbenchPanelState = {
+  sessions: false,
+  files: false,
+  terminal: false
+};
 
 const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
   { id: "dashboard", label: "Dashboard", short: "Dash" },
@@ -126,7 +158,11 @@ export function ATeamApp({
   runGoal,
   cwd,
   onExit,
-  managementController
+  managementController,
+  fileController,
+  terminalController,
+  initialPanels,
+  viewport
 }: ATeamAppProps): React.JSX.Element {
   const state = useSyncExternalStore(
     store.subscribe,
@@ -135,10 +171,45 @@ export function ATeamApp({
   );
   const { exit } = useApp();
   const { stdin } = useStdin();
-  const { columns, rows } = useWindowSize();
+  const windowSize = useWindowSize();
+  const columns = viewport?.columns ?? windowSize.columns;
+  const rows = viewport?.rows ?? windowSize.rows;
+  const viewportTooSmall = isTuiViewportTooSmall(columns, rows);
   const clickRegistrations = useRef(new Map<string, ClickRegistration>());
   const displayCwd = cwd ?? state.cwd;
   const [activeTab, setActiveTab] = useState<TuiTab>("dashboard");
+  const [openPanels, setOpenPanels] = useState<TuiWorkbenchPanelState>(() => ({
+    ...DEFAULT_WORKBENCH_PANELS,
+    ...initialPanels
+  }));
+  const openPanelsRef = useRef(openPanels);
+  const [focusArea, setFocusArea] = useState<TuiWorkbenchFocus>("main");
+  const focusAreaRef = useRef<TuiWorkbenchFocus>("main");
+
+  const updateOpenPanels = useCallback(
+    (
+      update: (
+        current: TuiWorkbenchPanelState
+      ) => TuiWorkbenchPanelState
+    ): void => {
+      const next = update(openPanelsRef.current);
+      openPanelsRef.current = next;
+      setOpenPanels(next);
+    },
+    []
+  );
+
+  const updateFocusArea = useCallback(
+    (
+      update: TuiWorkbenchFocus | ((current: TuiWorkbenchFocus) => TuiWorkbenchFocus)
+    ): void => {
+      const next =
+        typeof update === "function" ? update(focusAreaRef.current) : update;
+      focusAreaRef.current = next;
+      setFocusArea(next);
+    },
+    []
+  );
   const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
     fallbackManagementSnapshot(store.getSnapshot())
   );
@@ -213,6 +284,13 @@ export function ATeamApp({
     []
   );
 
+  useEffect(
+    () => () => {
+      terminalController?.stop();
+    },
+    [terminalController]
+  );
+
   const refreshManagement = useCallback(async (): Promise<void> => {
     if (!managementController) return;
     setRefreshState({ status: "refreshing", message: "" });
@@ -245,8 +323,56 @@ export function ATeamApp({
 
   const switchTab = useCallback((tab: TuiTab): void => {
     setActiveTab(tab);
+    updateFocusArea("main");
     if (tab !== "chat") setScrollOffset(0);
-  }, []);
+  }, [updateFocusArea]);
+
+  const closePanel = useCallback((panel: TuiWorkbenchPanel): void => {
+    updateOpenPanels((current) => ({ ...current, [panel]: false }));
+    updateFocusArea((focus) => (focus === panel ? "main" : focus));
+  }, [updateFocusArea, updateOpenPanels]);
+
+  const focusPanel = useCallback((panel: TuiWorkbenchPanel): void => {
+    updateOpenPanels((current) =>
+      current[panel] ? current : { ...current, [panel]: true }
+    );
+    updateFocusArea(panel);
+  }, [updateFocusArea, updateOpenPanels]);
+
+  const togglePanel = useCallback(
+    (panel: TuiWorkbenchPanel): void => {
+      if (openPanelsRef.current[panel]) {
+        if (focusAreaRef.current === panel) {
+          closePanel(panel);
+        } else {
+          updateFocusArea(panel);
+        }
+        return;
+      }
+      updateOpenPanels((current) => ({ ...current, [panel]: true }));
+      updateFocusArea(panel);
+    },
+    [closePanel, updateFocusArea, updateOpenPanels]
+  );
+
+  const blurPanel = useCallback((): void => {
+    updateFocusArea("main");
+  }, [updateFocusArea]);
+
+  const openSession = useCallback(
+    (run: TuiRunSummary): void => {
+      const summary = run.summary?.trim();
+      store.addSystemMessage(
+        [
+          `Opened session ${run.id} · ${run.status}`,
+          run.goal,
+          ...(summary ? [`Summary: ${summary}`] : [])
+        ].join("\n")
+      );
+      switchTab("chat");
+    },
+    [store, switchTab]
+  );
 
   const updateComposer = useCallback(
     (updater: (current: ComposerState) => ComposerState): void => {
@@ -445,16 +571,40 @@ export function ATeamApp({
 
   usePaste(
     (text) => {
-      if (activeTab !== "chat" || state.permissionModal) return;
+      if (
+        activeTab !== "chat" ||
+        state.permissionModal ||
+        focusAreaRef.current !== "main" ||
+        viewportTooSmall
+      ) {
+        return;
+      }
       updateComposer((current) => {
         const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
         return insertText(current, normalized);
       });
     },
-    { isActive: activeTab === "chat" && state.permissionModal === null }
+    {
+      isActive:
+        activeTab === "chat" &&
+        state.permissionModal === null &&
+        focusAreaRef.current === "main" &&
+        !viewportTooSmall
+    }
   );
 
   useInput((input, key) => {
+    if (viewportTooSmall) {
+      if (
+        (key.ctrl && input.toLowerCase() === "c") ||
+        key.escape ||
+        input === "q"
+      ) {
+        quit();
+      }
+      return;
+    }
+
     const modal = state.permissionModal;
     if (modal) {
       if (key.upArrow) {
@@ -480,6 +630,24 @@ export function ATeamApp({
       }
       return;
     }
+
+    if (key.ctrl && input.toLowerCase() === "b") {
+      togglePanel("sessions");
+      return;
+    }
+    if (key.ctrl && input.toLowerCase() === "e") {
+      togglePanel("files");
+      return;
+    }
+    if (key.ctrl && input.toLowerCase() === "t") {
+      togglePanel("terminal");
+      return;
+    }
+
+    // Docked panels own their own keyboard handler while focused. Keeping the
+    // main workbench inactive prevents editor/terminal keystrokes from leaking
+    // into tab navigation or the planner composer.
+    if (focusAreaRef.current !== "main") return;
 
     // Ctrl+C is reserved for cancellation/exit. In legacy terminals Ctrl+1
     // and Ctrl+3 can be indistinguishable from Ctrl+A/C, so numbered tab
@@ -677,7 +845,55 @@ export function ATeamApp({
     }
   });
 
-  const wide = columns >= 100;
+  const sessionRuns = useMemo<TuiRunSummary[]>(() => {
+    if (!state.runId) return management.runs;
+    const currentGoal =
+      [...state.transcript].reverse().find((entry) => entry.kind === "user")
+        ?.text ?? management.runs.find((run) => run.id === state.runId)?.goal;
+    const currentCreatedAt =
+      [...state.transcript].reverse().find((entry) => entry.kind === "user")
+        ?.createdAt ?? new Date(0).toISOString();
+    const current: TuiRunSummary = {
+      id: state.runId,
+      status: state.runStatus,
+      goal: currentGoal ?? "(current session)",
+      createdAt: currentCreatedAt
+    };
+    const existing = management.runs.filter((run) => run.id !== state.runId);
+    return [current, ...existing];
+  }, [
+    management.runs,
+    state.runId,
+    state.runStatus,
+    state.transcript
+  ]);
+
+  if (viewportTooSmall) {
+    return (
+      <TooSmallScreen
+        columns={columns}
+        rows={rows}
+        onQuit={quit}
+      />
+    );
+  }
+
+  const leftPanelWidth = Math.max(22, Math.min(34, Math.floor(columns * 0.22)));
+  const rightPanelWidth = Math.max(26, Math.min(44, Math.floor(columns * 0.3)));
+  const occupiedColumns =
+    (openPanels.sessions ? leftPanelWidth : 0) +
+    (openPanels.files ? rightPanelWidth : 0) +
+    (openPanels.sessions && openPanels.files ? 2 : 0);
+  const centralWidth = Math.max(20, columns - occupiedColumns);
+  const wide = centralWidth >= 100;
+  const availableHeight = Math.max(10, rows - 9);
+  const terminalDrawerHeight = openPanels.terminal
+    ? Math.max(7, Math.min(14, Math.floor(availableHeight * 0.32)))
+    : 0;
+  const workbenchHeight = Math.max(
+    6,
+    availableHeight - terminalDrawerHeight
+  );
   const statusColor = runStatusColor(state.runStatus);
   const busyLabel = state.busy ? "working" : "ready";
 
@@ -688,6 +904,7 @@ export function ATeamApp({
       width="100%"
       {...(terminalHeight === undefined ? {} : { height: terminalHeight })}
       paddingX={1}
+      overflow="hidden"
     >
       <Header
         state={state}
@@ -697,48 +914,132 @@ export function ATeamApp({
         activeTab={activeTab}
         statusColor={statusColor}
         busyLabel={busyLabel}
+        openPanels={openPanels}
+        focusArea={focusArea}
         registerClick={registerClick}
         onSwitchTab={switchTab}
+        onTogglePanel={togglePanel}
       />
 
-      {activeTab === "dashboard" ? (
-        <DashboardPage snapshot={management} wide={wide} />
+      <Box
+        flexDirection="row"
+        height={workbenchHeight}
+        flexGrow={1}
+        overflow="hidden"
+      >
+        {openPanels.sessions ? (
+          <DockErrorBoundary
+            name="Sessions"
+            width={leftPanelWidth}
+            height={workbenchHeight}
+          >
+            <SessionBrowser
+              runs={sessionRuns}
+              activeRunId={state.runId}
+              focused={focusArea === "sessions" && state.permissionModal === null}
+              height={workbenchHeight}
+              width={leftPanelWidth}
+              onOpenRun={openSession}
+              onFocus={() => focusPanel("sessions")}
+              onClose={() => closePanel("sessions")}
+              onBlur={blurPanel}
+              onRefresh={() => void refreshManagement()}
+            />
+          </DockErrorBoundary>
+        ) : null}
+
+        <Box
+          flexDirection="column"
+          flexGrow={1}
+          height={workbenchHeight}
+          overflow="hidden"
+        >
+          {activeTab === "dashboard" ? (
+            <DashboardPage snapshot={management} wide={wide} />
+          ) : null}
+          {activeTab === "chat" ? (
+            <ChatPage
+              state={state}
+              composer={composer}
+              visibleTranscript={visibleTranscript}
+              hiddenOlder={hiddenOlder}
+              hiddenNewer={hiddenNewer}
+              wide={wide}
+            />
+          ) : null}
+          {activeTab === "config" ? (
+            <ConfigPage
+              snapshot={management}
+              selectedIndex={selectedConfigField}
+              saveState={saveState}
+              dirty={configDirty}
+              hasController={managementController !== undefined}
+              registerClick={registerClick}
+              onSave={() => void saveConfig()}
+              editingModelField={editingModelField}
+              modelDraft={modelDraft}
+            />
+          ) : null}
+          {activeTab === "agents" ? (
+            <AgentsPage
+              agents={management.agents}
+              selectedIndex={selectedAgentIndex}
+              installState={installState}
+              registerClick={registerClick}
+              onInstallSelected={() => void installSelectedAgent()}
+              onUpdateSelected={() => void updateSelectedAgent()}
+              onInstallAll={() => void installAllAgents()}
+            />
+          ) : null}
+          {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
+        </Box>
+
+        {openPanels.files ? (
+          <DockErrorBoundary
+            name="Files"
+            width={rightPanelWidth}
+            height={workbenchHeight}
+          >
+            <FileViewer
+              {...(fileController ? { controller: fileController } : {})}
+              root={displayCwd}
+              focused={focusArea === "files" && state.permissionModal === null}
+              height={workbenchHeight}
+              width={rightPanelWidth}
+              onFocus={() => focusPanel("files")}
+              onClose={() => closePanel("files")}
+            />
+          </DockErrorBoundary>
+        ) : null}
+      </Box>
+
+      {openPanels.terminal ? (
+        <DockErrorBoundary
+          name="Terminal"
+          width="100%"
+          height={terminalDrawerHeight}
+        >
+          {terminalController ? (
+            <TerminalPanel
+              controller={terminalController}
+              focused={focusArea === "terminal" && state.permissionModal === null}
+              height={terminalDrawerHeight}
+              width={Math.max(20, columns - 2)}
+              onFocus={() => focusPanel("terminal")}
+              onBlur={blurPanel}
+              onClose={() => closePanel("terminal")}
+            />
+          ) : (
+            <UnavailableDock
+              title="Terminal"
+              height={terminalDrawerHeight}
+              registerClick={registerClick}
+              onFocus={() => focusPanel("terminal")}
+              onClose={() => closePanel("terminal")}
+            />
+          )}
+        </DockErrorBoundary>
       ) : null}
-      {activeTab === "chat" ? (
-        <ChatPage
-          state={state}
-          composer={composer}
-          visibleTranscript={visibleTranscript}
-          hiddenOlder={hiddenOlder}
-          hiddenNewer={hiddenNewer}
-          wide={wide}
-        />
-      ) : null}
-      {activeTab === "config" ? (
-        <ConfigPage
-          snapshot={management}
-          selectedIndex={selectedConfigField}
-          saveState={saveState}
-          dirty={configDirty}
-          hasController={managementController !== undefined}
-          registerClick={registerClick}
-          onSave={() => void saveConfig()}
-          editingModelField={editingModelField}
-          modelDraft={modelDraft}
-        />
-      ) : null}
-      {activeTab === "agents" ? (
-        <AgentsPage
-          agents={management.agents}
-          selectedIndex={selectedAgentIndex}
-          installState={installState}
-          registerClick={registerClick}
-          onInstallSelected={() => void installSelectedAgent()}
-          onUpdateSelected={() => void updateSelectedAgent()}
-          onInstallAll={() => void installAllAgents()}
-        />
-      ) : null}
-      {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
 
       {state.permissionModal ? (
         <PermissionModal state={state.permissionModal} />
@@ -748,6 +1049,8 @@ export function ATeamApp({
         activeTab={activeTab}
         state={state}
         columns={columns}
+        focusArea={focusArea}
+        openPanels={openPanels}
         refreshState={refreshState}
         registerClick={registerClick}
         onQuit={quit}
@@ -759,39 +1062,103 @@ export function ATeamApp({
 export const TuiApp = ATeamApp;
 
 export async function runTui(options: RunTuiOptions): Promise<void> {
-  const { store, cwd, runGoal, close, managementController } = options;
+  const {
+    store,
+    cwd,
+    runGoal,
+    close,
+    managementController,
+    fileController,
+    terminalController,
+    initialPanels
+  } = options;
   const useFullscreen = process.stdout.isTTY === true;
   if (useFullscreen) {
     process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[?1000h\u001B[?1006h\u001B[H\u001B[2J\u001B[3J");
   }
 
-  const instance = render(
-    <ATeamApp
-      store={store}
-      cwd={cwd}
-      runGoal={runGoal}
-      {...(managementController ? { managementController } : {})}
-    />,
-    {
-      exitOnCtrlC: false,
-      patchConsole: true
-    }
-  );
-
+  let instance: ReturnType<typeof render> | undefined;
   try {
+    instance = render(
+      <ATeamApp
+        store={store}
+        cwd={cwd}
+        runGoal={runGoal}
+        {...(managementController ? { managementController } : {})}
+        {...(fileController ? { fileController } : {})}
+        {...(terminalController ? { terminalController } : {})}
+        {...(initialPanels ? { initialPanels } : {})}
+      />,
+      {
+        exitOnCtrlC: false,
+        patchConsole: true
+      }
+    );
     await instance.waitUntilExit();
   } finally {
     store.cancelActiveRun("TUI closed");
+    terminalController?.stop();
     try {
       if (close) await close();
     } finally {
-      instance.unmount();
+      instance?.unmount();
       if (useFullscreen) {
         process.stdout.write("\u001B[?1000l\u001B[?1006l\u001B[?25h\u001B[?1049l");
       }
     }
   }
 }
+
+export function isTuiViewportTooSmall(
+  columns: number,
+  rows: number
+): boolean {
+  if (columns <= 0 || rows <= 0) return false;
+  return columns < MIN_TUI_COLUMNS || rows < MIN_TUI_ROWS;
+}
+
+export function TooSmallScreen({
+  columns,
+  rows,
+  onQuit
+}: {
+  columns: number;
+  rows: number;
+  onQuit?: () => void;
+}): React.JSX.Element {
+  return (
+    <Box
+      width="100%"
+      height={rows > 0 ? rows : undefined}
+      flexDirection="column"
+      alignItems="center"
+      justifyContent="center"
+      paddingX={1}
+      overflow="hidden"
+    >
+      <Text bold color="yellow">
+        ATeam-TUI: window too small
+      </Text>
+      <Text color="white">
+        Current {columns}x{rows} · minimum {MIN_TUI_COLUMNS}x{MIN_TUI_ROWS}
+      </Text>
+      <Text dimColor>Resize the terminal to continue.</Text>
+      <Text dimColor>
+        {onQuit ? "Press q, Esc, or Ctrl+C to exit." : "Resize to continue."}
+      </Text>
+    </Box>
+  );
+}
+
+const DOCK_BUTTONS: ReadonlyArray<{
+  id: TuiWorkbenchPanel;
+  label: string;
+  short: string;
+}> = [
+  { id: "sessions", label: "Sessions", short: "Sess" },
+  { id: "files", label: "Files", short: "Files" },
+  { id: "terminal", label: "Terminal", short: "Term" }
+];
 
 function Header({
   state,
@@ -801,8 +1168,11 @@ function Header({
   activeTab,
   statusColor,
   busyLabel,
+  openPanels,
+  focusArea,
   registerClick,
-  onSwitchTab
+  onSwitchTab,
+  onTogglePanel
 }: {
   state: TuiState;
   snapshot: TuiManagementSnapshot;
@@ -811,8 +1181,11 @@ function Header({
   activeTab: TuiTab;
   statusColor: string;
   busyLabel: string;
+  openPanels: TuiWorkbenchPanelState;
+  focusArea: TuiWorkbenchFocus;
   registerClick: RegisterClick;
   onSwitchTab: (tab: TuiTab) => void;
+  onTogglePanel: (panel: TuiWorkbenchPanel) => void;
 }): React.JSX.Element {
   const wide = columns >= 92;
   return (
@@ -836,28 +1209,56 @@ function Header({
         </Text>
       </Box>
 
-      <Box marginTop={1}>
-        {TABS.map((tab) => {
-          const selected = tab.id === activeTab;
-          const label = wide ? tab.label : tab.short;
-          return (
-            <Clickable
-              key={tab.id}
-              id={`tab-${tab.id}`}
-              registerClick={registerClick}
-              onClick={() => onSwitchTab(tab.id)}
-            >
-              <Text
-                {...(selected
-                  ? { color: "black", backgroundColor: "cyan" }
-                  : { dimColor: true })}
-                bold={selected}
+      <Box marginTop={1} justifyContent="space-between">
+        <Box>
+          {TABS.map((tab) => {
+            const selected = tab.id === activeTab;
+            const label = wide ? tab.label : tab.short;
+            return (
+              <Clickable
+                key={tab.id}
+                id={`tab-${tab.id}`}
+                registerClick={registerClick}
+                onClick={() => onSwitchTab(tab.id)}
               >
-                {` ${label} `}
-              </Text>
-            </Clickable>
-          );
-        })}
+                <Text
+                  {...(selected
+                    ? { color: "black", backgroundColor: "blue" }
+                    : { color: "gray" })}
+                  bold={selected}
+                >
+                  {` ${label} `}
+                </Text>
+              </Clickable>
+            );
+          })}
+        </Box>
+        <Box>
+          {DOCK_BUTTONS.map((panel) => {
+            const open = openPanels[panel.id];
+            const focused = focusArea === panel.id;
+            const label = wide ? panel.label : panel.short;
+            return (
+              <Clickable
+                key={panel.id}
+                id={`dock-toggle-${panel.id}`}
+                registerClick={registerClick}
+                onClick={() => onTogglePanel(panel.id)}
+              >
+                <Text
+                  {...(focused
+                    ? { color: "black", backgroundColor: "blue" }
+                    : open
+                      ? { color: "gray" }
+                      : { dimColor: true })}
+                  bold={focused || open}
+                >
+                  {` ${open ? "▣" : "□"} ${label} `}
+                </Text>
+              </Clickable>
+            );
+          })}
+        </Box>
       </Box>
 
       <Box justifyContent="space-between">
@@ -866,7 +1267,7 @@ function Header({
           <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
           <Text color="white">{snapshot.workerHarness}</Text>
         </Text>
-        <Text dimColor>[ / ] switch · q quit · Ctrl+R refresh</Text>
+        <Text dimColor>[ / ] switch · Ctrl+B/E/T docks · Ctrl+R refresh · q quit</Text>
       </Box>
     </Box>
   );
@@ -1143,6 +1544,9 @@ function AgentsPage({
   onInstallAll: () => void;
 }): React.JSX.Element {
   const ready = agents.filter((agent) => agent.installed).length;
+  const updates = agents.filter(
+    (agent) => agent.installed && agent.updateAvailable
+  ).length;
   return (
     <Box
       marginTop={1}
@@ -1155,8 +1559,13 @@ function AgentsPage({
         <Text bold color="cyan">
           Agent health
         </Text>
-        <Text color={ready === agents.length ? "green" : "yellow"}>
-          {ready}/{agents.length} ready
+        <Text
+          color={
+            ready === agents.length && updates === 0 ? "green" : "yellow"
+          }
+        >
+          {ready}/{agents.length} ready · {updates} update
+          {updates === 1 ? "" : "s"}
         </Text>
       </Box>
       {agents.length === 0 ? (
@@ -1215,6 +1624,9 @@ function AgentsPage({
         {installState.message ||
           "↑/↓ select · i install · u update · I install missing · Ctrl+R refresh"}
       </Text>
+      <Text dimColor>
+        ● installed · ○ missing · ↻ update available · ✓ current
+      </Text>
     </Box>
   );
 }
@@ -1247,6 +1659,8 @@ function Footer({
   activeTab,
   state,
   columns,
+  focusArea,
+  openPanels,
   refreshState,
   registerClick,
   onQuit
@@ -1254,25 +1668,37 @@ function Footer({
   activeTab: TuiTab;
   state: TuiState;
   columns: number;
+  focusArea: TuiWorkbenchFocus;
+  openPanels: TuiWorkbenchPanelState;
   refreshState: RefreshState;
   registerClick: RegisterClick;
   onQuit: () => void;
 }): React.JSX.Element {
   let hint: string;
-  switch (activeTab) {
-    case "chat":
-      hint = state.busy
-        ? "Planner is coordinating the team · Ctrl+C cancel · [ / ] switch · q quit"
-        : "Planner ready · Ctrl+J newline · PgUp/PgDn scroll · [ / ] switch · q quit";
-      break;
-    case "config":
-      hint = "↑/↓ fields · ←/→ values · Ctrl+S save · [ / ] switch · q quit";
-      break;
-    default:
-      hint = activeTab === "agents"
-        ? "↑/↓ select · i install · u update · I install all · [ / ] switch · q quit"
-        : "Ctrl+R refresh · [ / ] switch · Esc/q quit";
+  if (focusArea === "sessions") {
+    hint = "Sessions focused · ↑/↓ select · Enter open · r refresh · c close · Esc main";
+  } else if (focusArea === "files") {
+    hint = "Files focused · ↑/↓ browse · Enter open · e edit · Ctrl+S save · q close";
+  } else if (focusArea === "terminal") {
+    hint = "Terminal focused · type command · Enter run · Ctrl+L clear · Ctrl+W close · Esc main";
+  } else {
+    switch (activeTab) {
+      case "chat":
+        hint = state.busy
+          ? "Planner is coordinating · Ctrl+C cancel · Ctrl+B/E/T docks · [ / ] switch · q quit"
+          : "Planner ready · Ctrl+J newline · Ctrl+B/E/T docks · PgUp/PgDn scroll · q quit";
+        break;
+      case "config":
+        hint = "↑/↓ fields · ←/→ values · Ctrl+S save · Ctrl+B/E/T docks · q quit";
+        break;
+      default:
+        hint = activeTab === "agents"
+          ? "↑/↓ select · i install · u update · I install all · Ctrl+B/E/T docks · q quit"
+          : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
+    }
   }
+
+  const openCount = Object.values(openPanels).filter(Boolean).length;
 
   return (
     <Box justifyContent="space-between" marginTop={1}>
@@ -1280,13 +1706,119 @@ function Footer({
         {refreshState.message || hint}
       </Text>
       <Box>
-        <Text dimColor>{columns > 0 ? `${columns} cols · ` : ""}</Text>
+        <Text dimColor>
+          {columns > 0 ? `${columns} cols · ` : ""}
+          {openCount} docks ·{" "}
+        </Text>
         <Clickable id="footer-quit" registerClick={registerClick} onClick={onQuit}>
           <Text color="black" backgroundColor="red" bold>
             {" Quit "}
           </Text>
         </Clickable>
       </Box>
+    </Box>
+  );
+}
+
+interface DockErrorBoundaryProps {
+  name: string;
+  width: number | `${number}%`;
+  height: number;
+  children: ReactNode;
+}
+
+interface DockErrorBoundaryState {
+  message: string | null;
+}
+
+class DockErrorBoundary extends Component<
+  DockErrorBoundaryProps,
+  DockErrorBoundaryState
+> {
+  state: DockErrorBoundaryState = { message: null };
+
+  static getDerivedStateFromError(error: unknown): DockErrorBoundaryState {
+    return {
+      message: error instanceof Error ? error.message : String(error)
+    };
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo): void {
+    console.error(
+      `[ATeam dock:${this.props.name}]`,
+      error,
+      info.componentStack
+    );
+  }
+
+  render(): ReactNode {
+    if (this.state.message !== null) {
+      return (
+        <Box
+          width={this.props.width}
+          height={this.props.height}
+          flexDirection="column"
+          paddingX={1}
+          overflow="hidden"
+        >
+          <Text bold color="red">
+            {this.props.name} pane failed
+          </Text>
+          <Text color="red" wrap="truncate-end">
+            {this.state.message}
+          </Text>
+          <Text dimColor>Close and reopen the pane, or press Esc.</Text>
+        </Box>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function UnavailableDock({
+  title,
+  height,
+  registerClick,
+  onFocus,
+  onClose
+}: {
+  title: string;
+  height: number;
+  registerClick: RegisterClick;
+  onFocus: () => void;
+  onClose: () => void;
+}): React.JSX.Element {
+  return (
+    <Box
+      marginTop={1}
+      height={Math.max(5, height)}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="gray"
+      paddingX={1}
+    >
+      <Box justifyContent="space-between">
+        <Clickable
+          id="dock-unavailable-focus"
+          registerClick={registerClick}
+          onClick={onFocus}
+        >
+          <Text bold color="cyan">
+            {title}
+          </Text>
+        </Clickable>
+        <Clickable
+          id="dock-unavailable-close"
+          registerClick={registerClick}
+          onClick={onClose}
+        >
+          <Text color="black" backgroundColor="red" bold>
+            {" × "}
+          </Text>
+        </Clickable>
+      </Box>
+      <Text color="yellow">Controller is not connected.</Text>
+      <Text dimColor>This panel is available to the TUI host but no {title.toLowerCase()} controller was provided.</Text>
     </Box>
   );
 }
@@ -1338,6 +1870,30 @@ function Panel({
   );
 }
 
+export interface AgentIconPresentation {
+  icon: string;
+  color: string;
+}
+
+export function agentIconPresentation(id: string): AgentIconPresentation {
+  switch (id.toLowerCase()) {
+    case "agy":
+      return { icon: "◈", color: "cyan" };
+    case "claude":
+      return { icon: "✳", color: "yellow" };
+    case "codex":
+      return { icon: "⌘", color: "white" };
+    case "gemini":
+      return { icon: "✦", color: "blue" };
+    case "opencode":
+      return { icon: "⌬", color: "magenta" };
+    case "copilot":
+      return { icon: "◉", color: "white" };
+    default:
+      return { icon: "◆", color: "gray" };
+  }
+}
+
 function AgentRow({
   agent,
   selected
@@ -1345,36 +1901,62 @@ function AgentRow({
   agent: TuiAgentStatus;
   selected: boolean;
 }): React.JSX.Element {
+  const visual = agentIconPresentation(agent.id);
+  const installedLabel = agent.installed ? "installed" : "missing";
+  const updateLabel = agent.updateAvailable
+    ? "update"
+    : agent.installed
+      ? "current"
+      : "—";
   return (
-    <Box flexDirection="column" marginTop={1}>
-      <Text wrap="truncate-middle">
-        {selected ? <Text color="cyan">› </Text> : "  "}
-        <Text color={agent.installed ? "green" : "red"}>
-          {agent.installed ? "✓" : "✗"}
-        </Text>{" "}
-        <Text bold {...(selected ? { color: "cyan" } : {})}>
-          {agent.id}
-        </Text>{" "}
-        <Text dimColor>
-          {agent.name} · {agent.protocol}
-          {agent.installable ? " · installable" : ""}
+    <Box flexDirection="column">
+      <Box
+        width="100%"
+        justifyContent="space-between"
+        {...(selected
+          ? {
+              backgroundColor: "blue" as const
+            }
+          : {})}
+      >
+        <Text wrap="truncate-end" {...(selected ? { color: "black" as const } : {})}>
+          {selected ? "› " : "  "}
+          <Text color={selected ? "black" : visual.color} bold>
+            {visual.icon}
+          </Text>{" "}
+          <Text bold>{agent.id}</Text>
+          <Text dimColor={!selected}>
+            {" "}· {agent.name} · {agent.protocol}
+          </Text>
         </Text>
-      </Text>
-      <Text dimColor wrap="truncate-middle">
-        {agent.command}
-      </Text>
-      {agent.installCommand ? (
-        <Text dimColor wrap="truncate-middle">
-          install: {agent.installCommand}
-        </Text>
-      ) : null}
-      {agent.updateCommand ? (
-        <Text dimColor wrap="truncate-middle">
-          update: {agent.updateCommand}
-        </Text>
-      ) : null}
+        <Box flexShrink={0}>
+          <Text
+            color={selected ? "black" : agent.installed ? "green" : "red"}
+            bold
+          >
+            {agent.installed ? "●" : "○"} {installedLabel}
+          </Text>
+          <Text dimColor={!selected}> · </Text>
+          <Text
+            color={
+              selected
+                ? "black"
+                : agent.updateAvailable
+                  ? "yellow"
+                  : agent.installed
+                    ? "green"
+                    : "gray"
+            }
+            bold={agent.updateAvailable}
+          >
+            {agent.updateAvailable ? "↻" : agent.installed ? "✓" : "—"}{" "}
+            {updateLabel}
+          </Text>
+        </Box>
+      </Box>
       {agent.error ? (
-        <Text color="red" wrap="truncate-middle">
+        <Text color={selected ? "red" : "red"} wrap="truncate-end">
+          {"  "}
           {agent.error}
         </Text>
       ) : null}
@@ -1605,6 +2187,7 @@ function helpText(): string {
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
     "Ctrl+R refreshes management data.",
+    "Ctrl+B sessions · Ctrl+E files · Ctrl+T terminal.",
     "Ctrl+C cancels while busy; otherwise it exits.",
     "PageUp/PageDown scrolls the conversation.",
     "Permission dialog: ↑/↓ select, Enter confirm, Esc cancel."

@@ -47,6 +47,7 @@ export function createManagementController(
         protocol: harness.protocol,
         installed: health.installed,
         command: [harness.command, ...harness.args].join(" "),
+        updateAvailable: health.installed && harness.update !== undefined,
         installable: harness.install !== undefined,
         ...(harness.install === undefined
           ? {}
@@ -79,7 +80,9 @@ export function createManagementController(
           id: run.id,
           status: run.status,
           goal: run.goal,
-          createdAt: run.createdAt
+          createdAt: run.createdAt,
+          ...(run.summary === null ? {} : { summary: run.summary }),
+          cwd: run.cwd
         }));
     } finally {
       store.close();

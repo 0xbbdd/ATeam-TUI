@@ -10,7 +10,9 @@ import {
 } from "../config/index.js";
 import { createRuntime } from "../runtime.js";
 import { createTuiStore, runTui } from "../tui/index.js";
+import { createFileController } from "./file-controller.js";
 import { createManagementController } from "./management.js";
+import { TuiTerminalController } from "./terminal-controller.js";
 import {
   createPermissionHandler,
   permissionModeFromConfig
@@ -59,6 +61,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         configPath,
         databasePath: globalDatabasePath()
       });
+      const fileController = createFileController(cwd);
+      const terminalController = new TuiTerminalController({ cwd });
 
       const runGoal = async (goal: string, signal: AbortSignal) => {
         const config = readGlobalConfig(configPath);
@@ -94,7 +98,9 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         store,
         cwd,
         runGoal,
-        managementController: management
+        managementController: management,
+        fileController,
+        terminalController
       });
     });
 

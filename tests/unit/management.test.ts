@@ -43,7 +43,9 @@ describe("TUI management controller", () => {
     expect(initial.plannerModel).toBe("");
     expect(initial.workerHarness).toBe("codex");
     expect(initial.workerModel).toBe("");
-    expect(initial.agents.some((agent) => agent.id === "agy")).toBe(true);
+    const agy = initial.agents.find((agent) => agent.id === "agy");
+    expect(agy).toBeDefined();
+    expect(typeof agy?.updateAvailable).toBe("boolean");
 
     const updated = await controller.save({
       plannerHarness: "codex",

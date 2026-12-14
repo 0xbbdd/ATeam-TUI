@@ -1,0 +1,337 @@
+import { Box, Text, measureElement, useInput, useStdin } from "ink";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { TuiRunSummary } from "./management.js";
+import {
+  WorkbenchPaneFooter,
+  WorkbenchPaneHeader,
+  truncateHead
+} from "./workbench-chrome.js";
+
+export type { TuiRunSummary } from "./management.js";
+
+export interface SessionBrowserProps {
+  runs: readonly TuiRunSummary[];
+  activeRunId?: string | null;
+  focused: boolean;
+  height?: number;
+  width?: number;
+  onOpenRun: (run: TuiRunSummary) => void;
+  onFocus: () => void;
+  onClose: () => void;
+  onRefresh?: () => void;
+  onBlur?: () => void;
+}
+
+export interface RunStatusPresentation {
+  icon: string;
+  label: string;
+  color: string;
+}
+
+/**
+ * Compact, deterministic time label for a session row. Relative labels are
+ * used for recent runs and month/day labels for older runs.
+ */
+export function formatRunTime(
+  createdAt: string,
+  now: Date = new Date()
+): string {
+  const timestamp = Date.parse(createdAt);
+  if (!Number.isFinite(timestamp)) return "--";
+
+  const elapsedMs = Math.max(0, now.getTime() - timestamp);
+  const elapsedMinutes = Math.floor(elapsedMs / 60_000);
+  if (elapsedMinutes < 1) return "now";
+  if (elapsedMinutes < 60) return `${elapsedMinutes}m`;
+
+  const elapsedHours = Math.floor(elapsedMinutes / 60);
+  if (elapsedHours < 24) return `${elapsedHours}h`;
+
+  const elapsedDays = Math.floor(elapsedHours / 24);
+  if (elapsedDays < 7) return `${elapsedDays}d`;
+
+  const date = new Date(timestamp);
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${month}-${day}`;
+}
+
+export function runStatusPresentation(status: string): RunStatusPresentation {
+  switch (status.toLowerCase()) {
+    case "completed":
+      return { icon: "✓", label: "completed", color: "green" };
+    case "failed":
+      return { icon: "✗", label: "failed", color: "red" };
+    case "cancelled":
+    case "canceled":
+      return { icon: "−", label: "cancelled", color: "yellow" };
+    case "running":
+    case "executing":
+    case "planning":
+      return { icon: "◐", label: status.toLowerCase(), color: "cyan" };
+    default:
+      return { icon: "○", label: status.toLowerCase() || "unknown", color: "gray" };
+  }
+}
+
+export function truncateText(
+  value: string,
+  maxWidth: number,
+  position: "end" | "middle" = "end"
+): string {
+  if (maxWidth <= 0) return "";
+  if (value.length <= maxWidth) return value;
+  if (maxWidth === 1) return "…";
+
+  if (position === "middle") {
+    const leftWidth = Math.ceil((maxWidth - 1) / 2);
+    const rightWidth = Math.floor((maxWidth - 1) / 2);
+    const right = rightWidth > 0 ? value.slice(-rightWidth) : "";
+    return `${value.slice(0, leftWidth)}…${right}`;
+  }
+
+  return `${value.slice(0, maxWidth - 1)}…`;
+}
+
+/**
+ * A left-dock session browser. It owns only selection and presentation; all
+ * run opening, refresh, focus, and close behavior is delegated to the host.
+ */
+export function SessionBrowser({
+  runs,
+  activeRunId,
+  focused,
+  height = 12,
+  width = 36,
+  onOpenRun,
+  onFocus,
+  onClose,
+  onRefresh,
+  onBlur
+}: SessionBrowserProps): React.JSX.Element {
+  const { stdin } = useStdin();
+  const panelRef = useRef<unknown>(null);
+  const closeRef = useRef<unknown>(null);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const previousFocusedRef = useRef(false);
+  const activeIndex = useMemo(
+    () =>
+      activeRunId == null
+        ? -1
+        : runs.findIndex((run) => run.id === activeRunId),
+    [activeRunId, runs]
+  );
+
+  useEffect(() => {
+    setSelectedIndex((current) => {
+      if (runs.length === 0) return 0;
+      if (activeIndex >= 0) return activeIndex;
+      return Math.min(current, runs.length - 1);
+    });
+  }, [activeIndex, runs.length]);
+
+  useEffect(() => {
+    if (focused && !previousFocusedRef.current) onFocus();
+    previousFocusedRef.current = focused;
+  }, [focused, onFocus]);
+
+  useEffect(() => {
+    const handleData = (chunk: Buffer | string): void => {
+      const value = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      for (const click of parseMouseClicks(value)) {
+        if (isClickInside(closeRef.current, click)) {
+          onClose();
+          return;
+        }
+        if (isClickInside(panelRef.current, click)) {
+          onFocus();
+          return;
+        }
+      }
+    };
+    stdin.on("data", handleData);
+    return () => {
+      stdin.off("data", handleData);
+    };
+  }, [onClose, onFocus, stdin]);
+
+  useInput(
+    (input, key) => {
+      if (input.startsWith("\u001B[<")) return;
+      if (key.upArrow) {
+        setSelectedIndex((current) => Math.max(0, current - 1));
+        return;
+      }
+      if (key.downArrow) {
+        setSelectedIndex((current) =>
+          Math.min(Math.max(0, runs.length - 1), current + 1)
+        );
+        return;
+      }
+      if (key.return) {
+        const selectedRun = runs[selectedIndex];
+        if (selectedRun) onOpenRun(selectedRun);
+        return;
+      }
+      if (key.escape) {
+        // Blur is a dock-level concern. Escape must never close the app here.
+        onBlur?.();
+        return;
+      }
+      if (key.ctrl || key.meta) return;
+
+      const command = input.toLowerCase();
+      if (command === "r") {
+        onRefresh?.();
+        return;
+      }
+      if (command === "c") {
+        onClose();
+      }
+    },
+    { isActive: focused }
+  );
+
+  const safeHeight = Math.max(3, height);
+  const safeWidth = Math.max(12, width);
+  const innerWidth = Math.max(6, safeWidth - 3);
+  const rowHeight = 2;
+  const visibleCount = Math.max(1, Math.floor((safeHeight - 4) / rowHeight));
+  const visibleStart = Math.max(
+    0,
+    Math.min(
+      Math.max(0, selectedIndex - Math.floor((visibleCount - 1) / 2)),
+      Math.max(0, runs.length - visibleCount)
+    )
+  );
+  const visibleRuns = runs.slice(visibleStart, visibleStart + visibleCount);
+  const controls = [
+    "↑/↓",
+    "Enter",
+    ...(onRefresh ? ["r"] : []),
+    "c",
+    ...(onBlur ? ["Esc"] : [])
+  ].join(" · ");
+
+  return (
+    <Box
+      ref={panelRef as React.Ref<never>}
+      flexDirection="column"
+      width={safeWidth}
+      height={safeHeight}
+      borderStyle="single"
+      borderColor={focused ? "gray" : "gray"}
+      borderTop={false}
+      borderBottom={false}
+      borderLeft={false}
+      borderRight
+      paddingRight={1}
+      overflow="hidden"
+    >
+      <WorkbenchPaneHeader
+        title="Sessions"
+        meta={`${runs.length}`}
+        focused={focused}
+        width={innerWidth}
+        actions={
+          <Box ref={closeRef as React.Ref<never>}>
+            <Text color={focused ? "cyan" : "gray"} bold>
+              {" × "}
+            </Text>
+          </Box>
+        }
+      />
+
+      {runs.length === 0 ? (
+        <Box flexDirection="column" paddingTop={1}>
+          <Text color="gray">No sessions yet.</Text>
+          <Text dimColor>Start a run from Chat.</Text>
+        </Box>
+      ) : (
+        visibleRuns.map((run, offset) => {
+          const index = visibleStart + offset;
+          const selected = index === selectedIndex;
+          const active = run.id === activeRunId;
+          const presentation = runStatusPresentation(run.status);
+          const marker = selected ? "›" : active ? "●" : " ";
+          const goal = truncateHead(
+            run.goal.trim() || "(untitled session)",
+            Math.max(4, innerWidth - 3)
+          );
+          const meta = truncateHead(
+            `${presentation.label} · ${formatRunTime(run.createdAt)} · ${run.id}`,
+            Math.max(4, innerWidth - 2)
+          );
+          return (
+            <Box
+              key={run.id}
+              flexDirection="column"
+              height={rowHeight}
+              width="100%"
+              {...(selected
+                ? { backgroundColor: focused ? "blue" as const : "gray" as const }
+                : {})}
+            >
+              <Text
+                wrap="truncate-end"
+                bold={selected || active}
+                {...(selected
+                  ? { color: "black" as const }
+                  : active
+                    ? { color: "cyan" as const }
+                    : {})}
+              >
+                {marker} <Text {...(selected ? { color: "black" } : { color: presentation.color })}>{presentation.icon}</Text>{" "}
+                {goal}
+              </Text>
+              <Text
+                wrap="truncate-end"
+                {...(selected
+                  ? { color: "black" as const }
+                  : { dimColor: true as const })}
+              >
+                {"   "}
+                {meta}
+              </Text>
+            </Box>
+          );
+        })
+      )}
+
+      <Box flexGrow={1} />
+      <WorkbenchPaneFooter>{truncateHead(controls, innerWidth)}</WorkbenchPaneFooter>
+    </Box>
+  );
+
+}
+
+interface BrowserMouseClick {
+  x: number;
+  y: number;
+}
+
+function parseMouseClicks(input: string): BrowserMouseClick[] {
+  const clicks: BrowserMouseClick[] = [];
+  const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
+  for (const match of input.matchAll(pattern)) {
+    const button = Number(match[1]);
+    if (match[4] === "M" && Number.isInteger(button) && (button & 3) === 0) {
+      clicks.push({ x: Number(match[2]) - 1, y: Number(match[3]) - 1 });
+    }
+  }
+  return clicks;
+}
+
+function isClickInside(
+  element: unknown,
+  click: BrowserMouseClick
+): boolean {
+  if (!element) return false;
+  const metrics = measureElement(element as never);
+  return (
+    click.x >= metrics.x &&
+    click.x < metrics.x + metrics.width &&
+    click.y >= metrics.y &&
+    click.y < metrics.y + metrics.height
+  );
+}

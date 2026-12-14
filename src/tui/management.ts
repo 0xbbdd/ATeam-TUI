@@ -8,6 +8,7 @@ export interface TuiAgentStatus {
   protocol: string;
   installed: boolean;
   command: string;
+  updateAvailable: boolean;
   installable: boolean;
   installCommand?: string;
   updatable: boolean;
@@ -20,6 +21,8 @@ export interface TuiRunSummary {
   status: string;
   goal: string;
   createdAt: string;
+  summary?: string;
+  cwd?: string;
 }
 
 export interface TuiManagementSnapshot {
