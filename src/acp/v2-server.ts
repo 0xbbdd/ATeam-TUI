@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import type { OrchestratorEvent, TaskStatus } from "../protocol/events.js";
@@ -52,6 +52,7 @@ export class ATeamAcpV2Agent {
   readonly #allowedRoot: string | undefined;
   readonly #permissions: AcpPermissionBroker | undefined;
   readonly #sessions = new Map<string, SessionState>();
+  #activeRunSessionId: string | undefined;
 
   constructor(
     service: AcpRunService,
@@ -183,11 +184,19 @@ export class ATeamAcpV2Agent {
         "ATeam currently supports one active prompt turn per session"
       );
     }
+    if (this.#activeRunSessionId !== undefined) {
+      throw acp.RequestError.invalidParams(
+        { sessionId: params.sessionId },
+        "ATeam currently supports one active prompt turn per connection"
+      );
+    }
 
     const messageId = `ateam-user-${randomUUID()}`;
     if (key) session.idempotency.set(key, { messageId, prompt });
     session.updatedAt = new Date().toISOString();
     session.state = "running";
+    session.announcedChildren.clear();
+    this.#activeRunSessionId = session.sessionId;
 
     const run = this.#executePrompt(session, prompt, messageId, client);
     session.runPromise = run;
@@ -295,6 +304,9 @@ export class ATeamAcpV2Agent {
       session.state = "idle";
       session.lastStopReason = stopReason;
       session.updatedAt = new Date().toISOString();
+      if (this.#activeRunSessionId === session.sessionId) {
+        this.#activeRunSessionId = undefined;
+      }
       await this.#sendIdle(session, client, stopReason).catch(() => undefined);
     }
   }
@@ -635,7 +647,10 @@ function childSessionId(taskId: string): string {
 
 function isInside(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
-  return rel.length === 0 || (!rel.startsWith("..") && !isAbsolute(rel));
+  return (
+    rel.length === 0 ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
 }
 
 function runningState(): acp.StateUpdate {

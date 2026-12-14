@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2";
@@ -122,6 +122,7 @@ export class ATeamAcpAgent {
     this.#activeRunSessionId = session.sessionId;
     session.abort = abort;
     session.runId = runId;
+    session.announcedChildren.clear();
     let deactivatePermissions: (() => void) | undefined;
 
     try {
@@ -273,17 +274,17 @@ export class ATeamAcpAgent {
           break;
         }
         const childId = childSessionId(event.taskId);
-        await client.notify(acp.methods.client.session.update, {
-          sessionId: childId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: `\n[${event.result.status}] ${event.result.summary}\n`
-            }
-          }
-        });
         if (session.announcedChildren.has(childId)) {
+          await client.notify(acp.methods.client.session.update, {
+            sessionId: childId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `\n[${event.result.status}] ${event.result.summary}\n`
+              }
+            }
+          });
           await client.notify(acp.methods.client.session.update, {
             sessionId: session.sessionId,
             update: {
@@ -383,6 +384,15 @@ export function createAcpApp(
 function bindAcpAgent(app: ATeamAcpAgent): acp.AgentApp {
   return acp
     .agent({ name: "ateam-cli" })
+    .onConnect((connection) => {
+      connection.signal.addEventListener(
+        "abort",
+        () => {
+          app.cancelAll();
+        },
+        { once: true }
+      );
+    })
     .onRequest(acp.methods.agent.initialize, (ctx) => app.initialize(ctx.params))
     .onRequest(acp.methods.agent.session.new, (ctx) => app.newSession(ctx.params))
     .onRequest(acp.methods.agent.session.prompt, (ctx) =>
@@ -456,5 +466,8 @@ export function statusLabel(status: RunStatus): string {
 
 function isInside(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
-  return rel.length === 0 || (!rel.startsWith("..") && !isAbsolute(rel));
+  return (
+    rel.length === 0 ||
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  );
 }

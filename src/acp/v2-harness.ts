@@ -391,7 +391,7 @@ export class AcpV2Harness implements Harness {
           `ACP v2 harness "${this.descriptor.id}" prompt timed out after ${timeoutMs}ms`
         );
       }
-      if (controller.signal.aborted && !options.signal?.aborted) {
+      if (controller.signal.aborted) {
         return { text: state.text, sessionId, stopReason: "cancelled" };
       }
       throw error;
@@ -593,6 +593,27 @@ export class AcpV2Harness implements Harness {
         if (state.onText) {
           try {
             state.onText(String(content.text));
+          } catch (error) {
+            this.#writeStderr(
+              `[acp-v2:${this.descriptor.id}] onText callback failed: ${errorFrom(error).message}\n`
+            );
+          }
+        }
+      }
+    } else if (update.sessionUpdate === "agent_message" && state) {
+      const blocks = Array.isArray(update.content) ? update.content : [];
+      const text = blocks
+        .filter(
+          (block): block is acp.TextContent & { type: "text" } =>
+            block.type === "text"
+        )
+        .map((block) => block.text)
+        .join("");
+      if (text.length > 0) {
+        state.text += text;
+        if (state.onText) {
+          try {
+            state.onText(text);
           } catch (error) {
             this.#writeStderr(
               `[acp-v2:${this.descriptor.id}] onText callback failed: ${errorFrom(error).message}\n`

@@ -236,4 +236,38 @@ describe("ATeam ACP v2 server", () => {
     expect(received?.subject?.type).toBe("tool_call");
   });
 
+  it("serializes active prompt turns across sessions on one connection", async () => {
+    const cwd = await createTempDir("ateam-acp-v2-serial-");
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const agent = new ATeamAcpV2Agent({
+      async runGoal() {
+        await firstBlocked;
+        return { status: "completed", summary: "done" };
+      }
+    });
+    const first = agent.newSession({ cwd });
+    const second = agent.newSession({ cwd });
+    const client = {
+      notify: async () => undefined,
+      request: async () => ({})
+    } as unknown as acp.AgentContext;
+
+    agent.prompt(
+      { sessionId: first.sessionId, prompt: [{ type: "text", text: "one" }] },
+      client
+    );
+    expect(() =>
+      agent.prompt(
+        { sessionId: second.sessionId, prompt: [{ type: "text", text: "two" }] },
+        client
+      )
+    ).toThrow(/one active prompt turn per connection/);
+
+    releaseFirst();
+    await agent.cancelAll();
+  });
+
 });
