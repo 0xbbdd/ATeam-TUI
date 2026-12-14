@@ -1,5 +1,23 @@
 # Implementation Status
 
+## Workbench expansion
+
+| Area | Status | Notes |
+|---|---:|---|
+| Codex-style dock layout | Done | flat panes; left Sessions, right Files, bottom Terminal |
+| Minimum viewport | Done | 80x24 guard with resize prompt |
+| Default dock state | Done | Sessions, Files and Terminal closed |
+| Dock open/close controls | Done | header toggle buttons, in-panel close controls, Ctrl+B/E/T |
+| Session browser | Done | current live run plus persisted run history |
+| File viewer/editor | Done | root-confined tree, line-number preview, edit and save |
+| Interactive terminal | Done | shell rooted at `--cwd`, bounded output buffer |
+| Plugin P0 API | Done | typed contributions, reversible disposal, API version checks |
+| Plugin dynamic loading | Planned | P1 manifest + trusted import |
+| Plugin profiles/sandbox | Planned | P2/P3 composition and capability isolation |
+
+See [plugin-architecture.md](plugin-architecture.md) for the DeepSeek Harness comparison and staged
+security boundary.
+
 ## Completed in 0.6.0
 
 | Area | Status | Notes |

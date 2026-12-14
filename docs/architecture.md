@@ -58,12 +58,35 @@ The TUI does not read YAML directly. A `TuiManagementController` boundary suppli
 persists edits, probes harness health, and executes agent installation commands. This keeps Ink
 screens testable and keeps filesystem/process access in the CLI host.
 
+The TUI enforces an `80x24` minimum viewport. Smaller terminals render only a resize prompt and
+do not mount workbench panes. Sessions, Files and Terminal start closed; users open them with the
+header controls or `Ctrl+B` / `Ctrl+E` / `Ctrl+T`.
+
+Three Codex-style flat docks surround the main tab area:
+
+| Dock | Host boundary | Behavior |
+|---|---|---|
+| Sessions (left) | `TuiManagementSnapshot.runs` and the live `TuiStore` | browse current and persisted runs |
+| Files (right) | `TuiFileController` | root-confined tree, preview, edit and save |
+| Terminal (bottom) | `TuiTerminalController` | interactive shell rooted at `--cwd` |
+
+`Ctrl+B`, `Ctrl+E` and `Ctrl+T` toggle the docks. Each panel owns its keyboard handling only while
+focused, so editor and terminal keys cannot leak into the planner composer. Filesystem and process
+lifecycle ownership remain in the CLI host.
+
+The P0 plugin layer is an in-process typed contribution registry (`src/plugins/`) with reversible
+disposal, manifest API-version checks, and panel/tool/command/hook/harness contribution kinds.
+Dynamic import, profile/patch composition, and sandboxed third-party execution are deliberately
+deferred; see [plugin-architecture.md](plugin-architecture.md).
+
 The Agents tab supports:
 
 - install of the selected agent using its official installer
 - update of the selected agent (`agy update` for Antigravity)
 - one-click installation of all missing agents with known install commands
-- command and health diagnostics after installation
+- compact one-line health rows with a stable icon per agent
+- installed/missing and update/current status badges
+- installation errors without exposing installer or updater command strings
 
 ## Chat and orchestration
 

@@ -33,6 +33,9 @@ ATeam is still a bidirectional ACP application internally:
 - Live task graph, worker panel and permission modal
 - Git worktree isolation and SQLite run persistence
 - Config editing, agent health checks and run monitoring from the TUI
+- Compact Agents view with per-agent icons and installed/update status badges
+- Codex-style workbench docks: session browser, file viewer/editor, terminal
+- Typed, reversible in-process plugin contribution registry (P0)
 
 ## Requirements
 
@@ -98,12 +101,37 @@ ateam --cwd /path/to/project
 | `]` | Next tab |
 | `Enter` | Edit the selected model field on Config |
 | `Ctrl+R` | Refresh management data |
+| `Ctrl+B` | Open/focus the Sessions dock |
+| `Ctrl+E` | Open/focus the Files dock |
+| `Ctrl+T` | Open/focus the Terminal dock |
 | `Ctrl+C` | Cancel active run or quit |
 | `Esc` / `q` | Quit outside the Chat composer |
 | `PgUp` / `PgDn` | Scroll transcript |
 
-The tab bar, Save button, Agent install/update buttons and Quit button support mouse clicks.
-Mouse tracking is enabled only while the TUI is active and disabled on exit.
+The tab bar, dock toggles, panel close buttons, Save button, Agent install/update buttons and
+Quit button support mouse clicks. Mouse tracking is enabled only while the TUI is active and
+disabled on exit.
+
+### Workbench docks
+
+The TUI requires at least **80 columns × 24 rows**. Below that size ATeam shows a dedicated
+"window too small" screen and resumes automatically after a resize.
+
+ATeam follows a Codex-style flat pane layout without leaving the terminal. Sessions, Files and
+Terminal are closed by default. Panes use compact tab headers, muted separators and a single blue
+selection surface instead of heavy rounded boxes:
+
+- **Sessions** on the left browses persisted runs and the current in-memory session.
+- **Files** on the right browses the project tree, previews files with line numbers, and supports
+  in-place text editing with `Ctrl+S`.
+- **Terminal** on the bottom owns an interactive shell rooted at `--cwd`, with an output buffer and
+  a line-oriented input prompt.
+
+Each dock has a header toggle and an in-panel close control. Keyboard shortcuts focus an open dock
+without stealing input from the planner composer. Files and Sessions use a printable close key where
+it cannot collide with input; the terminal uses `Ctrl+W` so commands such as `cd`, `cat` and `code`
+are never intercepted. Filesystem access is constrained to `--cwd`, and the terminal shell is stopped
+when the dock is closed or ATeam exits. Fatal errors are recorded under `$ATEAM_HOME/logs/crash.log`.
 
 While typing a Chat prompt, `[` and `]` are inserted as text. They switch tabs when the
 composer is empty or another tab is active.
@@ -250,7 +278,12 @@ Non-interactive terminals print a short launcher summary instead of starting Ink
 
 ## Architecture
 
-Detailed notes are in [docs/architecture.md](docs/architecture.md).
+Detailed notes are in [docs/architecture.md](docs/architecture.md). The plugin design and staged
+DeepSeek Harness comparison are in [docs/plugin-architecture.md](docs/plugin-architecture.md).
+
+The P0 plugin API exports `PluginRegistry`, typed panel/tool/command/hook/harness contributions,
+manifest/API-version validation, hook dispatch and reversible disposal. It intentionally loads only
+trusted in-process code; dynamic discovery, profiles/bundles/patches and sandboxing are later stages.
 
 ```text
 Ink TUI
