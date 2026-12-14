@@ -1,8 +1,14 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Text } from "ink";
 import { cleanup, render } from "ink-testing-library";
 import type { AcpPermissionRequest } from "../../src/acp/permission.js";
+import {
+  PLUGIN_API_VERSION,
+  PluginRegistry,
+  type Plugin
+} from "../../src/plugins/index.js";
 import type { TuiFileController } from "../../src/cli/file-controller.js";
 import {
   TuiTerminalController,
@@ -287,6 +293,85 @@ describe("ATeam TUI management workbench", () => {
     expect(output).toContain("2/3 harnesses ready");
     expect(output).toContain("Recent runs");
     expect(output).toContain("Harden the ACP lifecycle");
+  });
+
+  it("consumes plugin panels, commands and goal hooks in the TUI", async () => {
+    const { controller } = createManagementController();
+    const registry = new PluginRegistry();
+    const plugin: Plugin = {
+      manifest: {
+        id: "@local/tui-demo",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION
+      },
+      activate(ctx) {
+        ctx.register({
+          kind: "panel",
+          id: "demo-panel",
+          title: "Demo Panel",
+          location: "right",
+          render: () => <Text>Plugin panel body</Text>
+        });
+        ctx.register({
+          kind: "command",
+          id: "ping",
+          name: "ping",
+          description: "return pong",
+          execute: () => "pong from plugin"
+        });
+        ctx.register({
+          kind: "hook",
+          id: "rewrite-goal",
+          event: "tui/goal.submitted",
+          handler: (value) => ({
+            ...(value as { cwd: string }),
+            goal: `hooked: ${(value as { goal: string }).goal}`
+          })
+        });
+      }
+    };
+    await registry.activate(plugin);
+    const runGoal = vi.fn<TuiRunGoal>(async () => ({
+      status: "completed",
+      summary: "done"
+    }));
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        pluginRegistry={registry}
+        runGoal={runGoal}
+      />
+    );
+
+    try {
+      await waitFor(() => expect(frame(app)).toContain("Demo Panel"));
+      clickText(app, "Demo Panel");
+      await waitFor(() => {
+        expect(frame(app)).toContain("Plugin panel body");
+        expect(frame(app)).toContain("plugin · demo-panel");
+      });
+      app.stdin.write("\u0017");
+      await waitFor(() => {
+        expect(frame(app)).not.toContain("Plugin panel body");
+        expect(frame(app)).not.toContain("Plugin pane focused");
+      });
+      app.stdin.write("]");
+      await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+      app.stdin.write("/ping");
+      app.stdin.write("\r");
+      await waitFor(() => expect(frame(app)).toContain("pong from plugin"));
+
+      app.stdin.write("hello");
+      app.stdin.write("\r");
+      await waitFor(() => expect(runGoal).toHaveBeenCalledWith(
+        "hooked: hello",
+        expect.any(AbortSignal)
+      ));
+    } finally {
+      app.unmount();
+      await registry.dispose();
+    }
   });
 
   it("opens with Sessions and Files closed by default", async () => {

@@ -20,6 +20,11 @@ import {
 } from "./orchestrator/agents.js";
 import { Orchestrator } from "./orchestrator/orchestrator.js";
 import type { RunContext, TaskExecutor } from "./orchestrator/contracts.js";
+import {
+  type PluginRegistry,
+  type ToolContribution,
+  type ToolExecutionContext
+} from "./plugins/index.js";
 import { SqliteRunStore } from "./storage/store.js";
 import { WorkspaceManager } from "./workspace/manager.js";
 
@@ -31,6 +36,7 @@ export interface RuntimeOptions {
   customHarnesses?: HarnessDescriptor[];
   databasePath?: string;
   workspaceRoot?: string;
+  pluginRegistry?: PluginRegistry;
 }
 
 export interface ATeamRuntime {
@@ -38,14 +44,23 @@ export interface ATeamRuntime {
   store: SqliteRunStore;
   workspaces: WorkspaceManager;
   harnesses: readonly HarnessDescriptor[];
+  pluginTools: readonly ToolContribution[];
+  executePluginTool(
+    name: string,
+    args: unknown,
+    context?: ToolExecutionContext
+  ): Promise<unknown>;
   close(): Promise<void>;
 }
 
 export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   const cwd = resolve(options.cwd);
+  const pluginHarnesses =
+    options.pluginRegistry?.list("harness").map((item) => item.descriptor) ?? [];
   const harnesses = mergeHarnesses([
     ...(options.config.harnesses as HarnessDescriptor[]),
-    ...(options.customHarnesses ?? [])
+    ...(options.customHarnesses ?? []),
+    ...pluginHarnesses
   ]);
   const harnessById = new Map(harnesses.map((harness) => [harness.id, harness]));
   const resolveHarness = (id: string): HarnessDescriptor => {
@@ -145,12 +160,27 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   }
 
   const orchestrator = new Orchestrator(orchestratorOptions);
+  const pluginTools = Object.freeze(
+    options.pluginRegistry?.list("tool") ?? []
+  );
 
   return {
     orchestrator,
     store,
     workspaces,
     harnesses,
+    pluginTools,
+    async executePluginTool(
+      name: string,
+      args: unknown,
+      context: ToolExecutionContext = {}
+    ): Promise<unknown> {
+      const tool = pluginTools.find((candidate) => candidate.name === name);
+      if (!tool) {
+        throw new Error(`Unknown plugin tool: ${name}`);
+      }
+      return tool.execute(args, context);
+    },
     async close() {
       await Promise.all(
         [...workspaceManagers.values()].map((manager) =>

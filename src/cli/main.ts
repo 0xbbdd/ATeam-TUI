@@ -8,10 +8,19 @@ import {
   globalDatabasePath,
   readGlobalConfig
 } from "../config/index.js";
+import {
+  PluginHost,
+  createBuiltinPlugins
+} from "../plugins/index.js";
 import { createRuntime } from "../runtime.js";
 import { createTuiStore, runTui } from "../tui/index.js";
 import { createFileController } from "./file-controller.js";
 import { createManagementController } from "./management.js";
+import {
+  pluginListText,
+  reloadPluginsText,
+  setLocalPluginEnabled
+} from "./plugins.js";
 import { TuiTerminalController } from "./terminal-controller.js";
 import {
   createPermissionHandler,
@@ -22,6 +31,40 @@ const VERSION = "0.6.0";
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
   const program = new Command();
+
+  const plugin = program
+    .command("plugin")
+    .description("manage trusted local plugins");
+
+  plugin
+    .command("list")
+    .description("list local plugins and load status")
+    .action(async () => {
+      process.stdout.write(`${await pluginListText()}\n`);
+    });
+
+  plugin
+    .command("enable")
+    .argument("<id>", "plugin id")
+    .description("enable a local plugin")
+    .action(async (id: string) => {
+      process.stdout.write(`${await setLocalPluginEnabled(id, true)}\n`);
+    });
+
+  plugin
+    .command("disable")
+    .argument("<id>", "plugin id")
+    .description("disable a local plugin")
+    .action(async (id: string) => {
+      process.stdout.write(`${await setLocalPluginEnabled(id, false)}\n`);
+    });
+
+  plugin
+    .command("reload")
+    .description("validate and reload local plugins")
+    .action(async () => {
+      process.stdout.write(`${await reloadPluginsText()}\n`);
+    });
 
   program
     .name("ateam")
@@ -48,7 +91,16 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         return;
       }
 
-      const configuredHarnesses = mergeHarnesses(ensured.config.harnesses);
+      const pluginHost = new PluginHost({
+        root: join(ateamHome(), "plugins"),
+        builtins: createBuiltinPlugins()
+      });
+      await pluginHost.load();
+      const pluginRegistry = pluginHost.registry;
+      const configuredHarnesses = mergeHarnesses([
+        ...ensured.config.harnesses,
+        ...pluginRegistry.list("harness").map((item) => item.descriptor)
+      ]);
       const planner = configuredHarnesses.find(
         (harness) => harness.id === ensured.config.planner.harness
       );
@@ -85,7 +137,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           events: store.events,
           permissionHandler,
           databasePath: globalDatabasePath(),
-          workspaceRoot: join(ateamHome(), "workspaces")
+          workspaceRoot: join(ateamHome(), "workspaces"),
+          pluginRegistry
         });
         try {
           return await runtime.orchestrator.run(goal, cwd, { signal });
@@ -94,14 +147,19 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         }
       };
 
-      await runTui({
-        store,
-        cwd,
-        runGoal,
-        managementController: management,
-        fileController,
-        terminalController
-      });
+      try {
+        await runTui({
+          store,
+          cwd,
+          runGoal,
+          managementController: management,
+          fileController,
+          terminalController,
+          pluginRegistry
+        });
+      } finally {
+        await pluginHost.dispose();
+      }
     });
 
   await program.parseAsync(argv);

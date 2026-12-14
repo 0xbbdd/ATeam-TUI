@@ -40,7 +40,7 @@ describe("ateam launcher", () => {
     expect(raw).toContain("harness: codex");
   });
 
-  it("only exposes launcher flags", async () => {
+  it("exposes launcher flags and plugin management only", async () => {
     const tsxCli = resolve("node_modules/tsx/dist/cli.mjs");
     const cli = resolve("src/cli/index.ts");
     const output = await new Promise<string>((resolvePromise, rejectPromise) => {
@@ -58,7 +58,10 @@ describe("ateam launcher", () => {
     });
     expect(output).toContain("--cwd <path>");
     expect(output).toContain("--config <path>");
-    expect(output).not.toContain("Commands:");
+    expect(output).toContain("plugin");
     expect(output).not.toContain("ateam init");
+    for (const removed of ["run", "chat", "acp", "agent", "team", "runs", "task"]) {
+      expect(output).not.toMatch(new RegExp(`^  ${removed}\\b`, "m"));
+    }
   });
 });

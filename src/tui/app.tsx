@@ -35,6 +35,11 @@ import { FileViewer } from "./file-viewer.js";
 import { TerminalPanel } from "./terminal-panel.js";
 import type { TuiFileController } from "../cli/file-controller.js";
 import type { TuiTerminalController } from "../cli/terminal-controller.js";
+import type {
+  PanelContribution,
+  PluginRegistry,
+  TuiWebBridge
+} from "../plugins/index.js";
 
 export interface TuiRunResult {
   status: "completed" | "failed" | "cancelled";
@@ -47,7 +52,7 @@ export type TuiRunGoal = (
 ) => Promise<TuiRunResult>;
 
 export type TuiWorkbenchPanel = "sessions" | "files" | "terminal";
-export type TuiWorkbenchFocus = "main" | TuiWorkbenchPanel;
+export type TuiWorkbenchFocus = "main" | TuiWorkbenchPanel | "plugin";
 
 export type TuiWorkbenchPanelState = Record<TuiWorkbenchPanel, boolean>;
 
@@ -66,6 +71,7 @@ export interface ATeamAppProps {
   terminalController?: TuiTerminalController;
   initialPanels?: Partial<TuiWorkbenchPanelState>;
   viewport?: TuiViewport;
+  pluginRegistry?: PluginRegistry;
 }
 
 export interface RunTuiOptions {
@@ -77,6 +83,7 @@ export interface RunTuiOptions {
   fileController?: TuiFileController;
   terminalController?: TuiTerminalController;
   initialPanels?: Partial<TuiWorkbenchPanelState>;
+  pluginRegistry?: PluginRegistry;
 }
 
 interface ComposerState {
@@ -162,7 +169,8 @@ export function ATeamApp({
   fileController,
   terminalController,
   initialPanels,
-  viewport
+  viewport,
+  pluginRegistry
 }: ATeamAppProps): React.JSX.Element {
   const state = useSyncExternalStore(
     store.subscribe,
@@ -178,6 +186,7 @@ export function ATeamApp({
   const clickRegistrations = useRef(new Map<string, ClickRegistration>());
   const displayCwd = cwd ?? state.cwd;
   const [activeTab, setActiveTab] = useState<TuiTab>("dashboard");
+  const activeTabRef = useRef<TuiTab>("dashboard");
   const [openPanels, setOpenPanels] = useState<TuiWorkbenchPanelState>(() => ({
     ...DEFAULT_WORKBENCH_PANELS,
     ...initialPanels
@@ -185,6 +194,15 @@ export function ATeamApp({
   const openPanelsRef = useRef(openPanels);
   const [focusArea, setFocusArea] = useState<TuiWorkbenchFocus>("main");
   const focusAreaRef = useRef<TuiWorkbenchFocus>("main");
+  const [activePluginPanelId, setActivePluginPanelId] = useState<string | null>(
+    null
+  );
+  const pluginPanels = useMemo(
+    () => pluginRegistry?.list("panel") ?? [],
+    [pluginRegistry]
+  );
+  const activePluginPanel =
+    pluginPanels.find((panel) => panel.id === activePluginPanelId) ?? null;
 
   const updateOpenPanels = useCallback(
     (
@@ -228,6 +246,7 @@ export function ATeamApp({
   const [composer, setComposer] = useState<ComposerState>(EMPTY_COMPOSER);
   const [scrollOffset, setScrollOffset] = useState(0);
   const composerRef = useRef(composer);
+  const submitRef = useRef<(raw: string) => void>(() => undefined);
   const quittingRef = useRef(false);
   const mountedRef = useRef(true);
   const previousBusyRef = useRef(state.busy);
@@ -322,6 +341,7 @@ export function ATeamApp({
   }, [refreshManagement, state.busy]);
 
   const switchTab = useCallback((tab: TuiTab): void => {
+    activeTabRef.current = tab;
     setActiveTab(tab);
     updateFocusArea("main");
     if (tab !== "chat") setScrollOffset(0);
@@ -358,6 +378,26 @@ export function ATeamApp({
   const blurPanel = useCallback((): void => {
     updateFocusArea("main");
   }, [updateFocusArea]);
+
+  const closePluginPanel = useCallback((): void => {
+    setActivePluginPanelId(null);
+    updateFocusArea("main");
+  }, [updateFocusArea]);
+
+  const togglePluginPanel = useCallback(
+    (panelId: string): void => {
+      if (
+        activePluginPanelId === panelId &&
+        focusAreaRef.current === "plugin"
+      ) {
+        closePluginPanel();
+        return;
+      }
+      setActivePluginPanelId(panelId);
+      updateFocusArea("plugin");
+    },
+    [activePluginPanelId, closePluginPanel, updateFocusArea]
+  );
 
   const openSession = useCallback(
     (run: TuiRunSummary): void => {
@@ -401,7 +441,14 @@ export function ATeamApp({
       if (goal.length === 0) return;
 
       if (goal.startsWith("/")) {
-        executeSlashCommand(goal, state, store, quit, switchTab);
+        void executeSlashCommand(
+          goal,
+          state,
+          store,
+          quit,
+          switchTab,
+          pluginRegistry
+        );
         return;
       }
       if (state.busy) {
@@ -412,8 +459,16 @@ export function ATeamApp({
       }
 
       const controller = store.beginUserTurn(goal);
-      void runGoal(goal, controller.signal)
-        .then((result) => {
+      void applyPluginGoalHooks(goal, displayCwd, pluginRegistry)
+        .then((preparedGoal) => runGoal(preparedGoal, controller.signal))
+        .then(async (result) => {
+          if (pluginRegistry) {
+            try {
+              await pluginRegistry.runHooks("tui/run.finished", result);
+            } catch (error: unknown) {
+              console.error("[ATeam plugin hook:tui/run.finished]", error);
+            }
+          }
           store.completeRun(result.summary, result.status);
         })
         .catch((error: unknown) => {
@@ -424,8 +479,84 @@ export function ATeamApp({
           store.failRun(error);
         });
     },
-    [quit, runGoal, state, store, switchTab, updateComposer]
+    [
+      displayCwd,
+      pluginRegistry,
+      quit,
+      runGoal,
+      state,
+      store,
+      switchTab,
+      updateComposer
+    ]
   );
+
+  submitRef.current = submit;
+
+  const setWebPanel = useCallback(
+    (panel: TuiWorkbenchPanel, open: boolean): void => {
+      if (open) {
+        updateOpenPanels((current) => ({ ...current, [panel]: true }));
+        updateFocusArea(panel);
+      } else {
+        closePanel(panel);
+      }
+    },
+    [closePanel, updateFocusArea, updateOpenPanels]
+  );
+
+  const webBridge = useMemo<TuiWebBridge>(
+    () => ({
+      store,
+      ...(managementController ? { managementController } : {}),
+      ...(fileController ? { fileController } : {}),
+      ...(terminalController ? { terminalController } : {}),
+      submitGoal: (goal: string) => {
+        if (store.getSnapshot().busy) return false;
+        submitRef.current(goal);
+        return true;
+      },
+      navigate: switchTab,
+      setPanel: setWebPanel,
+      snapshot: () => ({
+        activeTab: activeTabRef.current,
+        focusArea: focusAreaRef.current,
+        openPanels: { ...openPanelsRef.current },
+        pluginPanels: pluginPanels.map((panel) => ({
+          id: panel.id,
+          title: panel.title,
+          location: panel.location
+        }))
+      }),
+      state: () => store.getSnapshot()
+    }),
+    [
+      closePanel,
+      fileController,
+      managementController,
+      pluginPanels,
+      setWebPanel,
+      store,
+      switchTab,
+      terminalController,
+      updateFocusArea,
+      updateOpenPanels
+    ]
+  );
+
+  useEffect(() => {
+    if (!pluginRegistry) return;
+    void pluginRegistry.runHooks("tui/ready", webBridge).catch((error: unknown) => {
+      console.error("[ATeam plugin hook:tui/ready]", error);
+    });
+    return () => {
+      void pluginRegistry
+        .runHooks("tui/stopping", webBridge)
+        .catch((error: unknown) => {
+          console.error("[ATeam plugin hook:tui/stopping]", error);
+        });
+    };
+  }, [pluginRegistry, webBridge]);
 
   const changeConfigValue = useCallback(
     (delta: number): void => {
@@ -641,6 +772,16 @@ export function ATeamApp({
     }
     if (key.ctrl && input.toLowerCase() === "t") {
       togglePanel("terminal");
+      return;
+    }
+
+    if (focusAreaRef.current === "plugin") {
+      if (
+        (key.ctrl && input.toLowerCase() === "w") ||
+        key.escape
+      ) {
+        closePluginPanel();
+      }
       return;
     }
 
@@ -880,19 +1021,29 @@ export function ATeamApp({
 
   const leftPanelWidth = Math.max(22, Math.min(34, Math.floor(columns * 0.22)));
   const rightPanelWidth = Math.max(26, Math.min(44, Math.floor(columns * 0.3)));
+  const pluginPanelWidth = Math.max(24, Math.min(34, Math.floor(columns * 0.25)));
+  const pluginLocation = activePluginPanel?.location ?? null;
   const occupiedColumns =
     (openPanels.sessions ? leftPanelWidth : 0) +
     (openPanels.files ? rightPanelWidth : 0) +
-    (openPanels.sessions && openPanels.files ? 2 : 0);
+    (pluginLocation === "left" ? pluginPanelWidth : 0) +
+    (pluginLocation === "right" ? pluginPanelWidth : 0);
   const centralWidth = Math.max(20, columns - occupiedColumns);
   const wide = centralWidth >= 100;
-  const availableHeight = Math.max(10, rows - 9);
+  const availableHeight = Math.max(
+    10,
+    rows - (pluginPanels.length > 0 ? 11 : 9)
+  );
   const terminalDrawerHeight = openPanels.terminal
     ? Math.max(7, Math.min(14, Math.floor(availableHeight * 0.32)))
     : 0;
+  const bottomPluginHeight =
+    pluginLocation === "bottom"
+      ? Math.max(6, Math.min(12, Math.floor(availableHeight * 0.28)))
+      : 0;
   const workbenchHeight = Math.max(
     6,
-    availableHeight - terminalDrawerHeight
+    availableHeight - terminalDrawerHeight - bottomPluginHeight
   );
   const statusColor = runStatusColor(state.runStatus);
   const busyLabel = state.busy ? "working" : "ready";
@@ -916,9 +1067,12 @@ export function ATeamApp({
         busyLabel={busyLabel}
         openPanels={openPanels}
         focusArea={focusArea}
+        pluginPanels={pluginPanels}
+        activePluginPanelId={activePluginPanelId}
         registerClick={registerClick}
         onSwitchTab={switchTab}
         onTogglePanel={togglePanel}
+        onTogglePluginPanel={togglePluginPanel}
       />
 
       <Box
@@ -944,6 +1098,24 @@ export function ATeamApp({
               onClose={() => closePanel("sessions")}
               onBlur={blurPanel}
               onRefresh={() => void refreshManagement()}
+            />
+          </DockErrorBoundary>
+        ) : null}
+
+        {pluginLocation === "left" && activePluginPanel ? (
+          <DockErrorBoundary
+            name={`Plugin: ${activePluginPanel.title}`}
+            width={pluginPanelWidth}
+            height={workbenchHeight}
+          >
+            <PluginDockPanel
+              panel={activePluginPanel}
+              focused={focusArea === "plugin" && state.permissionModal === null}
+              width={pluginPanelWidth}
+              height={workbenchHeight}
+              registerClick={registerClick}
+              onFocus={() => updateFocusArea("plugin")}
+              onClose={closePluginPanel}
             />
           </DockErrorBoundary>
         ) : null}
@@ -994,6 +1166,24 @@ export function ATeamApp({
           {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}
         </Box>
 
+        {pluginLocation === "right" && activePluginPanel ? (
+          <DockErrorBoundary
+            name={`Plugin: ${activePluginPanel.title}`}
+            width={pluginPanelWidth}
+            height={workbenchHeight}
+          >
+            <PluginDockPanel
+              panel={activePluginPanel}
+              focused={focusArea === "plugin" && state.permissionModal === null}
+              width={pluginPanelWidth}
+              height={workbenchHeight}
+              registerClick={registerClick}
+              onFocus={() => updateFocusArea("plugin")}
+              onClose={closePluginPanel}
+            />
+          </DockErrorBoundary>
+        ) : null}
+
         {openPanels.files ? (
           <DockErrorBoundary
             name="Files"
@@ -1041,6 +1231,24 @@ export function ATeamApp({
         </DockErrorBoundary>
       ) : null}
 
+      {pluginLocation === "bottom" && activePluginPanel ? (
+        <DockErrorBoundary
+          name={`Plugin: ${activePluginPanel.title}`}
+          width="100%"
+          height={bottomPluginHeight}
+        >
+          <PluginDockPanel
+            panel={activePluginPanel}
+            focused={focusArea === "plugin" && state.permissionModal === null}
+            width={Math.max(20, columns - 2)}
+            height={bottomPluginHeight}
+            registerClick={registerClick}
+            onFocus={() => updateFocusArea("plugin")}
+            onClose={closePluginPanel}
+          />
+        </DockErrorBoundary>
+      ) : null}
+
       {state.permissionModal ? (
         <PermissionModal state={state.permissionModal} />
       ) : null}
@@ -1070,7 +1278,8 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     managementController,
     fileController,
     terminalController,
-    initialPanels
+    initialPanels,
+    pluginRegistry
   } = options;
   const useFullscreen = process.stdout.isTTY === true;
   if (useFullscreen) {
@@ -1088,6 +1297,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
         {...(fileController ? { fileController } : {})}
         {...(terminalController ? { terminalController } : {})}
         {...(initialPanels ? { initialPanels } : {})}
+        {...(pluginRegistry ? { pluginRegistry } : {})}
       />,
       {
         exitOnCtrlC: false,
@@ -1170,9 +1380,12 @@ function Header({
   busyLabel,
   openPanels,
   focusArea,
+  pluginPanels,
+  activePluginPanelId,
   registerClick,
   onSwitchTab,
-  onTogglePanel
+  onTogglePanel,
+  onTogglePluginPanel
 }: {
   state: TuiState;
   snapshot: TuiManagementSnapshot;
@@ -1183,9 +1396,12 @@ function Header({
   busyLabel: string;
   openPanels: TuiWorkbenchPanelState;
   focusArea: TuiWorkbenchFocus;
+  pluginPanels: readonly PanelContribution[];
+  activePluginPanelId: string | null;
   registerClick: RegisterClick;
   onSwitchTab: (tab: TuiTab) => void;
   onTogglePanel: (panel: TuiWorkbenchPanel) => void;
+  onTogglePluginPanel: (panelId: string) => void;
 }): React.JSX.Element {
   const wide = columns >= 92;
   return (
@@ -1260,6 +1476,35 @@ function Header({
           })}
         </Box>
       </Box>
+
+      {pluginPanels.length > 0 ? (
+        <Box marginTop={1}>
+          <Text dimColor>Plugins </Text>
+          {pluginPanels.map((panel) => {
+            const active = activePluginPanelId === panel.id;
+            const focused = active && focusArea === "plugin";
+            return (
+              <Clickable
+                key={panel.id}
+                id={`plugin-panel-${panel.id}`}
+                registerClick={registerClick}
+                onClick={() => onTogglePluginPanel(panel.id)}
+              >
+                <Text
+                  {...(focused
+                    ? { color: "black", backgroundColor: "blue" }
+                    : active
+                      ? { color: "gray" }
+                      : { dimColor: true })}
+                  bold={active}
+                >
+                  {` ${active ? "▣" : "□"} ${panel.title} `}
+                </Text>
+              </Clickable>
+            );
+          })}
+        </Box>
+      ) : null}
 
       <Box justifyContent="space-between">
         <Text dimColor wrap="truncate-middle">
@@ -1681,6 +1926,8 @@ function Footer({
     hint = "Files focused · ↑/↓ browse · Enter open · e edit · Ctrl+S save · q close";
   } else if (focusArea === "terminal") {
     hint = "Terminal focused · type command · Enter run · Ctrl+L clear · Ctrl+W close · Esc main";
+  } else if (focusArea === "plugin") {
+    hint = "Plugin pane focused · Ctrl+W or Esc closes the pane";
   } else {
     switch (activeTab) {
       case "chat":
@@ -1773,6 +2020,68 @@ class DockErrorBoundary extends Component<
     }
     return this.props.children;
   }
+}
+
+function PluginDockPanel({
+  panel,
+  focused,
+  width,
+  height,
+  registerClick,
+  onFocus,
+  onClose
+}: {
+  panel: PanelContribution;
+  focused: boolean;
+  width: number | `${number}%`;
+  height: number;
+  registerClick: RegisterClick;
+  onFocus: () => void;
+  onClose: () => void;
+}): React.JSX.Element {
+  const content = panel.render() as React.ReactNode;
+  return (
+    <Box
+      width={width}
+      height={height}
+      flexDirection="column"
+      borderStyle="single"
+      borderColor="gray"
+      borderTop={panel.location === "bottom"}
+      borderBottom={false}
+      borderLeft={panel.location === "right"}
+      borderRight={panel.location === "left"}
+      paddingX={1}
+      overflow="hidden"
+    >
+      <Box justifyContent="space-between">
+        <Clickable
+          id={`plugin-panel-focus-${panel.id}`}
+          registerClick={registerClick}
+          onClick={onFocus}
+        >
+          <Text bold color={focused ? "cyan" : "white"}>
+            ◆ {panel.title}
+          </Text>
+        </Clickable>
+        <Clickable
+          id={`plugin-panel-close-${panel.id}`}
+          registerClick={registerClick}
+          onClick={onClose}
+        >
+          <Text color={focused ? "cyan" : "gray"} bold>
+            {" × "}
+          </Text>
+        </Clickable>
+      </Box>
+      <Text dimColor>
+        plugin · {panel.id} · {panel.location}
+      </Text>
+      <Box flexDirection="column" flexGrow={1} overflow="hidden">
+        {content}
+      </Box>
+    </Box>
+  );
 }
 
 function UnavailableDock({
@@ -2102,13 +2411,14 @@ function ComposerView({
   );
 }
 
-function executeSlashCommand(
+async function executeSlashCommand(
   commandLine: string,
   state: TuiState,
   store: TuiStore,
   quit: () => void,
-  switchTab: (tab: TuiTab) => void
-): void {
+  switchTab: (tab: TuiTab) => void,
+  pluginRegistry?: PluginRegistry
+): Promise<void> {
   const [command = "", ...args] = commandLine.trim().split(/\s+/);
   switch (command.toLowerCase()) {
     case "/new":
@@ -2136,18 +2446,83 @@ function executeSlashCommand(
     case "/runs":
       switchTab("runs");
       return;
+    case "/plugins":
+      store.addSystemMessage(pluginHelpText(pluginRegistry));
+      return;
     case "/help":
-      store.addSystemMessage(helpText());
+      store.addSystemMessage(helpText(pluginRegistry));
       return;
     case "/quit":
     case "/exit":
       quit();
       return;
-    default:
+    default: {
+      const pluginCommand = pluginRegistry
+        ?.list("command")
+        .find((candidate) => candidate.name === command.slice(1));
+      if (pluginCommand) {
+        try {
+          const result = await pluginCommand.execute(args.join(" "));
+          store.addSystemMessage(
+            formatPluginCommandResult(pluginCommand.name, result)
+          );
+        } catch (error: unknown) {
+          store.addSystemMessage(
+            `Plugin command ${pluginCommand.name} failed: ${errorMessage(error)}`
+          );
+        }
+        return;
+      }
       store.addSystemMessage(
         `Unknown command: ${command}${args.length > 0 ? ` ${args.join(" ")}` : ""}. Type /help for commands.`
       );
+    }
   }
+}
+
+async function applyPluginGoalHooks(
+  goal: string,
+  cwd: string,
+  pluginRegistry?: PluginRegistry
+): Promise<string> {
+  if (!pluginRegistry) return goal;
+  const payload = await pluginRegistry.runHooks<{ goal: string; cwd: string }>(
+    "tui/goal.submitted",
+    { goal, cwd }
+  );
+  return typeof payload?.goal === "string" && payload.goal.trim().length > 0
+    ? payload.goal.trim()
+    : goal;
+}
+
+function formatPluginCommandResult(name: string, result: unknown): string {
+  if (typeof result === "string" && result.trim().length > 0) return result;
+  if (result === undefined || result === null) {
+    return `Plugin command ${name} completed.`;
+  }
+  try {
+    return `${name}: ${JSON.stringify(result)}`.slice(0, 8_000);
+  } catch {
+    return `Plugin command ${name} completed.`;
+  }
+}
+
+function pluginHelpText(pluginRegistry?: PluginRegistry): string {
+  if (!pluginRegistry) return "No plugin registry is connected.";
+  const panels = pluginRegistry.list("panel");
+  const commands = pluginRegistry.list("command");
+  const tools = pluginRegistry.list("tool");
+  const harnesses = pluginRegistry.list("harness");
+  return [
+    `Plugins: ${panels.length} panels · ${commands.length} commands · ${tools.length} tools · ${harnesses.length} harnesses`,
+    commands.length > 0
+      ? `Commands: ${commands.map((command) => `/${command.name}`).join(", ")}`
+      : "No plugin commands loaded.",
+    panels.length > 0
+      ? `Panels: ${panels.map((panel) => `${panel.title} (${panel.location})`).join(", ")}`
+      : "No plugin panels loaded.",
+    "Use the plugin pane buttons in the header; Ctrl+W or Esc closes the active pane."
+  ].join("\n");
 }
 
 function statusText(state: TuiState): string {
@@ -2179,9 +2554,13 @@ function workersText(state: TuiState): string {
     .join("\n");
 }
 
-function helpText(): string {
+function helpText(pluginRegistry?: PluginRegistry): string {
+  const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /help, /quit",
+    "Commands: /new, /status, /workers, /plugins, /help, /quit",
+    ...(pluginCommands.length > 0
+      ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
+      : []),
     "Navigate: /dashboard, /chat, /config, /agents, /runs",
     "Tabs: Ctrl+1..5, Tab, Shift+Tab.",
     "Enter sends the goal to the planner.",

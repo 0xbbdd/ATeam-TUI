@@ -7,6 +7,11 @@ import { parseConfig } from "../../src/config/loader.js";
 import type { OrchestratorEvent } from "../../src/protocol/events.js";
 import { createRuntime } from "../../src/runtime.js";
 import { CallbackEventEmitter } from "../../src/runtime.js";
+import {
+  PLUGIN_API_VERSION,
+  PluginRegistry,
+  type Plugin
+} from "../../src/plugins/index.js";
 
 const tempDirs: string[] = [];
 
@@ -23,6 +28,65 @@ async function createTempDir(): Promise<string> {
 }
 
 describe("ATeam runtime", () => {
+  it("consumes plugin harness and tool contributions", async () => {
+    const cwd = await createTempDir();
+    const registry = new PluginRegistry();
+    const plugin: Plugin = {
+      manifest: {
+        id: "@local/runtime",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION
+      },
+      activate(ctx) {
+        ctx.register({
+          kind: "harness",
+          id: "plugin-fake",
+          descriptor: {
+            id: "plugin-fake",
+            name: "Plugin fake",
+            command: process.execPath,
+            args: [],
+            roles: ["planner", "worker", "reviewer"],
+            protocol: "acp-v1"
+          }
+        });
+        ctx.register({
+          kind: "tool",
+          id: "echo",
+          name: "echo",
+          execute: (args) => ({ echoed: args })
+        });
+      }
+    };
+    await registry.activate(plugin);
+    const config = parseConfig({
+      planner: { harness: "plugin-fake" },
+      defaultWorker: { harness: "plugin-fake" },
+      reviewer: { harness: "plugin-fake" },
+      workspace: { mode: "readonly" }
+    });
+    const runtime = createRuntime({
+      cwd,
+      config,
+      pluginRegistry: registry,
+      events: new CallbackEventEmitter(() => undefined)
+    });
+
+    try {
+      expect(runtime.harnesses.some((item) => item.id === "plugin-fake")).toBe(true);
+      expect(runtime.pluginTools).toHaveLength(1);
+      await expect(runtime.executePluginTool("echo", { value: 7 })).resolves.toEqual({
+        echoed: { value: 7 }
+      });
+      await expect(runtime.executePluginTool("missing", {})).rejects.toThrow(
+        "Unknown plugin tool: missing"
+      );
+    } finally {
+      await runtime.close();
+      await registry.dispose();
+    }
+  });
+
   it("runs planner, worker and reviewer through ACP", async () => {
     const cwd = await createTempDir();
     const tsxCli = resolve(process.cwd(), "node_modules/tsx/dist/cli.mjs");
