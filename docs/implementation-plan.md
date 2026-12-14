@@ -12,7 +12,10 @@
 | File viewer/editor | Done | root-confined tree, line-number preview, edit and save |
 | Interactive terminal | Done | shell rooted at `--cwd`, bounded output buffer |
 | Plugin P0 API | Done | typed contributions, reversible disposal, API version checks |
-| Plugin dynamic loading | Planned | P1 manifest + trusted import |
+| Plugin P1 loading | Done | local manifest, trusted dynamic import, CLI lifecycle |
+| Plugin consumers | Done | TUI panels/commands/hooks and runtime harness/tools |
+| Plugin management | Done | `ateam plugin list/enable/disable/reload` |
+| Built-in Web UI plugin | Done | token-protected HTTP/SSE mapping of TUI surfaces |
 | Plugin profiles/sandbox | Planned | P2/P3 composition and capability isolation |
 
 See [plugin-architecture.md](plugin-architecture.md) for the DeepSeek Harness comparison and staged

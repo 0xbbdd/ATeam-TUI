@@ -1,9 +1,9 @@
-# ATeam 插件架构分析与 P0 内核
+# ATeam 插件架构、P0 内核与 P1 宿主接入
 
-> 状态：P0 已落地最小 in-process typed contribution registry。
-> 代码：`src/plugins/types.ts`、`src/plugins/registry.ts`、`src/plugins/index.ts`。
-> 测试：`tests/unit/plugins.test.ts`。
-> 本文分析架构与落地边界。P0 API 已从包根导出；`src/tui/app.tsx` 和 `src/runtime.ts` 的动态贡献消费仍属于后续 P1 集成，当前不会自动加载外部插件。
+> 状态：P0 contribution registry 与 P1 trusted local loader 已落地。
+> 代码：`src/plugins/types.ts`、`src/plugins/registry.ts`、`src/plugins/loader.ts`、`src/plugins/host.ts`。
+> 测试：`tests/unit/plugins.test.ts`、`tests/unit/plugins-host.test.ts`、`tests/unit/cli-plugins.test.ts`。
+> 当前已接入 CLI 生命周期、TUI panel/command/goal-hook 消费，以及 runtime harness/tool 消费；内置 `@ateam/builtin-web-ui` 通过 `tui/ready` hook 暴露 HTTP/SSE 接口。P2 profile/patch 与 P3 sandbox 尚未实现。
 
 ## 1. 结论
 
@@ -11,8 +11,8 @@ ATeam **可以借鉴 DeepSeek Harness 的“贡献点 + 可逆 effect + 类型�
 
 推荐路线：
 
-1. **P0：in-process typed contribution registry**（本任务已实现）。
-2. **P1：manifest + dynamic import**，仍只装载受信任、经 allowlist 的本地插件。
+1. **P0：in-process typed contribution registry**（已完成）。
+2. **P1：manifest + dynamic import**，只装载 `$ATEAM_HOME/plugins` 中由用户明确放置的本地插件（已完成）。
 3. **P2：profile / bundle / patch composition**，支持不同 ATeam 运行形态的确定性组合。
 4. **P3：sandbox / permissions**，只有到这一阶段才考虑执行不完全可信的第三方代码。
 
@@ -346,3 +346,80 @@ await activated.dispose();
 - P0 没有动态 import、service replacement、profile loader 或 sandbox。
 
 P0 的目标不是一次性实现 DeepSeek Harness 全量插件系统，而是先把 ATeam 最需要、最容易失控的部分——**贡献注册、类型边界、失败回滚和卸载可逆性**——做成可测试、可逐步扩展的内核。
+
+
+---
+
+## 11. P1 当前使用方式
+
+插件目录：
+
+```text
+$ATEAM_HOME/plugins/<name>/
+  plugin.json
+  index.mjs
+```
+
+`plugin.json`：
+
+```json
+{
+  "id": "@local/example",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "main": "./index.mjs"
+}
+```
+
+`index.mjs` 导出：
+
+```js
+export function activate(ctx) {
+  ctx.register({
+    kind: "command",
+    id: "hello",
+    name: "hello-plugin",
+    description: "Example command",
+    execute: () => "hello"
+  });
+}
+```
+
+管理命令：
+
+```bash
+ateam plugin list
+ateam plugin disable <id>
+ateam plugin enable <id>
+ateam plugin reload
+```
+
+启用状态保存在 `$ATEAM_HOME/plugins/plugins.json`。插件管理命令只发现本地目录，不提供远程安装。
+动态 import 仍运行在 ATeam 主进程内，不是安全沙箱。
+
+
+---
+
+## 12. 内置 Web UI 插件
+
+`@ateam/builtin-web-ui` 是随 ATeam 激活的 builtin plugin。它注册：
+
+- `hook:tui/ready`：启动本地 HTTP/SSE 服务
+- `hook:tui/stopping`：停止服务
+- `command:web`：返回当前 Web UI URL
+- `panel:web-ui-panel`：显示 Web UI 地址
+
+配置：
+
+```bash
+ATEAM_WEB_HOST=127.0.0.1
+ATEAM_WEB_PORT=0
+ATEAM_WEB_TOKEN=change-me
+```
+
+安全边界：
+
+- 默认只监听 loopback
+- 必须携带 Bearer token 或 URL token
+- TUI 退出时关闭服务
+- 仍与 ATeam 主进程共享权限和故障域，不是独立沙箱

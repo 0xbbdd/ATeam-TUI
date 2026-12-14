@@ -1,0 +1,7 @@
+{
+  "id": "@ateam-example/hello",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "main": "./index.mjs",
+  "description": "Minimal trusted local plugin example."
+}

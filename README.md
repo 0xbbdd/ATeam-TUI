@@ -35,7 +35,7 @@ ATeam is still a bidirectional ACP application internally:
 - Config editing, agent health checks and run monitoring from the TUI
 - Compact Agents view with per-agent icons and installed/update status badges
 - Codex-style workbench docks: session browser, file viewer/editor, terminal
-- Typed, reversible in-process plugin contribution registry (P0)
+- Trusted local plugin loading with panel, command, hook, harness and tool contributions
 
 ## Requirements
 
@@ -150,6 +150,7 @@ Chat composer:
 | `/runs` | Open Runs |
 | `/status` | Show current run status |
 | `/workers` | Show worker state |
+| `/plugins` | Show loaded plugin panels, commands, tools and harnesses |
 | `/new` | Reset conversation |
 | `/quit` | Exit ATeam-TUI |
 
@@ -260,10 +261,78 @@ planner:
   harness: internal-v2
 ```
 
+## Local plugins
+
+Trusted local plugins are loaded from:
+
+```text
+~/.ateam/plugins/<plugin-name>/
+  plugin.json
+  index.mjs
+```
+
+`plugin.json` example:
+
+```json
+{
+  "id": "@local/hello",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "main": "./index.mjs"
+}
+```
+
+Plugin modules export `activate(ctx)`. A complete example is available at
+`examples/plugins/hello`.
+
+Plugin contributions are consumed by the running application:
+
+- panels appear as plugin pane buttons in the TUI header
+- commands are available as slash commands and in `/help`
+- `tui/goal.submitted` hooks can inspect or rewrite a planner goal
+- harnesses are merged into the runtime harness registry
+- tools are available through the runtime plugin-tool API
+
+Manage local plugins:
+
+```bash
+ateam plugin list
+ateam plugin disable <id>
+ateam plugin enable <id>
+ateam plugin reload
+```
+
+This is still trusted in-process code, not a sandbox. Only install plugins whose source you trust.
+
+### Built-in Web UI plugin
+
+ATEam ships `@ateam/builtin-web-ui`. While the TUI is running it serves a local Web UI and maps the
+TUI surfaces to HTTP APIs:
+
+- Dashboard, Chat, Config, Agents and Runs
+- Sessions and persisted run history
+- Files list/read/write
+- Terminal output/write/clear/stop
+- TUI navigation and dock open/close
+- Server-Sent Events for live state updates
+
+Run `/web` in the Chat composer to print the current URL, or open the **Web UI** plugin pane.
+
+The server binds to `127.0.0.1` by default and requires a bearer token:
+
+```bash
+ATEAM_WEB_HOST=127.0.0.1
+ATEAM_WEB_PORT=0
+ATEAM_WEB_TOKEN=change-me
+```
+
+An ephemeral random token is generated when `ATEAM_WEB_TOKEN` is not set. The server is stopped when
+the TUI exits.
+
 ## CLI surface
 
-ATeam-TUI intentionally no longer exposes `init`, `run`, `chat`, `acp`, `agent`, `team`, `runs`
-or `task` subcommands. The TUI is the primary surface.
+ATeam-TUI exposes plugin management commands but intentionally does not expose the old `init`, `run`,
+`chat`, `acp`, `agent`, `team`, `runs` or `task` subcommands. The TUI is the primary surface.
 
 Available flags:
 
@@ -281,9 +350,9 @@ Non-interactive terminals print a short launcher summary instead of starting Ink
 Detailed notes are in [docs/architecture.md](docs/architecture.md). The plugin design and staged
 DeepSeek Harness comparison are in [docs/plugin-architecture.md](docs/plugin-architecture.md).
 
-The P0 plugin API exports `PluginRegistry`, typed panel/tool/command/hook/harness contributions,
-manifest/API-version validation, hook dispatch and reversible disposal. It intentionally loads only
-trusted in-process code; dynamic discovery, profiles/bundles/patches and sandboxing are later stages.
+The plugin host loads local manifests from `~/.ateam/plugins`, dynamically imports trusted plugin
+modules, and exposes typed panel/tool/command/hook/harness contributions. Profiles/bundles/patches
+and sandboxing remain later stages.
 
 ```text
 Ink TUI

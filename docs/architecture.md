@@ -74,9 +74,12 @@ Three Codex-style flat docks surround the main tab area:
 focused, so editor and terminal keys cannot leak into the planner composer. Filesystem and process
 lifecycle ownership remain in the CLI host.
 
-The P0 plugin layer is an in-process typed contribution registry (`src/plugins/`) with reversible
-disposal, manifest API-version checks, and panel/tool/command/hook/harness contribution kinds.
-Dynamic import, profile/patch composition, and sandboxed third-party execution are deliberately
+The plugin layer combines an in-process typed contribution registry with a trusted local loader.
+Plugins under `$ATEAM_HOME/plugins` are discovered through `plugin.json`, dynamically imported, and
+their panel/command/hook/harness/tool contributions are consumed by the TUI and runtime. Management
+is available through `ateam plugin list|enable|disable|reload`. The built-in `@ateam/builtin-web-ui`
+plugin uses the `tui/ready` hook to expose the TUI state and controllers through a token-protected
+local HTTP/SSE server. Profile/patch composition and sandboxed third-party execution remain
 deferred; see [plugin-architecture.md](plugin-architecture.md).
 
 The Agents tab supports:
