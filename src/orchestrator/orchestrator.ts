@@ -237,11 +237,12 @@ export class Orchestrator {
   ): Promise<TaskSchedulerResult> {
     const scheduler = new TaskScheduler({ maxConcurrency: this.#maxConcurrency });
     const { runId } = context;
+    const reviewCounter = { active: 0 };
 
     return scheduler.schedule(
       plan.tasks,
       (task, taskSignal) =>
-        this.#executeTaskWithRetries(task, context, taskSignal),
+        this.#executeTaskWithRetries(task, context, taskSignal, reviewCounter),
       {
         signal: context.signal,
         onTaskStart: async (task) => {
@@ -292,13 +293,62 @@ export class Orchestrator {
   async #executeTaskWithRetries(
     task: TaskSpec,
     parentContext: RunContext,
-    taskSignal: AbortSignal
+    taskSignal: AbortSignal,
+    reviewCounter: { active: number }
   ): Promise<TaskResult> {
     const context: RunContext = {
       ...parentContext,
       signal: taskSignal
     };
     let lastResult: TaskResult | undefined;
+
+    const reviewInContext = async (
+      candidate: TaskResult,
+      reviewContext: RunContext
+    ): Promise<TaskResult> => {
+      if (taskSignal.aborted) {
+        return cancelledTaskResult(task, taskSignal.reason);
+      }
+
+      const normalized = normalizeResult(task, candidate);
+      if (normalized.status !== "done" || !this.#reviewer) {
+        return normalized;
+      }
+
+      reviewCounter.active += 1;
+      if (reviewCounter.active === 1) {
+        await this.#setRunStatus(context, "reviewing");
+      }
+      await this.#store?.updateTask(parentContext.runId, task.id, "reviewing");
+      await context.emit({
+        type: "task.status",
+        runId: parentContext.runId,
+        taskId: task.id,
+        status: "reviewing"
+      });
+
+      try {
+        const review = await this.#review(task, normalized, reviewContext);
+        await this.#store?.saveReview(parentContext.runId, review);
+        await context.emit({
+          type: "review.finished",
+          runId: parentContext.runId,
+          taskId: task.id,
+          approved: review.approved,
+          summary: review.summary
+        });
+
+        if (review.approved) {
+          return normalized;
+        }
+        return rejectedReviewResult(task, normalized, review);
+      } finally {
+        reviewCounter.active -= 1;
+        if (reviewCounter.active === 0 && !taskSignal.aborted) {
+          await this.#setRunStatus(context, "executing");
+        }
+      }
+    };
 
     for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
       if (taskSignal.aborted) {
@@ -322,6 +372,7 @@ export class Orchestrator {
       }
 
       try {
+        let reviewedInScope = false;
         const executed = await this.#executor.executeTask(
           task,
           context,
@@ -332,6 +383,10 @@ export class Orchestrator {
               taskId: task.id,
               text
             }).catch(() => undefined);
+          },
+          async (candidate, scopedContext) => {
+            reviewedInScope = true;
+            return reviewInContext(candidate, scopedContext);
           }
         );
 
@@ -339,34 +394,9 @@ export class Orchestrator {
           return cancelledTaskResult(task, taskSignal.reason);
         }
 
-        let result = normalizeResult(task, executed);
-
-        if (result.status === "done" && this.#reviewer) {
-          await this.#setRunStatus(context, "reviewing");
-          await this.#store?.updateTask(parentContext.runId, task.id, "reviewing");
-          await context.emit({
-            type: "task.status",
-            runId: parentContext.runId,
-            taskId: task.id,
-            status: "reviewing"
-          });
-
-          const review = await this.#review(task, result, context);
-          await this.#store?.saveReview(parentContext.runId, review);
-          await context.emit({
-            type: "review.finished",
-            runId: parentContext.runId,
-            taskId: task.id,
-            approved: review.approved,
-            summary: review.summary
-          });
-
-          if (review.approved) {
-            return result;
-          }
-
-          result = rejectedReviewResult(task, result, review);
-        }
+        const result = reviewedInScope
+          ? normalizeResult(task, executed)
+          : await reviewInContext(executed, context);
 
         lastResult = result;
 

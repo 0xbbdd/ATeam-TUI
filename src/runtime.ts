@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { AcpHarness } from "./acp/client-harness.js";
 import { AcpV2Harness } from "./acp/v2-harness.js";
 import type { AcpPermissionHandler } from "./acp/permission.js";
@@ -19,7 +19,11 @@ import {
   type TeamBindings
 } from "./orchestrator/agents.js";
 import { Orchestrator } from "./orchestrator/orchestrator.js";
-import type { RunContext, TaskExecutor } from "./orchestrator/contracts.js";
+import type {
+  RunContext,
+  TaskExecutor,
+  TaskPostExecuteHook
+} from "./orchestrator/contracts.js";
 import {
   type PluginRegistry,
   type ToolContribution,
@@ -212,7 +216,8 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
   async executeTask(
     task: TaskSpec,
     context: RunContext,
-    onProgress?: (text: string) => void
+    onProgress?: (text: string) => void,
+    afterExecute?: TaskPostExecuteHook
   ): Promise<TaskResult> {
     const controller = new AbortController();
     let timedOut = false;
@@ -290,10 +295,19 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
         };
       }
 
-      return {
+      const completed: TaskResult = {
         ...outcome.value,
         artifacts: [...outcome.value.artifacts, `workspace:${lease.path}`]
       };
+      if (afterExecute) {
+        clearTimeout(timer);
+        const reviewContext: RunContext = {
+          ...context,
+          cwd: lease.path
+        };
+        return await afterExecute(completed, reviewContext);
+      }
+      return completed;
     } catch (error) {
       if (timedOut) {
         return {
@@ -400,7 +414,7 @@ function validateBinding(
 
 function assertCwdInsideRoot(root: string, candidate: string): void {
   const rel = relative(root, candidate);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error(
       `ACP session cwd ${candidate} is outside the configured ATeam root ${root}`
     );

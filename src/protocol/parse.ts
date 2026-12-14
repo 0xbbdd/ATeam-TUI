@@ -1,6 +1,6 @@
 import type { ZodType } from "zod";
 
-export function extractJsonValue(text: string): unknown {
+export function extractJsonValues(text: string): unknown[] {
   const candidates: string[] = [];
   const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
   for (const match of text.matchAll(fencePattern)) {
@@ -17,26 +17,46 @@ export function extractJsonValue(text: string): unknown {
     if (candidate) candidates.push(candidate);
   }
 
+  const values: unknown[] = [];
+  const seen = new Set<string>();
   for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
     try {
-      return JSON.parse(candidate) as unknown;
+      values.push(JSON.parse(candidate) as unknown);
     } catch {
       // Try the next candidate.
     }
   }
+  return values;
+}
 
-  throw new Error("No valid JSON object found in agent response");
+export function extractJsonValue(text: string): unknown {
+  const values = extractJsonValues(text);
+  if (values.length === 0) {
+    throw new Error("No valid JSON object found in agent response");
+  }
+  return values[0];
 }
 
 export function parseWithSchema<T>(text: string, schema: ZodType<T>): T {
-  const value = extractJsonValue(text);
-  const result = schema.safeParse(value);
-  if (!result.success) {
-    throw new Error(
-      `Agent response did not match the expected schema: ${result.error.message}`
-    );
+  const values = extractJsonValues(text);
+  if (values.length === 0) {
+    throw new Error("No valid JSON object found in agent response");
   }
-  return result.data;
+
+  let firstError: string | undefined;
+  for (const value of values) {
+    const result = schema.safeParse(value);
+    if (result.success) {
+      return result.data;
+    }
+    firstError ??= result.error.message;
+  }
+
+  throw new Error(
+    `Agent response did not match the expected schema: ${firstError ?? "invalid JSON"}`
+  );
 }
 
 function extractBalancedObject(text: string, start: number): string | undefined {

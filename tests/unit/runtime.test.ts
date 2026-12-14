@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,7 +8,13 @@ import type {
   OrchestratorEvent
 } from "../../src/protocol/events.js";
 import type { TaskResult, TaskSpec } from "../../src/protocol/team.js";
-import type { RunContext, TaskExecutor } from "../../src/orchestrator/contracts.js";
+import type {
+  Planner,
+  Reviewer,
+  RunContext,
+  TaskExecutor
+} from "../../src/orchestrator/contracts.js";
+import { Orchestrator } from "../../src/orchestrator/orchestrator.js";
 import { WorkspaceTaskExecutor } from "../../src/runtime.js";
 import { WorkspaceManager } from "../../src/workspace/manager.js";
 
@@ -108,6 +115,91 @@ describe("WorkspaceTaskExecutor", () => {
     const result = await executor.executeTask(task, context);
     expect(result.status).toBe("failed");
     expect(result.summary).toContain("timed out");
+  });
+
+  it("runs the reviewer inside the isolated workspace before releasing it", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "ateam-review-ws-"));
+    tempDirs.push(cwd);
+
+    let workerCwd = "";
+    let reviewerCwd = "";
+    let fileVisibleDuringReview = false;
+    const statuses: string[] = [];
+
+    const task: TaskSpec = {
+      id: "t1",
+      role: "coder",
+      title: "Edit in isolated workspace",
+      instruction: "Create artifact.txt",
+      dependsOn: [],
+      workspace: "isolated",
+      acceptance: ["artifact.txt exists"],
+      priority: "high"
+    };
+
+    const planner: Planner = {
+      createPlan: async () => ({
+        version: 1,
+        intent: "test isolated review",
+        tasks: [task]
+      })
+    };
+
+    const inner: TaskExecutor = {
+      async executeTask(current, context) {
+        workerCwd = context.cwd;
+        await writeFile(join(context.cwd, "artifact.txt"), "created by worker");
+        return {
+          taskId: current.id,
+          status: "done",
+          summary: "created artifact.txt",
+          changedFiles: ["artifact.txt"],
+          artifacts: [],
+          tests: [],
+          blockers: []
+        };
+      }
+    };
+
+    const reviewer: Reviewer = {
+      async reviewTask(current, _result, context) {
+        reviewerCwd = context.cwd;
+        fileVisibleDuringReview = existsSync(join(context.cwd, "artifact.txt"));
+        return {
+          taskId: current.id,
+          approved: fileVisibleDuringReview,
+          summary: fileVisibleDuringReview ? "verified in workspace" : "missing file",
+          issues: []
+        };
+      }
+    };
+
+    const workspace = new WorkspaceManager(cwd, {
+      mode: "isolated",
+      cleanup: true
+    });
+    const orchestrator = new Orchestrator({
+      planner,
+      executor: new WorkspaceTaskExecutor(inner, workspace),
+      reviewer,
+      events: {
+        emit(event) {
+          if (event.type === "run.status") statuses.push(event.status);
+        }
+      }
+    });
+
+    const result = await orchestrator.run("verify isolated review", cwd);
+    expect(result.status).toBe("completed");
+    expect(workerCwd).not.toBe(cwd);
+    expect(reviewerCwd).toBe(workerCwd);
+    expect(fileVisibleDuringReview).toBe(true);
+    // Cleaned up only after review finished.
+    expect(existsSync(workerCwd)).toBe(false);
+    // Run status transitioned reviewing -> executing before integrating.
+    const reviewIdx = statuses.indexOf("reviewing");
+    expect(reviewIdx).toBeGreaterThan(-1);
+    expect(statuses[reviewIdx + 1]).toBe("executing");
   });
 
 });

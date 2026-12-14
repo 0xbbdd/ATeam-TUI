@@ -271,6 +271,7 @@ export class SqliteRunStore implements RunStore {
            VALUES (?, ?, ?, 'queued', ?, ?, ?)
            ON CONFLICT(run_id, task_id) DO UPDATE SET
              role = excluded.role,
+             status = 'queued',
              spec_json = excluded.spec_json,
              updated_at = excluded.updated_at`
         );

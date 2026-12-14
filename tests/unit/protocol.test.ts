@@ -40,4 +40,35 @@ describe("team protocol", () => {
       parseWithSchema("```json\n{\"version\":1,\"tasks\":[]}\n```", teamPlanSchema)
     ).toThrow(/expected schema/i);
   });
+
+  it("skips earlier non-matching JSON blocks and validates later matching blocks", () => {
+    const text = [
+      "I checked the existing config:",
+      "```json",
+      "{\"note\": \"unrelated snippet\"}",
+      "```",
+      "Here is the actual plan:",
+      "```json",
+      JSON.stringify({
+        version: 1,
+        intent: "ship fix",
+        tasks: [
+          {
+            id: "t1",
+            role: "coder",
+            title: "Fix",
+            instruction: "Patch parser",
+            dependsOn: [],
+            workspace: "isolated",
+            acceptance: ["passes"]
+          }
+        ]
+      }),
+      "```"
+    ].join("\n");
+
+    const plan = parseWithSchema(text, teamPlanSchema);
+    expect(plan.intent).toBe("ship fix");
+    expect(plan.tasks[0]?.id).toBe("t1");
+  });
 });

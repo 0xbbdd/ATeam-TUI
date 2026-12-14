@@ -31,11 +31,17 @@ export interface Planner {
   ): Promise<string>;
 }
 
+export type TaskPostExecuteHook = (
+  result: TaskResult,
+  scopedContext: RunContext
+) => Promise<TaskResult>;
+
 export interface TaskExecutor {
   executeTask(
     task: TaskSpec,
     context: RunContext,
-    onProgress?: (text: string) => void
+    onProgress?: (text: string) => void,
+    afterExecute?: TaskPostExecuteHook
   ): Promise<TaskResult>;
 }
 

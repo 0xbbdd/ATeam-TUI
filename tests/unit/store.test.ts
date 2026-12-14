@@ -144,5 +144,26 @@ describe("SqliteRunStore", () => {
     expect(store.listResults("run-1")).toHaveLength(1);
     expect(store.getResult("run-1", "task-1")?.result.summary).toBe("second");
     expect(store.getTask("run-1", "task-1")?.status).toBe("completed");
+
+    // Revising a plan that reuses task-1 must reset its status back to queued.
+    await store.savePlan(
+      "run-1",
+      teamPlanSchema.parse({
+        version: 1,
+        intent: "revised",
+        tasks: [
+          {
+            id: "task-1",
+            role: "coder",
+            title: "retry task",
+            instruction: "revised work",
+            workspace: "shared",
+            acceptance: ["done"]
+          }
+        ]
+      })
+    );
+    expect(store.getTask("run-1", "task-1")?.status).toBe("queued");
+    expect(store.getTask("run-1", "task-1")?.role).toBe("coder");
   });
 });
