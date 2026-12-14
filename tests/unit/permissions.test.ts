@@ -96,4 +96,18 @@ describe("permission policy", () => {
     await expect(handler(request("/workspace/src/index.ts"))).resolves.toBe("allow");
     await expect(handler(request("/workspace/tests/index.ts"))).resolves.toBe("deny");
   });
+
+  it("handles filenames starting with double dots inside denied and allowed paths", async () => {
+    const handler = createPermissionHandler("allow", {
+      cwd: "/workspace",
+      config: {
+        defaultPolicy: "allow",
+        autoApproveReadOnly: true,
+        allowedPaths: ["src"],
+        deniedPaths: ["src/secrets"]
+      }
+    });
+    await expect(handler(request("/workspace/src/..meta"))).resolves.toBe("allow");
+    await expect(handler(request("/workspace/src/secrets/..env"))).resolves.toBe("deny");
+  });
 });

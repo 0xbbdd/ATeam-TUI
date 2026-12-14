@@ -9,7 +9,8 @@ import {
   initProject,
   loadConfig,
   parseConfig,
-  saveDefaultConfig
+  saveDefaultConfig,
+  writeGlobalConfig
 } from "../../src/config/index.js";
 
 const tempDirectories: string[] = [];
@@ -137,5 +138,18 @@ describe("config", () => {
     expect(existsSync(join(project, ".ateam", "prompts"))).toBe(true);
     expect(existsSync(join(project, ".ateam", "runs"))).toBe(true);
     expect(initProject(project, { force: true }).created).toBe(false);
+
+    const customProject = makeTempDirectory();
+    const customInit = initProject(customProject, { configPath: "custom-team.yaml" });
+    expect(customInit.created).toBe(true);
+    expect(customInit.configPath).toBe(join(customProject, "custom-team.yaml"));
+    expect(customInit.config).toEqual(defaultConfig);
+
+    expect(() =>
+      writeGlobalConfig(
+        { ...defaultConfig, orchestration: { ...defaultConfig.orchestration, maxConcurrency: 0 } },
+        join(customProject, "bad.yaml")
+      )
+    ).toThrow(ConfigError);
   });
 });

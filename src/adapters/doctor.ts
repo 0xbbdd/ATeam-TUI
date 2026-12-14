@@ -1,4 +1,4 @@
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import type { HarnessDescriptor } from "./types.js";
 
@@ -44,6 +44,7 @@ export function resolveExecutable(command: string): string | undefined {
 
 function isExecutable(path: string): boolean {
   try {
+    if (!statSync(path).isFile()) return false;
     accessSync(path, process.platform === "win32" ? constants.F_OK : constants.X_OK);
     return true;
   } catch {

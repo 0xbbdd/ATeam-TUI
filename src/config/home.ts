@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import YAML from "yaml";
 import { createDefaultConfig } from "./defaults.js";
 import { ConfigError, parseConfig } from "./loader.js";
-import type { TeamConfig } from "./schema.js";
+import { teamConfigSchema, type TeamConfig } from "./schema.js";
 
 export interface GlobalConfigResult {
   configPath: string;
@@ -70,7 +70,17 @@ export function writeGlobalConfig(
   configPath: string = globalConfigPath()
 ): string {
   const absolutePath = resolve(configPath);
+  const parsed = teamConfigSchema.safeParse(config);
+  if (!parsed.success) {
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+      .join("; ");
+    throw new ConfigError(`Invalid ATeam configuration: ${details}`, {
+      configPath: absolutePath,
+      cause: parsed.error
+    });
+  }
   mkdirSync(dirname(absolutePath), { recursive: true });
-  writeFileSync(absolutePath, YAML.stringify(config), "utf8");
+  writeFileSync(absolutePath, YAML.stringify(parsed.data), "utf8");
   return absolutePath;
 }

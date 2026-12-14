@@ -8,7 +8,7 @@ import {
   writeFile
 } from "node:fs/promises";
 import { constants } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   PLUGIN_API_VERSION,
@@ -233,14 +233,18 @@ function assertRelativeMain(main: string): void {
     throw new Error('plugin.json field "main" must be a safe relative path.');
   }
   const normalized = relative(".", resolve(".", main));
-  if (normalized.startsWith("..")) {
+  if (
+    normalized === ".." ||
+    normalized.startsWith(`..${sep}`) ||
+    isAbsolute(normalized)
+  ) {
     throw new Error('plugin.json field "main" escapes the plugin directory.');
   }
 }
 
 function assertInside(root: string, candidate: string, message: string): void {
   const path = relative(root, candidate);
-  if (path === ".." || path.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`)) {
+  if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) {
     throw new Error(message);
   }
 }

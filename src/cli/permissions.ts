@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import readline from "node:readline/promises";
 import type {
   AcpPermissionHandler,
@@ -127,7 +127,7 @@ function isInside(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return (
     rel.length === 0 ||
-    (!rel.startsWith("..") && !isAbsolute(rel))
+    (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
   );
 }
 

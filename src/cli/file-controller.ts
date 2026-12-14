@@ -180,7 +180,13 @@ export function createFileController(root: string): TuiFileController {
         }
 
         if (child.isFile()) {
-          const childInfo = await stat(lexicalChild);
+          let childInfo;
+          try {
+            childInfo = await stat(lexicalChild);
+          } catch (error: unknown) {
+            if (isNodeError(error, "ENOENT")) continue;
+            throw error;
+          }
           entries.push({
             name: child.name,
             path: childPath,
@@ -192,15 +198,15 @@ export function createFileController(root: string): TuiFileController {
 
         if (child.isSymbolicLink()) {
           let canonicalChild: string;
+          let childInfo;
           try {
             canonicalChild = await realpath(lexicalChild);
             assertInsideRoot(canonicalRoot, canonicalChild, childPath);
+            childInfo = await stat(canonicalChild);
           } catch {
-            // Do not expose dangling or escaping links in the browser.
+            // Do not expose dangling, vanished or escaping links in the browser.
             continue;
           }
-
-          const childInfo = await stat(canonicalChild);
           if (childInfo.isDirectory()) {
             entries.push({
               name: child.name,
@@ -254,8 +260,16 @@ export function createFileController(root: string): TuiFileController {
       );
       let bytesRead = 0;
       try {
-        const result = await handle.read(buffer, 0, previewBytes, 0);
-        bytesRead = result.bytesRead;
+        while (bytesRead < previewBytes) {
+          const result = await handle.read(
+            buffer,
+            bytesRead,
+            previewBytes - bytesRead,
+            bytesRead
+          );
+          if (result.bytesRead === 0) break;
+          bytesRead += result.bytesRead;
+        }
       } finally {
         await handle.close();
       }

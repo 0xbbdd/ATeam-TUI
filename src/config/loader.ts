@@ -248,7 +248,11 @@ export function initProject(
   return {
     cwd: absoluteCwd,
     configPath: savedPath,
-    config: loadConfig({ cwd: absoluteCwd, required: true }),
+    config: loadConfig({
+      cwd: absoluteCwd,
+      configPath: savedPath,
+      required: true
+    }),
     created: !existed
   };
 }
