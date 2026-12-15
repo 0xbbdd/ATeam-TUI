@@ -25,6 +25,9 @@ import type {
   TuiManagementController,
   TuiManagementSnapshot,
   TuiManagementUpdate,
+  TuiMemoryKind,
+  TuiMemoryRecord,
+  TuiMemoryScope,
   TuiPermissionPolicy,
   TuiPluginStatus,
   TuiRunSummary,
@@ -49,7 +52,8 @@ export interface TuiRunResult {
 
 export type TuiRunGoal = (
   goal: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  sessionId?: string
 ) => Promise<TuiRunResult>;
 
 export type TuiWorkbenchPanel = "sessions" | "files" | "terminal";
@@ -112,6 +116,13 @@ interface PluginActionState {
   message: string;
 }
 
+interface MemoryActionState {
+  status: "idle" | "working" | "done" | "error";
+  message: string;
+}
+
+type MemoryScopeFilter = "all" | TuiMemoryScope;
+
 type ConfigField = keyof TuiManagementUpdate;
 
 interface ClickRegistration {
@@ -138,6 +149,17 @@ const EMPTY_PLUGIN_ACTION_STATE: PluginActionState = {
   status: "idle",
   message: ""
 };
+const EMPTY_MEMORY_ACTION_STATE: MemoryActionState = {
+  status: "idle",
+  message: ""
+};
+const MEMORY_SCOPE_FILTERS: ReadonlyArray<MemoryScopeFilter> = [
+  "all",
+  "project",
+  "global",
+  "session",
+  "role"
+];
 export const MIN_TUI_COLUMNS = 80;
 export const MIN_TUI_ROWS = 24;
 const DEFAULT_WORKBENCH_PANELS: TuiWorkbenchPanelState = {
@@ -152,7 +174,8 @@ const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
   { id: "config", label: "Config", short: "Config" },
   { id: "agents", label: "Agents", short: "Agents" },
   { id: "runs", label: "Runs", short: "Runs" },
-  { id: "plugins", label: "Plugins", short: "Plug" }
+  { id: "plugins", label: "Plugins", short: "Plug" },
+  { id: "memory", label: "Memory", short: "Mem" }
 ];
 
 const CONFIG_FIELDS: ReadonlyArray<{ key: ConfigField; label: string }> = [
@@ -252,6 +275,14 @@ export function ATeamApp({
   const [selectedPluginIndex, setSelectedPluginIndex] = useState(0);
   const [pluginActionState, setPluginActionState] = useState<PluginActionState>(
     EMPTY_PLUGIN_ACTION_STATE
+  );
+  const [selectedMemoryIndex, setSelectedMemoryIndex] = useState(0);
+  const [memoryScopeFilter, setMemoryScopeFilter] =
+    useState<MemoryScopeFilter>("all");
+  const [addingMemory, setAddingMemory] = useState(false);
+  const [memoryDraft, setMemoryDraft] = useState("");
+  const [memoryActionState, setMemoryActionState] = useState<MemoryActionState>(
+    EMPTY_MEMORY_ACTION_STATE
   );
   const [configDirty, setConfigDirty] = useState(false);
   const [editingModelField, setEditingModelField] = useState<
@@ -415,7 +446,36 @@ export function ATeamApp({
   );
 
   const openSession = useCallback(
-    (run: TuiRunSummary): void => {
+    async (run: TuiRunSummary): Promise<void> => {
+      if (managementController?.loadSession) {
+        try {
+          const detail = await managementController.loadSession(run.id);
+          if (detail) {
+            store.loadSession({
+              id: detail.session.id,
+              title: detail.session.title,
+              cwd: detail.session.cwd,
+              messages: detail.messages,
+              ...(detail.latestRun
+                ? {
+                    latestRun: {
+                      id: detail.latestRun.id,
+                      status: detail.latestRun.status as TuiState["runStatus"]
+                    }
+                  }
+                : {})
+            });
+            switchTab("chat");
+            return;
+          }
+        } catch (error: unknown) {
+          store.addSystemMessage(
+            `Failed to load session ${run.id}: ${errorMessage(error)}`
+          );
+          switchTab("chat");
+          return;
+        }
+      }
       const summary = run.summary?.trim();
       store.addSystemMessage(
         [
@@ -426,7 +486,43 @@ export function ATeamApp({
       );
       switchTab("chat");
     },
-    [store, switchTab]
+    [managementController, store, switchTab]
+  );
+
+  const createNewSession = useCallback(async (): Promise<void> => {
+    store.resetConversation();
+    if (managementController?.createSession) {
+      try {
+        const created = await managementController.createSession(displayCwd);
+        if (!mountedRef.current) return;
+        store.setSession(created.id, created.title);
+        void refreshManagement();
+      } catch {
+        // Fallback to lazy session creation on first message.
+      }
+    }
+    store.addSystemMessage("Started a new session.");
+    switchTab("chat");
+  }, [displayCwd, managementController, refreshManagement, store, switchTab]);
+
+  const deleteSessionFromBrowser = useCallback(
+    async (run: TuiRunSummary): Promise<void> => {
+      if (!managementController?.deleteSession) return;
+      try {
+        const next = await managementController.deleteSession(run.id);
+        if (!mountedRef.current) return;
+        setManagement(next);
+        if (store.getSnapshot().sessionId === run.id) {
+          store.resetConversation();
+        }
+      } catch (error: unknown) {
+        if (!mountedRef.current) return;
+        store.addSystemMessage(
+          `Delete session failed: ${errorMessage(error)}`
+        );
+      }
+    },
+    [managementController, store]
   );
 
   const updateComposer = useCallback(
@@ -460,8 +556,12 @@ export function ATeamApp({
           goal,
           state,
           store,
+          displayCwd,
           quit,
           switchTab,
+          togglePanel,
+          managementController,
+          setManagement,
           pluginRegistry
         );
         return;
@@ -473,9 +573,14 @@ export function ATeamApp({
         return;
       }
 
+      const activeSessionId = store.getSnapshot().sessionId ?? undefined;
       const controller = store.beginUserTurn(goal);
       void applyPluginGoalHooks(goal, displayCwd, pluginRegistry)
-        .then((preparedGoal) => runGoal(preparedGoal, controller.signal))
+        .then((preparedGoal) =>
+          activeSessionId !== undefined
+            ? runGoal(preparedGoal, controller.signal, activeSessionId)
+            : runGoal(preparedGoal, controller.signal)
+        )
         .then(async (result) => {
           if (pluginRegistry) {
             try {
@@ -496,12 +601,14 @@ export function ATeamApp({
     },
     [
       displayCwd,
+      managementController,
       pluginRegistry,
       quit,
       runGoal,
       state,
       store,
       switchTab,
+      togglePanel,
       updateComposer
     ]
   );
@@ -805,6 +912,111 @@ export function ATeamApp({
     }
   }, [managementController]);
 
+  const allMemories = useMemo(
+    () => management.memories ?? [],
+    [management.memories]
+  );
+  const filteredMemories = useMemo(
+    () =>
+      memoryScopeFilter === "all"
+        ? allMemories
+        : allMemories.filter((memory) => memory.scope === memoryScopeFilter),
+    [allMemories, memoryScopeFilter]
+  );
+  const clampedMemoryIndex =
+    filteredMemories.length === 0
+      ? 0
+      : Math.min(selectedMemoryIndex, filteredMemories.length - 1);
+
+  const cycleMemoryFilter = useCallback((): void => {
+    setMemoryScopeFilter((current) =>
+      cycleValue(MEMORY_SCOPE_FILTERS, current, 1)
+    );
+    setSelectedMemoryIndex(0);
+  }, []);
+
+  const saveNewMemory = useCallback(
+    async (rawContent: string): Promise<void> => {
+      const content = rawContent.trim();
+      setAddingMemory(false);
+      setMemoryDraft("");
+      if (content.length === 0) return;
+      if (!managementController?.addMemory) {
+        setMemoryActionState({
+          status: "error",
+          message: "Memory storage is not connected."
+        });
+        return;
+      }
+      const targetScope: TuiMemoryScope =
+        memoryScopeFilter === "all" ? "project" : memoryScopeFilter;
+      const scopeKey =
+        targetScope === "global"
+          ? ""
+          : targetScope === "session"
+            ? (store.getSnapshot().sessionId ?? displayCwd)
+            : targetScope === "role"
+              ? "coder"
+              : displayCwd;
+      setMemoryActionState({
+        status: "working",
+        message: "Saving memory…"
+      });
+      try {
+        const next = await managementController.addMemory({
+          scope: targetScope,
+          scopeKey,
+          kind: "fact",
+          content
+        });
+        if (!mountedRef.current) return;
+        setManagement(next);
+        setMemoryActionState({
+          status: "done",
+          message: `Saved ${targetScope} memory.`
+        });
+      } catch (error: unknown) {
+        if (!mountedRef.current) return;
+        setMemoryActionState({
+          status: "error",
+          message: `Save memory failed: ${errorMessage(error)}`
+        });
+      }
+    },
+    [displayCwd, managementController, memoryScopeFilter, store]
+  );
+
+  const deleteSelectedMemory = useCallback(async (): Promise<void> => {
+    const memory = filteredMemories[clampedMemoryIndex];
+    if (!memory) return;
+    if (!managementController?.deleteMemory) {
+      setMemoryActionState({
+        status: "error",
+        message: "Memory storage is not connected."
+      });
+      return;
+    }
+    setMemoryActionState({
+      status: "working",
+      message: `Deleting ${memory.id}…`
+    });
+    try {
+      const next = await managementController.deleteMemory(memory.id);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setMemoryActionState({
+        status: "done",
+        message: `Deleted memory ${memory.id}.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setMemoryActionState({
+        status: "error",
+        message: `Delete memory failed: ${errorMessage(error)}`
+      });
+    }
+  }, [clampedMemoryIndex, filteredMemories, managementController]);
+
   usePaste(
     (text) => {
       if (
@@ -904,6 +1116,28 @@ export function ATeamApp({
         store.cancelActiveRun();
       } else {
         quit();
+      }
+      return;
+    }
+
+    if (activeTab === "memory" && addingMemory) {
+      if (key.return) {
+        void saveNewMemory(memoryDraft);
+        return;
+      }
+      if (key.escape) {
+        setAddingMemory(false);
+        setMemoryDraft("");
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setMemoryDraft((current) =>
+          key.backspace ? current.slice(0, -1) : ""
+        );
+        return;
+      }
+      if (input.length > 0 && !key.ctrl && !key.meta) {
+        setMemoryDraft((current) => `${current}${input}`);
       }
       return;
     }
@@ -1018,6 +1252,36 @@ export function ATeamApp({
       return;
     }
 
+    if (activeTab === "memory") {
+      if (key.upArrow) {
+        setSelectedMemoryIndex((current) =>
+          wrapIndex(current - 1, Math.max(1, filteredMemories.length))
+        );
+        return;
+      }
+      if (key.downArrow) {
+        setSelectedMemoryIndex((current) =>
+          wrapIndex(current + 1, Math.max(1, filteredMemories.length))
+        );
+        return;
+      }
+      if (input === "n" && !key.ctrl && !key.meta) {
+        setAddingMemory(true);
+        setMemoryDraft("");
+        setMemoryActionState(EMPTY_MEMORY_ACTION_STATE);
+        return;
+      }
+      if (input === "d" && !key.ctrl && !key.meta) {
+        void deleteSelectedMemory();
+        return;
+      }
+      if (input === "f" && !key.ctrl && !key.meta) {
+        cycleMemoryFilter();
+        return;
+      }
+      return;
+    }
+
     if (activeTab === "config") {
       if (key.ctrl && input.toLowerCase() === "s") {
         void saveConfig();
@@ -1122,6 +1386,34 @@ export function ATeamApp({
   });
 
   const sessionRuns = useMemo<TuiRunSummary[]>(() => {
+    const persistedSessions = management.sessions;
+    if (persistedSessions && persistedSessions.length > 0) {
+      const mapped: TuiRunSummary[] = persistedSessions.map((session) => ({
+        id: session.id,
+        status: session.status,
+        goal: session.title,
+        createdAt: session.updatedAt,
+        ...(session.summary ? { summary: session.summary } : {}),
+        cwd: session.cwd
+      }));
+      if (state.sessionId && !mapped.some((item) => item.id === state.sessionId)) {
+        const currentGoal =
+          state.sessionTitle ??
+          [...state.transcript].reverse().find((entry) => entry.kind === "user")
+            ?.text ??
+          "(current session)";
+        return [
+          {
+            id: state.sessionId,
+            status: state.runStatus,
+            goal: currentGoal,
+            createdAt: new Date().toISOString()
+          },
+          ...mapped
+        ];
+      }
+      return mapped;
+    }
     if (!state.runId) return management.runs;
     const currentGoal =
       [...state.transcript].reverse().find((entry) => entry.kind === "user")
@@ -1139,8 +1431,11 @@ export function ATeamApp({
     return [current, ...existing];
   }, [
     management.runs,
+    management.sessions,
     state.runId,
     state.runStatus,
+    state.sessionId,
+    state.sessionTitle,
     state.transcript
   ]);
 
@@ -1224,15 +1519,22 @@ export function ATeamApp({
           >
             <SessionBrowser
               runs={sessionRuns}
-              activeRunId={state.runId}
+              activeRunId={state.sessionId ?? state.runId}
               focused={focusArea === "sessions" && state.permissionModal === null}
               height={workbenchHeight}
               width={leftPanelWidth}
-              onOpenRun={openSession}
+              onOpenRun={(run) => void openSession(run)}
               onFocus={() => focusPanel("sessions")}
               onClose={() => closePanel("sessions")}
               onBlur={blurPanel}
               onRefresh={() => void refreshManagement()}
+              onNewSession={() => void createNewSession()}
+              {...(managementController?.deleteSession
+                ? {
+                    onDeleteSession: (run: TuiRunSummary) =>
+                      void deleteSessionFromBrowser(run)
+                  }
+                : {})}
             />
           </DockErrorBoundary>
         ) : null}
@@ -1308,6 +1610,25 @@ export function ATeamApp({
               registerClick={registerClick}
               onToggleSelected={() => void toggleSelectedPlugin()}
               onReload={() => void reloadAllPlugins()}
+            />
+          ) : null}
+          {activeTab === "memory" ? (
+            <MemoryPage
+              memories={filteredMemories}
+              totalCount={allMemories.length}
+              scopeFilter={memoryScopeFilter}
+              selectedIndex={clampedMemoryIndex}
+              adding={addingMemory}
+              draft={memoryDraft}
+              actionState={memoryActionState}
+              registerClick={registerClick}
+              onAdd={() => {
+                setAddingMemory(true);
+                setMemoryDraft("");
+                setMemoryActionState(EMPTY_MEMORY_ACTION_STATE);
+              }}
+              onDeleteSelected={() => void deleteSelectedMemory()}
+              onCycleFilter={cycleMemoryFilter}
             />
           ) : null}
         </Box>
@@ -2218,6 +2539,160 @@ function PluginRow({
   );
 }
 
+function MemoryPage({
+  memories,
+  totalCount,
+  scopeFilter,
+  selectedIndex,
+  adding,
+  draft,
+  actionState,
+  registerClick,
+  onAdd,
+  onDeleteSelected,
+  onCycleFilter
+}: {
+  memories: readonly TuiMemoryRecord[];
+  totalCount: number;
+  scopeFilter: MemoryScopeFilter;
+  selectedIndex: number;
+  adding: boolean;
+  draft: string;
+  actionState: MemoryActionState;
+  registerClick: RegisterClick;
+  onAdd: () => void;
+  onDeleteSelected: () => void;
+  onCycleFilter: () => void;
+}): React.JSX.Element {
+  return (
+    <Box
+      marginTop={1}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor="gray"
+      paddingX={1}
+    >
+      <Box justifyContent="space-between">
+        <Text bold color="cyan">
+          Agent memory
+        </Text>
+        <Text dimColor>
+          filter: {scopeFilter} · {memories.length}/{totalCount} entries
+        </Text>
+      </Box>
+
+      {adding ? (
+        <Box marginTop={1} flexDirection="column">
+          <Text color="cyan" bold>
+            New {scopeFilter === "all" ? "project" : scopeFilter} memory (Enter save · Esc cancel):
+          </Text>
+          <Text>
+            {"› "}
+            {draft}█
+          </Text>
+        </Box>
+      ) : null}
+
+      {memories.length === 0 ? (
+        <Text dimColor>
+          No memories stored{scopeFilter === "all" ? "" : ` in scope "${scopeFilter}"`}. Press n or use /remember in Chat.
+        </Text>
+      ) : (
+        memories.slice(0, 12).map((memory, index) => (
+          <MemoryRow
+            key={memory.id}
+            memory={memory}
+            selected={index === selectedIndex}
+          />
+        ))
+      )}
+
+      <Box marginTop={1}>
+        <Clickable
+          id="memory-add"
+          registerClick={registerClick}
+          onClick={onAdd}
+        >
+          <Text color="black" backgroundColor="cyan" bold>
+            {" Add memory "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="memory-delete"
+          registerClick={registerClick}
+          onClick={onDeleteSelected}
+        >
+          <Text color="black" backgroundColor="red" bold>
+            {" Delete selected "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="memory-filter"
+          registerClick={registerClick}
+          onClick={onCycleFilter}
+        >
+          <Text color="black" backgroundColor="yellow" bold>
+            {` Filter: ${scopeFilter} `}
+          </Text>
+        </Clickable>
+      </Box>
+
+      <Text
+        color={
+          actionState.status === "error"
+            ? "red"
+            : actionState.status === "done"
+              ? "green"
+              : actionState.status === "working"
+                ? "yellow"
+                : "gray"
+        }
+      >
+        {actionState.message ||
+          "↑/↓ select · n add · d delete · f filter scope · Ctrl+R refresh"}
+      </Text>
+      <Text dimColor>
+        scopes: project · global · session · role · Chat: /remember &lt;note&gt;
+      </Text>
+    </Box>
+  );
+}
+
+function MemoryRow({
+  memory,
+  selected
+}: {
+  memory: TuiMemoryRecord;
+  selected: boolean;
+}): React.JSX.Element {
+  return (
+    <Box
+      width="100%"
+      justifyContent="space-between"
+      {...(selected ? { backgroundColor: "blue" as const } : {})}
+    >
+      <Text
+        wrap="truncate-end"
+        {...(selected ? { color: "black" as const } : {})}
+      >
+        {selected ? "› " : "  "}
+        <Text color={selected ? "black" : "cyan"} bold>
+          [{memory.scope}/{memory.kind}]
+        </Text>{" "}
+        {memory.content}
+      </Text>
+      <Box flexShrink={0}>
+        <Text dimColor={!selected} {...(selected ? { color: "black" as const } : {})}>
+          {" "}
+          {memory.id.slice(0, 12)}
+        </Text>
+      </Box>
+    </Box>
+  );
+}
+
 function Footer({
   activeTab,
   state,
@@ -2261,7 +2736,9 @@ function Footer({
           ? "↑/↓ select · i install · u update · I install all · Ctrl+B/E/T docks · q quit"
           : activeTab === "plugins"
             ? "↑/↓ select · Enter/e toggle · r reload · Ctrl+B/E/T docks · q quit"
-            : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
+            : activeTab === "memory"
+              ? "↑/↓ select · n add · d delete · f filter · Ctrl+B/E/T docks · q quit"
+              : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
     }
   }
 
@@ -2741,8 +3218,12 @@ async function executeSlashCommand(
   commandLine: string,
   state: TuiState,
   store: TuiStore,
+  cwd: string,
   quit: () => void,
   switchTab: (tab: TuiTab) => void,
+  togglePanel: (panel: TuiWorkbenchPanel) => void,
+  managementController?: TuiManagementController,
+  onManagementUpdate?: (snapshot: TuiManagementSnapshot) => void,
   pluginRegistry?: PluginRegistry
 ): Promise<void> {
   const [command = "", ...args] = commandLine.trim().split(/\s+/);
@@ -2750,6 +3231,9 @@ async function executeSlashCommand(
     case "/new":
       store.resetConversation();
       store.addSystemMessage("Started a new conversation.");
+      return;
+    case "/sessions":
+      togglePanel("sessions");
       return;
     case "/status":
       store.addSystemMessage(statusText(state));
@@ -2779,6 +3263,56 @@ async function executeSlashCommand(
         switchTab("plugins");
       }
       return;
+    case "/memory":
+    case "/memories":
+      switchTab("memory");
+      return;
+    case "/remember": {
+      if (!managementController?.addMemory) {
+        store.addSystemMessage("Memory storage is not connected.");
+        return;
+      }
+      const parsed = parseRememberArgs(args, cwd, state.sessionId);
+      if (parsed.content.length === 0) {
+        store.addSystemMessage(
+          "Usage: /remember [--global|--session] [--pref|--decision|--lesson] <memory text>"
+        );
+        return;
+      }
+      try {
+        const next = await managementController.addMemory(parsed);
+        onManagementUpdate?.(next);
+        store.addSystemMessage(
+          `Remembered [${parsed.scope}/${parsed.kind}]: ${parsed.content}`
+        );
+      } catch (error: unknown) {
+        store.addSystemMessage(
+          `Failed to save memory: ${errorMessage(error)}`
+        );
+      }
+      return;
+    }
+    case "/forget": {
+      const targetId = args[0]?.trim();
+      if (!targetId) {
+        store.addSystemMessage("Usage: /forget <memory-id>");
+        return;
+      }
+      if (!managementController?.deleteMemory) {
+        store.addSystemMessage("Memory storage is not connected.");
+        return;
+      }
+      try {
+        const next = await managementController.deleteMemory(targetId);
+        onManagementUpdate?.(next);
+        store.addSystemMessage(`Forgot memory ${targetId}.`);
+      } catch (error: unknown) {
+        store.addSystemMessage(
+          `Failed to delete memory: ${errorMessage(error)}`
+        );
+      }
+      return;
+    }
     case "/help":
       store.addSystemMessage(helpText(pluginRegistry));
       return;
@@ -2887,11 +3421,11 @@ function workersText(state: TuiState): string {
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /help, /quit",
+    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
-    "Navigate: /dashboard, /chat, /config, /agents, /runs, /plugins",
+    "Navigate: /dashboard, /chat, /config, /agents, /runs, /plugins, /memory",
     "Tabs: [ / ] switch tabs.",
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
@@ -3016,6 +3550,8 @@ function fallbackManagementSnapshot(
     maxConcurrency: 4,
     agents: [],
     runs: [],
+    sessions: [],
+    memories: [],
     pluginRoot: "~/.ateam/plugins",
     plugins: []
   };
@@ -3161,4 +3697,51 @@ export function parseMouseClicks(input: string): MouseClick[] {
     }
   }
   return clicks;
+}
+
+function parseRememberArgs(
+  args: readonly string[],
+  cwd: string,
+  sessionId: string | null
+): {
+  scope: TuiMemoryScope;
+  scopeKey: string;
+  kind: TuiMemoryKind;
+  content: string;
+} {
+  let scope: TuiMemoryScope = "project";
+  let kind: TuiMemoryKind = "fact";
+  const words: string[] = [];
+
+  for (const arg of args) {
+    if (arg === "--global") {
+      scope = "global";
+    } else if (arg === "--session") {
+      scope = "session";
+    } else if (arg === "--project") {
+      scope = "project";
+    } else if (arg === "--pref" || arg === "--preference") {
+      kind = "preference";
+    } else if (arg === "--decision") {
+      kind = "decision";
+    } else if (arg === "--lesson") {
+      kind = "lesson";
+    } else {
+      words.push(arg);
+    }
+  }
+
+  const scopeKey =
+    scope === "global"
+      ? ""
+      : scope === "session"
+        ? (sessionId ?? cwd)
+        : cwd;
+
+  return {
+    scope,
+    scopeKey,
+    kind,
+    content: words.join(" ").trim()
+  };
 }

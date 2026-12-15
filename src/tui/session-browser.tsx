@@ -20,6 +20,8 @@ export interface SessionBrowserProps {
   onClose: () => void;
   onRefresh?: () => void;
   onBlur?: () => void;
+  onNewSession?: () => void;
+  onDeleteSession?: (run: TuiRunSummary) => void;
 }
 
 export interface RunStatusPresentation {
@@ -107,7 +109,9 @@ export function SessionBrowser({
   onFocus,
   onClose,
   onRefresh,
-  onBlur
+  onBlur,
+  onNewSession,
+  onDeleteSession
 }: SessionBrowserProps): React.JSX.Element {
   const { stdin } = useStdin();
   const panelRef = useRef<unknown>(null);
@@ -181,6 +185,15 @@ export function SessionBrowser({
       if (key.ctrl || key.meta) return;
 
       const command = input.toLowerCase();
+      if (command === "n" && onNewSession) {
+        onNewSession();
+        return;
+      }
+      if (command === "d" && onDeleteSession) {
+        const selectedRun = runs[selectedIndex];
+        if (selectedRun) onDeleteSession(selectedRun);
+        return;
+      }
       if (command === "r") {
         onRefresh?.();
         return;
@@ -208,6 +221,8 @@ export function SessionBrowser({
   const controls = [
     "↑/↓",
     "Enter",
+    ...(onNewSession ? ["n new"] : []),
+    ...(onDeleteSession ? ["d del"] : []),
     ...(onRefresh ? ["r"] : []),
     "c",
     ...(onBlur ? ["Esc"] : [])

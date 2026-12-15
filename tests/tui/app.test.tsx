@@ -509,6 +509,9 @@ describe("ATeam TUI management workbench", () => {
     await waitFor(() => expect(frame(app)).toContain("Plugin management"));
 
     await moveTab(app, "next");
+    await waitFor(() => expect(frame(app)).toContain("Agent memory"));
+
+    await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Team health"));
 
     await moveTab(app, "next");
@@ -1169,8 +1172,8 @@ describe("ATeam TUI management workbench", () => {
     );
 
     await waitFor(() => expect(frame(app)).toContain("Team health"));
-    // Open Plugins tab via [ from Dashboard (wraps to last tab: Plugins)
-    app.stdin.write("[");
+    // Open Plugins tab via two [ steps from Dashboard (wraps: Memory -> Plugins)
+    await moveTab(app, "previous", 2);
     await waitFor(() => {
       const output = frame(app);
       expect(output).toContain("Plugin management");
@@ -1203,12 +1206,136 @@ describe("ATeam TUI management workbench", () => {
       expect(frame(app)).toContain("Plugins reloaded.");
     });
 
-    // Switch via /plugins slash command from Chat.
-    await moveTab(app, "next", 2);
+    // Switch via /plugins slash command from Chat (Plugins -> Memory -> Dashboard -> Chat).
+    await moveTab(app, "next", 3);
     await waitFor(() => expect(frame(app)).toContain("Conversation"));
     app.stdin.write("/plugins");
     app.stdin.write("\r");
     await waitFor(() => expect(frame(app)).toContain("Plugin management"));
+  });
+
+  it("manages agent memories in Memory tab and via /remember, and restores full sessions", async () => {
+    let memoriesState = [
+      {
+        id: "mem-existing",
+        scope: "project" as const,
+        scopeKey: "/work/ateam",
+        kind: "preference" as const,
+        content: "Use pnpm check",
+        tags: [],
+        confidence: 0.9,
+        updatedAt: "2026-12-15T00:00:00.000Z"
+      }
+    ];
+    const base = managementSnapshot({
+      sessions: [
+        {
+          id: "session-99",
+          title: "Auth refactor",
+          cwd: "/work/ateam",
+          status: "completed",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+          messageCount: 2
+        }
+      ],
+      memories: memoriesState
+    });
+    const { controller } = createManagementController(base);
+    controller.addMemory = vi.fn(async (input) => {
+      memoriesState = [
+        {
+          id: `mem-${memoriesState.length + 1}`,
+          scope: input.scope,
+          scopeKey: input.scopeKey ?? "/work/ateam",
+          kind: input.kind,
+          content: input.content,
+          tags: input.tags ?? [],
+          confidence: 0.8,
+          updatedAt: "2026-12-15T00:01:00.000Z"
+        },
+        ...memoriesState
+      ];
+      return { ...base, memories: memoriesState };
+    });
+    controller.deleteMemory = vi.fn(async (id) => {
+      memoriesState = memoriesState.filter((m) => m.id !== id);
+      return { ...base, memories: memoriesState };
+    });
+    controller.loadSession = vi.fn(async (id) => ({
+      session: base.sessions![0]!,
+      messages: [
+        {
+          id: "m1",
+          kind: "user" as const,
+          content: `Restored prompt from ${id}`,
+          createdAt: "2026-12-15T00:00:00.000Z"
+        },
+        {
+          id: "m2",
+          kind: "planner" as const,
+          content: "Restored planner reply",
+          createdAt: "2026-12-15T00:00:01.000Z"
+        }
+      ]
+    }));
+
+    const onExit = vi.fn();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 100, rows: 30 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+        onExit={onExit}
+      />
+    );
+
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    // Open Memory tab (Dashboard -> [ wraps to Memory)
+    app.stdin.write("[");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Agent memory");
+      expect(output).toContain("Use pnpm check");
+    });
+
+    // Press 'n' to add a memory containing 'q' (must not quit!)
+    app.stdin.write("n");
+    await waitFor(() => expect(frame(app)).toContain("New project memory"));
+    app.stdin.write("use quick vitest runs");
+    await waitFor(() => expect(frame(app)).toContain("use quick vitest runs"));
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(controller.addMemory).toHaveBeenCalledWith(
+        expect.objectContaining({ content: "use quick vitest runs" })
+      );
+      expect(frame(app)).toContain("Saved project memory.");
+    });
+    expect(onExit).not.toHaveBeenCalled();
+
+    // Delete selected memory with 'd'
+    app.stdin.write("d");
+    await waitFor(() => expect(controller.deleteMemory).toHaveBeenCalledTimes(1));
+
+    // Open Sessions dock with Ctrl+B and press Enter to restore full session transcript
+    app.stdin.write("\u0002");
+    await waitFor(() => expect(frame(app)).toContain("Auth refactor"));
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(controller.loadSession).toHaveBeenCalledWith("session-99");
+      expect(frame(app)).toContain("Restored prompt from session-99");
+      expect(frame(app)).toContain("Restored planner reply");
+    });
+    expect(store.getSnapshot().sessionId).toBe("session-99");
+
+    // Use /remember in Chat
+    app.stdin.write("/remember --pref always keep PRs small");
+    app.stdin.write("\r");
+    await waitFor(() =>
+      expect(frame(app)).toContain("Remembered [project/preference]: always keep PRs small")
+    );
   });
 
 });

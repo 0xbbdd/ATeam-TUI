@@ -60,6 +60,8 @@ export interface TuiState {
   transcript: TranscriptEntry[];
   runStatus: RunStatus;
   runId: string | null;
+  sessionId: string | null;
+  sessionTitle: string | null;
   tasks: TuiTask[];
   workers: TuiWorker[];
   busy: boolean;
@@ -79,6 +81,23 @@ export interface CreateTuiStoreOptions {
   now?: () => Date;
 }
 
+export interface LoadTuiSessionInput {
+  id: string;
+  title: string;
+  cwd?: string;
+  messages: ReadonlyArray<{
+    id: string;
+    kind: TranscriptKind;
+    content: string;
+    createdAt: string;
+    taskId?: string | null;
+  }>;
+  latestRun?: {
+    id: string;
+    status: RunStatus;
+  } | null;
+}
+
 export interface TuiStore {
   readonly events: EventSink;
   readonly permissionHandler: AcpPermissionHandler;
@@ -92,6 +111,8 @@ export interface TuiStore {
   failRun(error: unknown): void;
   cancelActiveRun(reason?: string): void;
   resetConversation(): void;
+  setSession(sessionId: string | null, title?: string | null): void;
+  loadSession(session: LoadTuiSessionInput): void;
   addSystemMessage(text: string): void;
   requestPermission(
     request: AcpPermissionRequest
@@ -149,6 +170,8 @@ export class InkTuiStore implements TuiStore {
       transcript: [],
       runStatus: "idle",
       runId: null,
+      sessionId: null,
+      sessionTitle: null,
       tasks: [],
       workers: [],
       busy: false,
@@ -226,11 +249,56 @@ export class InkTuiStore implements TuiStore {
       transcript: [],
       runStatus: "idle",
       runId: null,
+      sessionId: null,
+      sessionTitle: null,
       tasks: [],
       workers: [],
       busy: false,
       activeAbortController: null,
       permissionModal: null
+    };
+    this.#notify();
+  }
+
+  setSession(sessionId: string | null, title?: string | null): void {
+    this.#state = {
+      ...this.#state,
+      sessionId,
+      sessionTitle:
+        title !== undefined ? title : sessionId === null ? null : this.#state.sessionTitle
+    };
+    this.#notify();
+  }
+
+  loadSession(session: LoadTuiSessionInput): void {
+    const controller = this.#state.activeAbortController;
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new Error("Switched session"));
+    }
+    this.#cancelAllPermissions();
+    this.#finalizedRuns.clear();
+    const transcript: TranscriptEntry[] = this.#limitTranscript(
+      session.messages.map((message) => ({
+        id: message.id,
+        kind: message.kind,
+        text: message.content,
+        createdAt: message.createdAt,
+        ...(message.taskId ? { taskId: message.taskId } : {})
+      }))
+    );
+    this.#state = {
+      ...this.#state,
+      transcript,
+      runStatus: session.latestRun?.status ?? "idle",
+      runId: session.latestRun?.id ?? null,
+      sessionId: session.id,
+      sessionTitle: session.title,
+      tasks: [],
+      workers: [],
+      busy: false,
+      activeAbortController: null,
+      permissionModal: null,
+      ...(session.cwd ? { cwd: session.cwd } : {})
     };
     this.#notify();
   }

@@ -22,14 +22,20 @@ import {
   writeGlobalConfig
 } from "../config/index.js";
 import type { AgentBinding, TeamConfig } from "../config/schema.js";
+import { MemoryManager } from "../memory/manager.js";
+import { SessionManager } from "../session/manager.js";
 import { SqliteRunStore } from "../storage/store.js";
 import type {
   TuiAgentStatus,
   TuiManagementController,
   TuiManagementSnapshot,
   TuiManagementUpdate,
+  TuiMemoryInput,
+  TuiMemoryRecord,
   TuiPermissionPolicy,
-  TuiPluginStatus
+  TuiPluginStatus,
+  TuiSessionDetail,
+  TuiSessionSummary
 } from "../tui/index.js";
 
 export interface ManagementControllerOptions {
@@ -130,6 +136,8 @@ export function createManagementController(
     });
     const store = new SqliteRunStore(databasePath);
     let runs;
+    let sessions: TuiSessionSummary[];
+    let memories: TuiMemoryRecord[];
     try {
       runs = store
         .listRuns()
@@ -143,6 +151,35 @@ export function createManagementController(
           ...(run.summary === null ? {} : { summary: run.summary }),
           cwd: run.cwd
         }));
+      const sessionManager = new SessionManager(store);
+      sessions = sessionManager.listSessions({ limit: 30 }).map((session) => {
+        const sessionRuns = store.listRunsBySession(session.id);
+        const latestRun = sessionRuns.at(-1);
+        const messages = store.listSessionMessages(session.id);
+        return {
+          id: session.id,
+          title: session.title,
+          cwd: session.cwd,
+          status: latestRun?.status ?? "idle",
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+          ...(session.summary === null ? {} : { summary: session.summary }),
+          messageCount: messages.length
+        };
+      });
+      const memoryManager = new MemoryManager(store);
+      memories = memoryManager.list({ limit: 60 }).map((memory) => ({
+        id: memory.id,
+        scope: memory.scope,
+        scopeKey: memory.scopeKey,
+        kind: memory.kind,
+        memoryKey: memory.memoryKey,
+        content: memory.content,
+        tags: memory.tags,
+        confidence: memory.confidence,
+        updatedAt: memory.updatedAt,
+        lastUsedAt: memory.lastUsedAt
+      }));
     } finally {
       store.close();
     }
@@ -159,6 +196,8 @@ export function createManagementController(
       maxConcurrency: config.orchestration.maxConcurrency,
       agents,
       runs,
+      sessions,
+      memories,
       pluginRoot: pluginInfo.pluginRoot,
       plugins: pluginInfo.plugins
     };
@@ -282,6 +321,98 @@ export function createManagementController(
     async reloadPlugins(): Promise<TuiManagementSnapshot> {
       if (options.pluginHost) {
         await options.pluginHost.reload();
+      }
+      return refresh();
+    },
+    async createSession(
+      cwd: string,
+      title?: string
+    ): Promise<TuiSessionSummary> {
+      const store = new SqliteRunStore(databasePath);
+      try {
+        const manager = new SessionManager(store);
+        const created = manager.createSession(cwd, title);
+        return {
+          id: created.id,
+          title: created.title,
+          cwd: created.cwd,
+          status: "idle",
+          createdAt: created.createdAt,
+          updatedAt: created.updatedAt,
+          ...(created.summary === null ? {} : { summary: created.summary }),
+          messageCount: 0
+        };
+      } finally {
+        store.close();
+      }
+    },
+    async loadSession(sessionId: string): Promise<TuiSessionDetail | null> {
+      const store = new SqliteRunStore(databasePath);
+      try {
+        const manager = new SessionManager(store);
+        const detail = manager.getSessionDetail(sessionId);
+        if (!detail) return null;
+        const latest = detail.runs.at(-1);
+        return {
+          session: {
+            id: detail.session.id,
+            title: detail.session.title,
+            cwd: detail.session.cwd,
+            status: latest?.status ?? "idle",
+            createdAt: detail.session.createdAt,
+            updatedAt: detail.session.updatedAt,
+            ...(detail.session.summary === null
+              ? {}
+              : { summary: detail.session.summary }),
+            messageCount: detail.messages.length
+          },
+          messages: detail.messages.map((message) => ({
+            id: message.id,
+            kind: message.kind,
+            content: message.content,
+            createdAt: message.createdAt,
+            taskId: message.taskId
+          })),
+          ...(latest ? { latestRun: { id: latest.id, status: latest.status } } : {})
+        };
+      } finally {
+        store.close();
+      }
+    },
+    async deleteSession(sessionId: string): Promise<TuiManagementSnapshot> {
+      const store = new SqliteRunStore(databasePath);
+      try {
+        const manager = new SessionManager(store);
+        manager.deleteSession(sessionId);
+      } finally {
+        store.close();
+      }
+      return refresh();
+    },
+    async addMemory(input: TuiMemoryInput): Promise<TuiManagementSnapshot> {
+      const store = new SqliteRunStore(databasePath);
+      try {
+        const manager = new MemoryManager(store);
+        manager.remember({
+          scope: input.scope,
+          ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+          kind: input.kind,
+          ...(input.memoryKey === undefined ? {} : { memoryKey: input.memoryKey }),
+          content: input.content,
+          ...(input.tags === undefined ? {} : { tags: input.tags })
+        });
+      } finally {
+        store.close();
+      }
+      return refresh();
+    },
+    async deleteMemory(id: string): Promise<TuiManagementSnapshot> {
+      const store = new SqliteRunStore(databasePath);
+      try {
+        const manager = new MemoryManager(store);
+        manager.delete(id);
+      } finally {
+        store.close();
       }
       return refresh();
     }

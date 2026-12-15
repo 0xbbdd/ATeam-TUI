@@ -4,7 +4,8 @@ export type TuiTab =
   | "config"
   | "agents"
   | "runs"
-  | "plugins";
+  | "plugins"
+  | "memory";
 
 export type TuiPermissionPolicy = "ask" | "allow" | "deny" | "safe";
 
@@ -31,6 +32,59 @@ export interface TuiRunSummary {
   cwd?: string;
 }
 
+export interface TuiSessionSummary {
+  id: string;
+  title: string;
+  cwd: string;
+  status: string;
+  updatedAt: string;
+  createdAt: string;
+  summary?: string;
+  messageCount: number;
+}
+
+export interface TuiSessionMessage {
+  id: string;
+  kind: "user" | "planner" | "worker" | "system" | "error";
+  content: string;
+  createdAt: string;
+  taskId?: string | null;
+}
+
+export interface TuiSessionDetail {
+  session: TuiSessionSummary;
+  messages: TuiSessionMessage[];
+  latestRun?: {
+    id: string;
+    status: string;
+  };
+}
+
+export type TuiMemoryScope = "global" | "project" | "session" | "role";
+export type TuiMemoryKind = "fact" | "preference" | "decision" | "lesson";
+
+export interface TuiMemoryRecord {
+  id: string;
+  scope: TuiMemoryScope;
+  scopeKey: string;
+  kind: TuiMemoryKind;
+  memoryKey?: string | null;
+  content: string;
+  tags: string[];
+  confidence: number;
+  updatedAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface TuiMemoryInput {
+  scope: TuiMemoryScope;
+  scopeKey?: string;
+  kind: TuiMemoryKind;
+  memoryKey?: string;
+  content: string;
+  tags?: string[];
+}
+
 export interface TuiPluginStatus {
   id: string;
   version: string | null;
@@ -52,6 +106,8 @@ export interface TuiManagementSnapshot {
   maxConcurrency: number;
   agents: TuiAgentStatus[];
   runs: TuiRunSummary[];
+  sessions?: TuiSessionSummary[];
+  memories?: TuiMemoryRecord[];
   pluginRoot?: string;
   plugins?: TuiPluginStatus[];
 }
@@ -79,4 +135,9 @@ export interface TuiManagementController {
   installAll(): Promise<TuiManagementSnapshot>;
   setPluginEnabled?(id: string, enabled: boolean): Promise<TuiManagementSnapshot>;
   reloadPlugins?(): Promise<TuiManagementSnapshot>;
+  createSession?(cwd: string, title?: string): Promise<TuiSessionSummary>;
+  loadSession?(sessionId: string): Promise<TuiSessionDetail | null>;
+  deleteSession?(sessionId: string): Promise<TuiManagementSnapshot>;
+  addMemory?(input: TuiMemoryInput): Promise<TuiManagementSnapshot>;
+  deleteMemory?(id: string): Promise<TuiManagementSnapshot>;
 }

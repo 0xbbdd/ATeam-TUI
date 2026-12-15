@@ -117,7 +117,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       const fileController = createFileController(cwd);
       const terminalController = new TuiTerminalController({ cwd });
 
-      const runGoal = async (goal: string, signal: AbortSignal) => {
+      const runGoal = async (
+        goal: string,
+        signal: AbortSignal,
+        sessionId?: string
+      ) => {
         const config = readGlobalConfig(configPath);
         const permissionHandler = async (
           request: Parameters<ReturnType<typeof createPermissionHandler>>[0]
@@ -142,7 +146,16 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           pluginRegistry
         });
         try {
-          return await runtime.orchestrator.run(goal, cwd, { signal });
+          const activeSession = runtime.sessions.ensureSession(
+            sessionId ?? store.getSnapshot().sessionId ?? undefined,
+            cwd,
+            goal
+          );
+          store.setSession(activeSession.id, activeSession.title);
+          return await runtime.orchestrator.run(goal, cwd, {
+            signal,
+            sessionId: activeSession.id
+          });
         } finally {
           await runtime.close();
         }
