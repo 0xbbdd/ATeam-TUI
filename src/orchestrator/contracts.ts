@@ -1,18 +1,31 @@
 import type { EventSink, OrchestratorEvent } from "../protocol/events.js";
 import type {
+  AgentRole,
   ReviewResult,
   TaskResult,
   TaskSpec,
   TeamPlan
 } from "../protocol/team.js";
+import type { MemoryManager } from "../memory/manager.js";
+import type { SessionManager } from "../session/manager.js";
+import type { StoredMemory, StoredSessionMessage } from "../storage/store.js";
 
 export interface RunContext {
   runId: string;
+  sessionId?: string;
   goal: string;
   cwd: string;
   signal: AbortSignal;
   emit(event: OrchestratorEvent): Promise<void>;
   now(): Date;
+  conversationSummary?: string;
+  recentMessages?: readonly StoredSessionMessage[];
+  dependencyResults?: Readonly<Record<string, TaskResult>>;
+  memories?: readonly StoredMemory[];
+  recallMemories?: (
+    query: string,
+    role?: AgentRole
+  ) => Promise<readonly StoredMemory[]>;
 }
 
 export interface Planner {
@@ -54,7 +67,12 @@ export interface Reviewer {
 }
 
 export interface RunStore {
-  createRun(runId: string, goal: string, cwd: string): Promise<void>;
+  createRun(
+    runId: string,
+    goal: string,
+    cwd: string,
+    sessionId?: string
+  ): Promise<void>;
   updateRun(runId: string, status: string, summary?: string): Promise<void>;
   savePlan(runId: string, plan: TeamPlan): Promise<void>;
   updateTask(runId: string, taskId: string, status: string): Promise<void>;
@@ -68,6 +86,8 @@ export interface OrchestratorOptions {
   reviewer?: Reviewer;
   events: EventSink;
   store?: RunStore;
+  sessions?: SessionManager;
+  memories?: MemoryManager;
   maxConcurrency?: number;
   maxRetries?: number;
   now?: () => Date;
@@ -75,6 +95,7 @@ export interface OrchestratorOptions {
 
 export interface RunResult {
   runId: string;
+  sessionId?: string;
   status: "completed" | "failed" | "cancelled";
   summary: string;
   plan: TeamPlan;

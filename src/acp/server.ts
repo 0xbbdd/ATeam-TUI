@@ -9,6 +9,7 @@ import { createAcpV2App } from "./v2-server.js";
 
 export interface AcpRunInput {
   runId: string;
+  sessionId?: string;
   goal: string;
   cwd: string;
   signal: AbortSignal;
@@ -147,6 +148,7 @@ export class ATeamAcpAgent {
 
       const result = await this.#service.runGoal({
         runId,
+        sessionId: session.sessionId,
         goal: promptText(params.prompt),
         cwd: session.cwd,
         signal: runSignal,

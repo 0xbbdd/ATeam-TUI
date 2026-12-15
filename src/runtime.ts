@@ -29,6 +29,8 @@ import {
   type ToolContribution,
   type ToolExecutionContext
 } from "./plugins/index.js";
+import { MemoryManager } from "./memory/manager.js";
+import { SessionManager } from "./session/manager.js";
 import { SqliteRunStore } from "./storage/store.js";
 import { WorkspaceManager } from "./workspace/manager.js";
 
@@ -46,6 +48,8 @@ export interface RuntimeOptions {
 export interface ATeamRuntime {
   orchestrator: Orchestrator;
   store: SqliteRunStore;
+  sessions: SessionManager;
+  memories: MemoryManager;
   workspaces: WorkspaceManager;
   harnesses: readonly HarnessDescriptor[];
   pluginTools: readonly ToolContribution[];
@@ -150,12 +154,19 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   const databasePath =
     options.databasePath ?? join(cwd, ".ateam", "state.sqlite");
   const store = new SqliteRunStore(databasePath);
+  const sessions = new SessionManager(store);
+  const memories = new MemoryManager(
+    store,
+    options.pluginRegistry ? { pluginRegistry: options.pluginRegistry } : {}
+  );
 
   const orchestratorOptions: ConstructorParameters<typeof Orchestrator>[0] = {
     planner: new HarnessPlanner(agentOptions),
     executor: workspaceExecutor,
     events: options.events,
     store,
+    sessions,
+    memories,
     maxConcurrency: options.config.orchestration.maxConcurrency,
     maxRetries: options.config.orchestration.maxRetries
   };
@@ -171,6 +182,8 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   return {
     orchestrator,
     store,
+    sessions,
+    memories,
     workspaces,
     harnesses,
     pluginTools,

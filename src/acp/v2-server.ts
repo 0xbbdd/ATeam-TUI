@@ -10,6 +10,7 @@ import type {
   AcpRunService
 } from "./server.js";
 import type { AcpPermissionBroker } from "./permission-broker.js";
+import type { SqliteRunStore } from "../storage/store.js";
 import type {
   AcpPermissionRequest,
   PermissionDecision
@@ -51,17 +52,20 @@ export class ATeamAcpV2Agent {
   readonly #service: AcpRunService;
   readonly #allowedRoot: string | undefined;
   readonly #permissions: AcpPermissionBroker | undefined;
+  readonly #store: SqliteRunStore | undefined;
   readonly #sessions = new Map<string, SessionState>();
   #activeRunSessionId: string | undefined;
 
   constructor(
     service: AcpRunService,
     allowedRoot?: string,
-    permissions?: AcpPermissionBroker
+    permissions?: AcpPermissionBroker,
+    store?: SqliteRunStore
   ) {
     this.#service = service;
     this.#allowedRoot = allowedRoot === undefined ? undefined : resolve(allowedRoot);
     this.#permissions = permissions;
+    this.#store = store;
   }
 
   initialize(_params: acp.InitializeRequest): acp.InitializeResponse {
@@ -81,6 +85,12 @@ export class ATeamAcpV2Agent {
   newSession(params: acp.NewSessionRequest): acp.NewSessionResponse {
     const cwd = this.#validateCwd(params.cwd);
     const sessionId = `ateam-v2-${randomUUID()}`;
+    const updatedAt = new Date().toISOString();
+    this.#store?.createSession({
+      id: sessionId,
+      title: "ACP session",
+      cwd
+    });
     this.#sessions.set(sessionId, {
       sessionId,
       cwd,
@@ -88,7 +98,7 @@ export class ATeamAcpV2Agent {
       open: true,
       state: "idle",
       lastStopReason: undefined,
-      updatedAt: new Date().toISOString(),
+      updatedAt,
       abort: null,
       runPromise: null,
       planEntries: new Map(),
@@ -102,16 +112,35 @@ export class ATeamAcpV2Agent {
     let expectedCwd: string | undefined;
     if (params.cwd != null) expectedCwd = this.#validateCwd(params.cwd);
 
-    const sessions = [...this.#sessions.values()]
-      .filter((session) => expectedCwd === undefined || session.cwd === expectedCwd)
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-      .map((session) => ({
+    const merged = new Map<
+      string,
+      { sessionId: string; cwd: string; title?: string; updatedAt: string }
+    >();
+    if (this.#store) {
+      for (const persisted of this.#store.listSessions(
+        expectedCwd === undefined ? {} : { cwd: expectedCwd }
+      )) {
+        merged.set(persisted.id, {
+          sessionId: persisted.id,
+          cwd: persisted.cwd,
+          title: persisted.title,
+          updatedAt: persisted.updatedAt
+        });
+      }
+    }
+    for (const session of this.#sessions.values()) {
+      if (expectedCwd !== undefined && session.cwd !== expectedCwd) continue;
+      merged.set(session.sessionId, {
         sessionId: session.sessionId,
         cwd: session.cwd,
         ...(session.title === undefined ? {} : { title: session.title }),
         updatedAt: session.updatedAt
-      }));
+      });
+    }
 
+    const sessions = [...merged.values()].sort((left, right) =>
+      right.updatedAt.localeCompare(left.updatedAt)
+    );
     return { sessions };
   }
 
@@ -119,7 +148,28 @@ export class ATeamAcpV2Agent {
     params: acp.ResumeSessionRequest,
     client?: acp.AgentContext
   ): Promise<acp.ResumeSessionResponse> {
-    const session = this.#requireSession(params.sessionId);
+    let session = this.#sessions.get(params.sessionId);
+    if (!session && this.#store) {
+      const persisted = this.#store.getSession(params.sessionId);
+      if (persisted) {
+        session = {
+          sessionId: persisted.id,
+          cwd: persisted.cwd,
+          title: persisted.title,
+          open: true,
+          state: "idle",
+          lastStopReason: undefined,
+          updatedAt: persisted.updatedAt,
+          abort: null,
+          runPromise: null,
+          planEntries: new Map(),
+          announcedChildren: new Set(),
+          idempotency: new Map()
+        };
+        this.#sessions.set(persisted.id, session);
+      }
+    }
+    if (!session) throw acp.RequestError.sessionNotFound(params.sessionId);
     const cwd = this.#validateCwd(params.cwd);
     if (session.cwd !== cwd) {
       throw acp.RequestError.invalidParams(
@@ -258,6 +308,7 @@ export class ATeamAcpV2Agent {
 
       const result: AcpRunOutput = await this.#service.runGoal({
         runId: `run-${randomUUID()}`,
+        sessionId: session.sessionId,
         goal: prompt,
         cwd: session.cwd,
         signal: abort.signal,
@@ -543,9 +594,10 @@ export class ATeamAcpV2Agent {
 export function createAcpV2App(
   service: AcpRunService,
   allowedRoot?: string,
-  permissions?: AcpPermissionBroker
+  permissions?: AcpPermissionBroker,
+  store?: SqliteRunStore
 ): acp.AgentApp {
-  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions);
+  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store);
   return acp
     .agent({ name: "ateam-cli-v2" })
     .onConnect((connection) => {
@@ -577,11 +629,12 @@ export function createAcpV2App(
 export async function serveAcpV2(
   service: AcpRunService,
   allowedRoot?: string,
-  permissions?: AcpPermissionBroker
+  permissions?: AcpPermissionBroker,
+  store?: SqliteRunStore
 ): Promise<void> {
   const input = Writable.toWeb(process.stdout);
   const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
-  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions);
+  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store);
   const app = acp
     .agent({ name: "ateam-cli-v2" })
     .onConnect((connection) => {

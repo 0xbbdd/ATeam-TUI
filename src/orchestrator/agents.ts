@@ -3,7 +3,12 @@ import type {
   HarnessDescriptor,
   HarnessPromptOptions
 } from "../adapters/types.js";
+import {
+  formatDependencyResultsForPrompt,
+  formatMemoriesForPrompt
+} from "../memory/manager.js";
 import { parseWithSchema } from "../protocol/parse.js";
+import { formatSessionContextForPrompt } from "../session/manager.js";
 import type {
   ReviewResult,
   TaskResult,
@@ -59,6 +64,8 @@ export class HarnessPlanner implements Planner {
 
   async createPlan(goal: string, context: RunContext): Promise<TeamPlan> {
     const binding = this.#options.bindings.planner;
+    const sessionSection = formatSessionContextForPrompt(context);
+    const memorySection = formatMemoriesForPrompt(context.memories);
     const prompt = [
       "You are the ATeam planner. You are the only agent that talks to the user.",
       "Do not modify files. Inspect the workspace when useful, then decompose the goal.",
@@ -66,6 +73,8 @@ export class HarnessPlanner implements Planner {
       "Every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
       "Allowed roles: worker, coder, researcher, tester, writer, integrator.",
       "Use readonly workspace for investigation, isolated for parallel writes, shared only for a single serialized writer.",
+      ...(sessionSection ? ["", sessionSection] : []),
+      ...(memorySection ? ["", memorySection] : []),
       "",
       `Goal: ${goal}`,
       "",
@@ -108,10 +117,12 @@ export class HarnessPlanner implements Planner {
     context: RunContext
   ): Promise<TeamPlan> {
     const binding = this.#options.bindings.planner;
+    const memorySection = formatMemoriesForPrompt(context.memories);
     const prompt = [
       "You are the ATeam planner. The previous plan did not complete successfully.",
       "Inspect the results, then produce a revised task graph that addresses the failures.",
       "Do not modify files. Return exactly one JSON object inside a ```json fenced block.",
+      ...(memorySection ? ["", memorySection] : []),
       "",
       `Goal: ${goal}`,
       `Previous plan: ${JSON.stringify(plan, null, 2)}`,
@@ -158,10 +169,14 @@ export class HarnessPlanner implements Planner {
       return summarizeResults(results);
     }
 
+    const sessionSection = formatSessionContextForPrompt(context);
+    const memorySection = formatMemoriesForPrompt(context.memories);
     const prompt = [
       "You are the ATeam planner. Produce a concise final answer for the user.",
       "Use the task results below. State what was completed, verification evidence, and any remaining risks.",
       "Do not claim work that was not performed. Do not modify files.",
+      ...(sessionSection ? ["", sessionSection] : []),
+      ...(memorySection ? ["", memorySection] : []),
       "",
       `Goal: ${goal}`,
       `Plan intent: ${plan.intent}`,
@@ -224,11 +239,23 @@ export class HarnessTaskExecutor implements TaskExecutor {
     const harness = this.#options.provider.create(descriptor, context.cwd);
     await harness.initialize();
 
+    const taskMemories = context.recallMemories
+      ? await context
+          .recallMemories(`${task.title}\n${task.instruction}`, task.role)
+          .catch(() => context.memories ?? [])
+      : context.memories;
+    const dependencySection = formatDependencyResultsForPrompt(
+      context.dependencyResults
+    );
+    const memorySection = formatMemoriesForPrompt(taskMemories);
+
     const prompt = [
       `You are an ATeam ${task.role}. Work only on the assigned task.`,
       "Do not ask the user questions. If blocked, return status blocked with a concrete blocker.",
       "Use the provided acceptance criteria as your definition of done.",
       "Return exactly one JSON object inside a ```json fenced block.",
+      ...(dependencySection ? ["", dependencySection] : []),
+      ...(memorySection ? ["", memorySection] : []),
       "",
       `Task id: ${task.id}`,
       `Title: ${task.title}`,
@@ -294,9 +321,20 @@ export class HarnessReviewer implements Reviewer {
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, context.cwd);
     await harness.initialize();
+    const reviewMemories = context.recallMemories
+      ? await context
+          .recallMemories(
+            `${task.title}\n${task.acceptance.join("\n")}`,
+            "reviewer"
+          )
+          .catch(() => context.memories ?? [])
+      : context.memories;
+    const memorySection = formatMemoriesForPrompt(reviewMemories);
+
     const prompt = [
       "You are the ATeam reviewer. Verify the task result against its acceptance criteria.",
       "Do not modify files. Return exactly one JSON object inside a ```json fenced block.",
+      ...(memorySection ? ["", memorySection] : []),
       "",
       `Task: ${JSON.stringify(task, null, 2)}`,
       `Result: ${JSON.stringify(result, null, 2)}`,

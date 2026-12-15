@@ -10,6 +10,7 @@ import {
 } from "../../src/acp/v2-server.js";
 import type { OrchestratorEvent } from "../../src/protocol/events.js";
 import { AcpPermissionBroker } from "../../src/acp/permission-broker.js";
+import { SqliteRunStore } from "../../src/storage/store.js";
 
 const tempDirs: string[] = [];
 
@@ -268,6 +269,60 @@ describe("ATeam ACP v2 server", () => {
 
     releaseFirst();
     await agent.cancelAll();
+  });
+
+  it("persists and resumes ACP v2 sessions across agent restarts when backed by SqliteRunStore", async () => {
+    const cwd = await createTempDir("ateam-acp-v2-persist-");
+    const dbPath = join(cwd, "state.sqlite");
+    const store1 = new SqliteRunStore(dbPath);
+    const agent1 = new ATeamAcpV2Agent(
+      { runGoal: async () => ({ status: "completed", summary: "ok" }) },
+      cwd,
+      undefined,
+      store1
+    );
+    const created = agent1.newSession({ cwd });
+    store1.close();
+
+    // Simulate process restart with a fresh agent + reopened store.
+    const store2 = new SqliteRunStore(dbPath);
+    try {
+      let capturedSessionId: string | undefined;
+      const agent2 = new ATeamAcpV2Agent(
+        {
+          async runGoal(input) {
+            capturedSessionId = input.sessionId;
+            return { status: "completed", summary: "resumed ok" };
+          }
+        },
+        cwd,
+        undefined,
+        store2
+      );
+      const listed = agent2.listSessions({ cwd });
+      expect(listed.sessions).toContainEqual(
+        expect.objectContaining({ sessionId: created.sessionId, cwd })
+      );
+      await expect(
+        agent2.resumeSession({ sessionId: created.sessionId, cwd })
+      ).resolves.toEqual({});
+
+      const client = {
+        notify: async () => undefined,
+        request: async () => ({})
+      } as unknown as acp.AgentContext;
+      agent2.prompt(
+        {
+          sessionId: created.sessionId,
+          prompt: [{ type: "text", text: "continue work" }]
+        },
+        client
+      );
+      await agent2.cancelAll();
+      expect(capturedSessionId).toBe(created.sessionId);
+    } finally {
+      store2.close();
+    }
   });
 
 });

@@ -7,6 +7,8 @@ import type {
   TeamPlan
 } from "../protocol/team.js";
 import { teamPlanSchema } from "../protocol/team.js";
+import type { MemoryManager } from "../memory/manager.js";
+import type { SessionManager } from "../session/manager.js";
 import type {
   OrchestratorOptions,
   Planner,
@@ -25,6 +27,7 @@ import type { TaskSchedulerResult } from "./scheduler.js";
 
 export interface OrchestratorRunOptions {
   runId?: string;
+  sessionId?: string;
   signal?: AbortSignal;
 }
 
@@ -34,6 +37,7 @@ export interface OrchestratorRunOptions {
  */
 export interface RunGoalInput {
   runId: string;
+  sessionId?: string;
   goal: string;
   cwd: string;
   signal: AbortSignal;
@@ -60,6 +64,8 @@ export class Orchestrator {
   readonly #reviewer: Reviewer | undefined;
   readonly #events: EventSink;
   readonly #store: RunStore | undefined;
+  readonly #sessions: SessionManager | undefined;
+  readonly #memories: MemoryManager | undefined;
   readonly #maxConcurrency: number;
   readonly #maxRetries: number;
   readonly #now: () => Date;
@@ -79,6 +85,8 @@ export class Orchestrator {
     this.#reviewer = options.reviewer;
     this.#events = options.events;
     this.#store = options.store;
+    this.#sessions = options.sessions;
+    this.#memories = options.memories;
     this.#maxConcurrency = maxConcurrency;
     this.#maxRetries = maxRetries;
     this.#now = options.now ?? (() => new Date());
@@ -95,7 +103,7 @@ export class Orchestrator {
   ): Promise<RunResult> {
     const signal = options.signal ?? new AbortController().signal;
     const runId = options.runId ?? randomUUID();
-    return this.#run(goal, cwd, runId, signal, this.#events);
+    return this.#run(goal, cwd, runId, signal, this.#events, options.sessionId);
   }
 
   /**
@@ -117,7 +125,8 @@ export class Orchestrator {
       input.cwd,
       input.runId,
       input.signal,
-      combinedSink
+      combinedSink,
+      input.sessionId
     );
     return { status: result.status, summary: result.summary };
   }
@@ -127,27 +136,76 @@ export class Orchestrator {
     cwd: string,
     runId: string,
     signal: AbortSignal,
-    events: EventSink
+    events: EventSink,
+    requestedSessionId?: string
   ): Promise<RunResult> {
+    let activeSessionId = requestedSessionId;
+    let conversationSummary: string | undefined;
+    let recentMessages: RunContext["recentMessages"];
+
+    if (this.#sessions && requestedSessionId) {
+      const session = this.#sessions.ensureSession(requestedSessionId, cwd, goal);
+      activeSessionId = session.id;
+      const snapshot = this.#sessions.buildContext(session.id);
+      if (snapshot?.summary) conversationSummary = snapshot.summary;
+      if (snapshot && snapshot.recentMessages.length > 0) {
+        recentMessages = snapshot.recentMessages;
+      }
+    }
+
+    const recalledMemories = this.#memories
+      ? await this.#memories
+          .recall({
+            query: goal,
+            cwd,
+            sessionId: activeSessionId,
+            role: "planner"
+          })
+          .catch(() => [])
+      : undefined;
+
     const context: RunContext = {
       runId,
+      ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
       goal,
       cwd,
       signal,
       emit: async (event) => {
+        if (this.#sessions && activeSessionId) {
+          try {
+            this.#sessions.recordEvent(activeSessionId, event);
+          } catch {
+            // Session recording must not disrupt live orchestration events.
+          }
+        }
         await events.emit(event);
       },
-      now: () => this.#now()
+      now: () => this.#now(),
+      ...(conversationSummary === undefined ? {} : { conversationSummary }),
+      ...(recentMessages === undefined ? {} : { recentMessages }),
+      ...(recalledMemories === undefined ? {} : { memories: recalledMemories }),
+      ...(this.#memories
+        ? {
+            recallMemories: (query, role) =>
+              this.#memories!.recall({
+                query,
+                cwd,
+                sessionId: activeSessionId,
+                role
+              })
+          }
+        : {})
     };
 
     let plan: TeamPlan = { version: 1, intent: goal, tasks: [] };
     let results: TaskResult[] = [];
+    const collectedReviews: ReviewResult[] = [];
     let runStatus: RunResult["status"] = "failed";
     let summary = "";
     let failureReported = false;
 
     try {
-      await this.#store?.createRun(runId, goal, cwd);
+      await this.#store?.createRun(runId, goal, cwd, activeSessionId);
       await context.emit({ type: "run.started", runId, goal });
       await this.#setRunStatus(context, "planning");
 
@@ -162,7 +220,7 @@ export class Orchestrator {
       await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
       await this.#setRunStatus(context, "executing");
 
-      let scheduled = await this.#schedule(plan, context);
+      let scheduled = await this.#schedule(plan, context, collectedReviews);
       results = scheduled.results;
 
       // A revision is only attempted after the first plan actually produced a
@@ -178,7 +236,7 @@ export class Orchestrator {
         await this.#store?.savePlan(runId, plan);
         await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
         await this.#setRunStatus(context, "executing");
-        scheduled = await this.#schedule(plan, context);
+        scheduled = await this.#schedule(plan, context, collectedReviews);
         results = scheduled.results;
       }
 
@@ -219,6 +277,23 @@ export class Orchestrator {
       });
     }
 
+    if (this.#memories && runStatus !== "cancelled") {
+      try {
+        await this.#memories.consolidateFromRun({
+          runId,
+          cwd,
+          sessionId: activeSessionId,
+          goal,
+          plan,
+          results,
+          reviews: collectedReviews,
+          summary
+        });
+      } catch {
+        // Memory consolidation failures must not overwrite run outcome.
+      }
+    }
+
     await this.#store?.updateRun(runId, runStatus, summary);
     await context.emit({ type: "run.status", runId, status: runStatus });
     await context.emit({
@@ -228,21 +303,46 @@ export class Orchestrator {
       summary
     });
 
-    return { runId, status: runStatus, summary, plan, results };
+    return {
+      runId,
+      ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
+      status: runStatus,
+      summary,
+      plan,
+      results
+    };
   }
 
   async #schedule(
     plan: TeamPlan,
-    context: RunContext
+    context: RunContext,
+    collectedReviews: ReviewResult[]
   ): Promise<TaskSchedulerResult> {
     const scheduler = new TaskScheduler({ maxConcurrency: this.#maxConcurrency });
     const { runId } = context;
     const reviewCounter = { active: 0 };
+    const completedResults = new Map<string, TaskResult>();
 
     return scheduler.schedule(
       plan.tasks,
-      (task, taskSignal) =>
-        this.#executeTaskWithRetries(task, context, taskSignal, reviewCounter),
+      (task, taskSignal) => {
+        const dependencyResults: Record<string, TaskResult> = {};
+        for (const depId of task.dependsOn) {
+          const depResult = completedResults.get(depId);
+          if (depResult) dependencyResults[depId] = depResult;
+        }
+        const taskContext: RunContext =
+          Object.keys(dependencyResults).length > 0
+            ? { ...context, dependencyResults }
+            : context;
+        return this.#executeTaskWithRetries(
+          task,
+          taskContext,
+          taskSignal,
+          reviewCounter,
+          collectedReviews
+        );
+      },
       {
         signal: context.signal,
         onTaskStart: async (task) => {
@@ -270,6 +370,7 @@ export class Orchestrator {
           });
         },
         onTaskFinish: async (task, result) => {
+          completedResults.set(task.id, result);
           const taskStatus = taskStatusFromResult(result);
           await this.#store?.saveResult(runId, result);
           await this.#store?.updateTask(runId, task.id, taskStatus);
@@ -294,7 +395,8 @@ export class Orchestrator {
     task: TaskSpec,
     parentContext: RunContext,
     taskSignal: AbortSignal,
-    reviewCounter: { active: number }
+    reviewCounter: { active: number },
+    collectedReviews: ReviewResult[]
   ): Promise<TaskResult> {
     const context: RunContext = {
       ...parentContext,
@@ -329,6 +431,7 @@ export class Orchestrator {
 
       try {
         const review = await this.#review(task, normalized, reviewContext);
+        collectedReviews.push(review);
         await this.#store?.saveReview(parentContext.runId, review);
         await context.emit({
           type: "review.finished",
