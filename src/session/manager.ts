@@ -196,29 +196,6 @@ export class SessionManager {
         });
         return;
       }
-      case "task.finished": {
-        const text = formatWorkerMessage(event.result.status, event.result.summary);
-        if (text.length > 0) {
-          this.#store.appendSessionMessage({
-            sessionId,
-            runId: event.runId,
-            kind: "worker",
-            taskId: event.taskId,
-            content: text
-          });
-        }
-        return;
-      }
-      case "review.finished": {
-        this.#store.appendSessionMessage({
-          sessionId,
-          runId: event.runId,
-          kind: "system",
-          taskId: event.taskId,
-          content: `Reviewer ${event.approved ? "approved" : "requested changes"} ${event.taskId}: ${event.summary}`
-        });
-        return;
-      }
       case "run.finished": {
         const trimmed = event.summary.trim();
         if (trimmed.length > 0) {
@@ -304,9 +281,4 @@ function buildRollingSummary(
   const combined = bullets.join("\n");
   if (combined.length <= maxChars) return combined;
   return `...\n${combined.slice(combined.length - maxChars + 4)}`;
-}
-
-function formatWorkerMessage(status: string, summary: string): string {
-  const trimmed = summary.trim();
-  return trimmed.length > 0 ? `[${status}] ${trimmed}` : `[${status}]`;
 }

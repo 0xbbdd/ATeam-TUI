@@ -6,7 +6,7 @@ import type {
   TaskSpec,
   TeamPlan
 } from "../protocol/team.js";
-import { teamPlanSchema } from "../protocol/team.js";
+import { isDirectReplyPlan, teamPlanSchema } from "../protocol/team.js";
 import type { MemoryManager } from "../memory/manager.js";
 import type { SessionManager } from "../session/manager.js";
 import type {
@@ -214,44 +214,59 @@ export class Orchestrator {
         signal
       );
       plan = teamPlanSchema.parse(planned);
-      validateTaskGraph(plan.tasks);
 
-      await this.#store?.savePlan(runId, plan);
-      await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
-      await this.#setRunStatus(context, "executing");
-
-      let scheduled = await this.#schedule(plan, context, collectedReviews);
-      results = scheduled.results;
-
-      // A revision is only attempted after the first plan actually produced a
-      // failed/blocked result. A successful first plan is finalized directly.
-      if (scheduled.status === "failed" && this.#planner.revisePlan) {
-        await this.#setRunStatus(context, "planning");
-        const revised = await awaitWithAbort(
-          this.#planner.revisePlan(goal, plan, results, context),
-          signal
-        );
-        plan = teamPlanSchema.parse(revised);
+      if (isDirectReplyPlan(plan)) {
+        await this.#store?.savePlan(runId, plan);
+        runStatus = "completed";
+        summary = plan.directReply!.trim();
+      } else {
         validateTaskGraph(plan.tasks);
+
         await this.#store?.savePlan(runId, plan);
         await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
         await this.#setRunStatus(context, "executing");
-        scheduled = await this.#schedule(plan, context, collectedReviews);
+
+        let scheduled = await this.#schedule(plan, context, collectedReviews);
         results = scheduled.results;
-      }
 
-      runStatus =
-        scheduled.status === "cancelled"
-          ? "cancelled"
-          : scheduled.status === "failed"
-            ? "failed"
-            : "completed";
+        // A revision is only attempted after the first plan actually produced a
+        // failed/blocked result. A successful first plan is finalized directly.
+        if (scheduled.status === "failed" && this.#planner.revisePlan) {
+          await this.#setRunStatus(context, "planning");
+          const revised = await awaitWithAbort(
+            this.#planner.revisePlan(goal, plan, results, context),
+            signal
+          );
+          plan = teamPlanSchema.parse(revised);
+          if (isDirectReplyPlan(plan)) {
+            await this.#store?.savePlan(runId, plan);
+            runStatus = "completed";
+            summary = plan.directReply!.trim();
+          } else {
+            validateTaskGraph(plan.tasks);
+            await this.#store?.savePlan(runId, plan);
+            await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
+            await this.#setRunStatus(context, "executing");
+            scheduled = await this.#schedule(plan, context, collectedReviews);
+            results = scheduled.results;
+          }
+        }
 
-      if (runStatus === "cancelled") {
-        summary = "Run cancelled.";
-      } else {
-        await this.#setRunStatus(context, "integrating");
-        summary = await this.#finalize(plan, results, context);
+        if (!isDirectReplyPlan(plan)) {
+          runStatus =
+            scheduled.status === "cancelled"
+              ? "cancelled"
+              : scheduled.status === "failed"
+                ? "failed"
+                : "completed";
+
+          if (runStatus === "cancelled") {
+            summary = "Run cancelled.";
+          } else {
+            await this.#setRunStatus(context, "integrating");
+            summary = await this.#finalize(plan, results, context);
+          }
+        }
       }
     } catch (error) {
       if (signal.aborted) {

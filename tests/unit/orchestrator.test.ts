@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import {
+  classifyGoalRouting,
+  parsePlannerOutput,
+  unwrapFinalAnswerText
+} from "../../src/orchestrator/agents.js";
 import { Orchestrator } from "../../src/orchestrator/orchestrator.js";
 import type { Planner, Reviewer, TaskExecutor } from "../../src/orchestrator/contracts.js";
 import type { OrchestratorEvent } from "../../src/protocol/events.js";
@@ -213,5 +218,90 @@ describe("Orchestrator", () => {
     expect(executor.executeTask).not.toHaveBeenCalled();
     expect(events.some((event) => event.type === "run.error")).toBe(true);
     expect(events.filter((event) => event.type === "run.error")).toHaveLength(1);
+  });
+
+  it("answers conversational prompts directly via planner without spawning workers", async () => {
+    const events: OrchestratorEvent[] = [];
+    const executor: TaskExecutor = {
+      executeTask: vi.fn(async (current) => done(current.id))
+    };
+    const reviewer: Reviewer = {
+      reviewTask: vi.fn(async (current) => ({
+        taskId: current.id,
+        approved: true,
+        summary: "ok",
+        issues: []
+      }))
+    };
+    const finalize = vi.fn(async () => "should not finalize");
+    const planner: Planner = {
+      createPlan: vi.fn(async () => ({
+        version: 1 as const,
+        mode: "reply" as const,
+        intent: "introduce planner",
+        directReply: "我是 ATeam 的规划与协作助手，可以直接回答你的问题或拆解任务协作完成开发。",
+        tasks: []
+      })),
+      finalize
+    };
+
+    const orchestrator = new Orchestrator({
+      planner,
+      executor,
+      reviewer,
+      events: {
+        emit: (event) => {
+          events.push(event);
+        }
+      }
+    });
+
+    const result = await orchestrator.run("你是谁？", "/tmp/project");
+
+    expect(result.status).toBe("completed");
+    expect(result.summary).toContain("ATeam");
+    expect(result.results).toEqual([]);
+    expect(executor.executeTask).not.toHaveBeenCalled();
+    expect(reviewer.reviewTask).not.toHaveBeenCalled();
+    expect(finalize).not.toHaveBeenCalled();
+    expect(events.some((event) => event.type === "plan.created")).toBe(false);
+    expect(events.some((event) => event.type === "run.finished")).toBe(true);
+  });
+
+  it("classifies conversational vs workspace goals and parses planner reply outputs", () => {
+    expect(classifyGoalRouting("你是谁").suggestedMode).toBe("reply");
+    expect(classifyGoalRouting("你是谁？").suggestedMode).toBe("reply");
+    expect(classifyGoalRouting("who are you?").suggestedMode).toBe("reply");
+    expect(classifyGoalRouting("你好").suggestedMode).toBe("reply");
+    expect(classifyGoalRouting("什么是 ACP 协议？").suggestedMode).toBe("reply");
+
+    expect(classifyGoalRouting("修复 src/tui/app.tsx 的滚动问题").suggestedMode).toBe("delegate");
+    expect(classifyGoalRouting("Add unit tests for parser.ts").suggestedMode).toBe("delegate");
+    expect(classifyGoalRouting("检查项目有没有 bug").suggestedMode).toBe("delegate");
+
+    // Canonical direct reply JSON
+    const canonical = parsePlannerOutput(
+      '```json\n{"version":1,"mode":"reply","intent":"identity","directReply":"我是 ATeam 助手","tasks":[]}\n```',
+      "你是谁"
+    );
+    expect(canonical.mode).toBe("reply");
+    expect(canonical.directReply).toBe("我是 ATeam 助手");
+    expect(canonical.tasks).toEqual([]);
+
+    // Plain natural-language prose fallback
+    const prose = parsePlannerOutput("我是 ATeam 规划助手，可以直接回答问题。", "你是谁");
+    expect(prose.mode).toBe("reply");
+    expect(prose.directReply).toBe("我是 ATeam 规划助手，可以直接回答问题。");
+
+    // Broken JSON plan without directReply still throws
+    expect(() =>
+      parsePlannerOutput('```json\n{"version":1,"tasks":[]}\n```', "修复 bug")
+    ).toThrow();
+
+    // Accidental pure-JSON final answer unwrapping
+    expect(
+      unwrapFinalAnswerText('```json\n{"summary":"All checks passed."}\n```')
+    ).toBe("All checks passed.");
+    expect(unwrapFinalAnswerText("Normal answer text.")).toBe("Normal answer text.");
   });
 });

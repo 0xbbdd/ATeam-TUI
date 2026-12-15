@@ -34,19 +34,55 @@ export const taskSpecSchema = z.object({
 
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
-export const teamPlanSchema = z.object({
-  version: z.literal(1),
-  intent: z.string().min(1),
-  tasks: z.array(taskSpecSchema).min(1),
-  finalization: z
-    .object({
-      instruction: z.string().min(1),
-      reviewerRequired: z.boolean().default(false)
-    })
-    .optional()
-});
+export const planModeSchema = z.enum(["reply", "delegate"]);
+export type PlanMode = z.infer<typeof planModeSchema>;
+
+export const teamPlanSchema = z
+  .object({
+    version: z.literal(1),
+    mode: planModeSchema.optional(),
+    intent: z.string().min(1),
+    directReply: z.string().min(1).optional(),
+    tasks: z.array(taskSpecSchema).default([]),
+    finalization: z
+      .object({
+        instruction: z.string().min(1),
+        reviewerRequired: z.boolean().default(false)
+      })
+      .optional()
+  })
+  .superRefine((value, ctx) => {
+    const isReply =
+      value.mode === "reply" ||
+      (value.directReply !== undefined && value.tasks.length === 0);
+    if (isReply) {
+      if (!value.directReply || value.directReply.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["directReply"],
+          message: 'Direct reply plans must include a non-empty "directReply" string.'
+        });
+      }
+      return;
+    }
+    if (value.tasks.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["tasks"],
+        message: 'Delegated plans must include at least one task or a "directReply".'
+      });
+    }
+  });
 
 export type TeamPlan = z.infer<typeof teamPlanSchema>;
+
+export function isDirectReplyPlan(plan: TeamPlan): boolean {
+  return (
+    (plan.mode === "reply" || plan.tasks.length === 0) &&
+    typeof plan.directReply === "string" &&
+    plan.directReply.trim().length > 0
+  );
+}
 
 export const taskResultStatusSchema = z.enum([
   "done",

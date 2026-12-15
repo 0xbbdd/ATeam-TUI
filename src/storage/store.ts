@@ -6,6 +6,7 @@ import type { RunStore } from "../orchestrator/contracts.js";
 import {
   reviewResultSchema,
   taskResultSchema,
+  taskSpecSchema,
   teamPlanSchema,
   type ReviewResult,
   type TaskResult,
@@ -1150,7 +1151,7 @@ export class SqliteRunStore implements RunStore {
       taskId: String(row.task_id),
       role: String(row.role),
       status: String(row.status),
-      spec: teamPlanSchema.shape.tasks.element.parse(parseJson(row.spec_json)),
+      spec: taskSpecSchema.parse(parseJson(row.spec_json)),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at)
     };

@@ -7,9 +7,10 @@ import {
   formatDependencyResultsForPrompt,
   formatMemoriesForPrompt
 } from "../memory/manager.js";
-import { parseWithSchema } from "../protocol/parse.js";
+import { extractJsonValues, parseWithSchema } from "../protocol/parse.js";
 import { formatSessionContextForPrompt } from "../session/manager.js";
 import type {
+  PlanMode,
   ReviewResult,
   TaskResult,
   TaskSpec,
@@ -55,6 +56,121 @@ export interface AgentRuntimeOptions {
   resolveHarness: ResolveHarness;
 }
 
+export interface GoalRoutingHint {
+  readonly suggestedMode: PlanMode;
+  readonly reason: string;
+}
+
+const DIRECT_GREETING_OR_IDENTITY_PATTERNS: readonly RegExp[] = [
+  /^(?:hi|hello|hey|yo|sup|greetings|good\s+(?:morning|afternoon|evening))[\s!,.?？。！]*$/i,
+  /^(?:你好|您好|哈喽|嗨|在吗|早上好|下午好|晚上好|谢谢|感谢|多谢|再见|拜拜)[\s!,.?？。！]*$/i,
+  /^(?:who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|introduce\s+yourself|what\s+can\s+you\s+do|how\s+can\s+you\s+help)[\s!,.?？。！]*$/i,
+  /^(?:你是谁|你是什么|你叫什么(?:名字)?|介绍一下你自己|自我介绍|你能做什么|你会做什么|你可以帮我做什么|你是哪个模型|你用的是什么模型)[\s!,.?？。！]*$/i
+];
+
+const WORKSPACE_OR_EXECUTION_PATTERNS: readonly RegExp[] = [
+  /(?:^|\s)[./~]?[\w-]+(?:\/[\w.-]+)+/,
+  /\b[\w-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|yaml|yml|md|py|go|rs|java|css|html|sql|sh)\b/i,
+  /\b(?:fix|implement|add|create|write|edit|modify|update|delete|remove|refactor|rename|debug|test|run|build|compile|lint|typecheck|check|audit|inspect|search|grep|find|read|open|commit|push|merge|install|upgrade|migrate|deploy|benchmark|profile)\b/i,
+  /(?:修复|修理|实现|新增|增加|添加|创建|编写|写一个|修改|改动|更新|删除|移除|重构|重命名|调试|测试|运行|执行|编译|构建|检查|排查|审计|查看|读取|搜索|查找|提交|推送|合并|安装|升级|迁移|部署|优化代码|改一下|帮我改|帮我写|帮我查)/
+];
+
+const GENERAL_QUESTION_PATTERNS: readonly RegExp[] = [
+  /^(?:what|why|how|when|where|which|explain|compare|difference|summarize|translate|define|can\s+you\s+explain)\b/i,
+  /^(?:什么是|为什么|怎么|如何|解释|介绍一下|区别|对比|翻译|总结一下|请问)/
+];
+
+/**
+ * Classifies a user prompt into a routing hint for the planner:
+ * - "reply": conversational, identity, greeting, or general Q&A that the planner
+ *   should answer directly without spawning workers.
+ * - "delegate": actionable repository, coding, debugging, or multi-step work
+ *   that benefits from bounded worker tasks.
+ */
+export function classifyGoalRouting(goal: string): GoalRoutingHint {
+  const trimmed = goal.trim();
+  if (trimmed.length === 0) {
+    return {
+      suggestedMode: "reply",
+      reason: "Empty or trivial conversational input."
+    };
+  }
+
+  for (const pattern of DIRECT_GREETING_OR_IDENTITY_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      return {
+        suggestedMode: "reply",
+        reason: "Greeting, identity, or capability question best answered directly by the planner."
+      };
+    }
+  }
+
+  const mentionsWorkspaceAction = WORKSPACE_OR_EXECUTION_PATTERNS.some((pattern) =>
+    pattern.test(trimmed)
+  );
+  if (mentionsWorkspaceAction) {
+    return {
+      suggestedMode: "delegate",
+      reason: "Goal references workspace files, code changes, commands, or repository investigation."
+    };
+  }
+
+  if (
+    trimmed.length <= 240 &&
+    (GENERAL_QUESTION_PATTERNS.some((pattern) => pattern.test(trimmed)) ||
+      /[?？]$/.test(trimmed))
+  ) {
+    return {
+      suggestedMode: "reply",
+      reason: "General question without repository modification or tool execution requirements."
+    };
+  }
+
+  return {
+    suggestedMode: "delegate",
+    reason: "Non-trivial request that may require workspace inspection or task execution."
+  };
+}
+
+/**
+ * Parses a planner response into a validated TeamPlan, supporting:
+ * 1. Canonical TeamPlan JSON (either mode="reply" with directReply or mode="delegate" with tasks)
+ * 2. Synonym reply JSON objects (e.g. { reply | answer | response | message })
+ * 3. Plain natural-language prose (gracefully treated as a direct reply instead of failing)
+ */
+export function parsePlannerOutput(text: string, goal: string): TeamPlan {
+  try {
+    return parseWithSchema(text, teamPlanSchema);
+  } catch (schemaError) {
+    const jsonValues = extractJsonValues(text);
+    for (const value of jsonValues) {
+      const normalized = normalizeDirectReplyCandidate(value, goal);
+      if (normalized) {
+        return teamPlanSchema.parse(normalized);
+      }
+    }
+
+    // If the planner responded in plain conversational prose without any JSON plan
+    // wrapper, treat it as a direct reply rather than throwing a parse failure.
+    const trimmed = text.trim();
+    const looksLikeBrokenTaskPlan =
+      jsonValues.length > 0 ||
+      /```(?:json)?[\s\S]*```/i.test(trimmed) ||
+      (trimmed.startsWith("{") && trimmed.endsWith("}"));
+    if (trimmed.length > 0 && !looksLikeBrokenTaskPlan) {
+      return teamPlanSchema.parse({
+        version: 1,
+        mode: "reply",
+        intent: deriveIntent(goal),
+        directReply: trimmed,
+        tasks: []
+      });
+    }
+
+    throw schemaError;
+  }
+}
+
 export class HarnessPlanner implements Planner {
   readonly #options: AgentRuntimeOptions;
 
@@ -66,11 +182,16 @@ export class HarnessPlanner implements Planner {
     const binding = this.#options.bindings.planner;
     const sessionSection = formatSessionContextForPrompt(context);
     const memorySection = formatMemoriesForPrompt(context.memories);
+    const routing = classifyGoalRouting(goal);
     const prompt = [
       "You are the ATeam planner. You are the only agent that talks to the user.",
-      "Do not modify files. Inspect the workspace when useful, then decompose the goal.",
+      "Do not modify files yourself.",
+      "First decide whether this request should be answered directly by you or delegated to worker tasks:",
+      '- Use mode "reply" (with "directReply" and "tasks": []) for greetings, identity/capability questions (e.g. "who are you" / "你是谁"), general knowledge/conceptual Q&A, explanations, advice, or simple conversational turns that do NOT require inspecting/modifying workspace files or running commands.',
+      '- Use mode "delegate" (with non-empty "tasks") ONLY when the request requires inspecting/modifying repository files, running commands/tests, debugging code, or multi-step execution. Keep the task graph minimal—do not split simple work into unnecessary subtasks.',
+      `Routing hint: suggestedMode="${routing.suggestedMode}" (${routing.reason}). Follow this unless workspace context clearly requires the other mode.`,
       "Return exactly one JSON object inside a ```json fenced block.",
-      "Every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
+      "When delegating, every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
       "Allowed roles: worker, coder, researcher, tester, writer, integrator.",
       "Use readonly workspace for investigation, isolated for parallel writes, shared only for a single serialized writer.",
       ...(sessionSection ? ["", sessionSection] : []),
@@ -78,10 +199,25 @@ export class HarnessPlanner implements Planner {
       "",
       `Goal: ${goal}`,
       "",
-      "Required JSON shape:",
+      "Required JSON shape (choose ONE of the two modes):",
+      "1) Direct reply mode (no workers spawned):",
       JSON.stringify(
         {
           version: 1,
+          mode: "reply",
+          intent: "short intent",
+          directReply: "Clear, helpful natural-language answer for the user (in the user's language).",
+          tasks: []
+        },
+        null,
+        2
+      ),
+      "",
+      "2) Delegate mode (spawn workers):",
+      JSON.stringify(
+        {
+          version: 1,
+          mode: "delegate",
           intent: "short intent",
           tasks: [
             {
@@ -106,7 +242,7 @@ export class HarnessPlanner implements Planner {
     ].join("\n");
 
     const text = await this.#run(binding, context.cwd, prompt, context.signal);
-    return parseWithSchema(text, teamPlanSchema);
+    return parsePlannerOutput(text, goal);
   }
 
 
@@ -186,12 +322,13 @@ export class HarnessPlanner implements Planner {
       JSON.stringify(results, null, 2)
     ].join("\n");
 
-    return this.#run(
+    const text = await this.#run(
       this.#options.bindings.planner,
       context.cwd,
       prompt,
       context.signal
     );
+    return unwrapFinalAnswerText(text);
   }
 
   async #run(
@@ -417,4 +554,83 @@ function applyModelBinding(
   if (binding.modelConfigId !== undefined) {
     options.modelConfigId = binding.modelConfigId;
   }
+}
+
+function deriveIntent(goal: string): string {
+  const cleaned = goal.replace(/\s+/g, " ").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 100) : "respond to user";
+}
+
+function normalizeDirectReplyCandidate(
+  value: unknown,
+  goal: string
+): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  const tasks = Array.isArray(obj.tasks) ? obj.tasks : [];
+  if (tasks.length > 0) return null;
+
+  const replyText =
+    firstNonEmptyString(
+      obj.directReply,
+      obj.reply,
+      obj.answer,
+      obj.response,
+      obj.message
+    ) ?? null;
+  if (!replyText) return null;
+
+  return {
+    version: 1,
+    mode: "reply",
+    intent:
+      typeof obj.intent === "string" && obj.intent.trim().length > 0
+        ? obj.intent.trim()
+        : deriveIntent(goal),
+    directReply: replyText,
+    tasks: []
+  };
+}
+
+function firstNonEmptyString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * If a planner model accidentally wraps its final user-facing answer in a pure
+ * JSON object (e.g. `{ "summary": "..." }`), extract the human-readable text so
+ * raw protocol JSON never leaks into the chat transcript.
+ */
+export function unwrapFinalAnswerText(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return "";
+  const strippedFence = trimmed.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1").trim();
+  if (!strippedFence.startsWith("{") || !strippedFence.endsWith("}")) {
+    return trimmed;
+  }
+  try {
+    const parsed = JSON.parse(strippedFence) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const extracted = firstNonEmptyString(
+        rec.directReply,
+        rec.reply,
+        rec.answer,
+        rec.response,
+        rec.summary,
+        rec.message
+      );
+      if (extracted) return extracted;
+    }
+  } catch {
+    // Keep original text if not pure JSON.
+  }
+  return trimmed;
 }
