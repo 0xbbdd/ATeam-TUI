@@ -10,6 +10,8 @@ export * from "./runtime.js";
 export * from "./acp/index.js";
 export * from "./orchestrator/index.js";
 export * from "./storage/index.js";
+export * from "./session/index.js";
+export * from "./memory/index.js";
 export * from "./workspace/index.js";
 export * from "./tui/index.js";
 export * from "./plugins/index.js";

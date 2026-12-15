@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +22,7 @@ export interface SqliteRunStoreOptions {
 
 export interface StoredRun {
   id: string;
+  sessionId: string | null;
   goal: string;
   cwd: string;
   status: string;
@@ -28,6 +30,82 @@ export interface StoredRun {
   plan: TeamPlan | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface StoredSession {
+  id: string;
+  title: string;
+  cwd: string;
+  summary: string | null;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+}
+
+export type SessionMessageKind = "user" | "planner" | "worker" | "system" | "error";
+
+export interface StoredSessionMessage {
+  id: string;
+  sessionId: string;
+  runId: string | null;
+  seq: number;
+  kind: SessionMessageKind;
+  taskId: string | null;
+  content: string;
+  createdAt: string;
+}
+
+export interface AppendSessionMessageInput {
+  id?: string;
+  sessionId: string;
+  runId?: string | null;
+  kind: SessionMessageKind;
+  taskId?: string | null;
+  content: string;
+  createdAt?: string;
+}
+
+export type MemoryScope = "global" | "project" | "session" | "role";
+export type MemoryKind = "fact" | "preference" | "decision" | "lesson";
+
+export interface StoredMemory {
+  id: string;
+  scope: MemoryScope;
+  scopeKey: string;
+  kind: MemoryKind;
+  memoryKey: string | null;
+  content: string;
+  tags: string[];
+  confidence: number;
+  sourceRunId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface SaveMemoryInput {
+  id?: string;
+  scope: MemoryScope;
+  scopeKey?: string;
+  kind: MemoryKind;
+  memoryKey?: string | null;
+  content: string;
+  tags?: readonly string[];
+  confidence?: number;
+  sourceRunId?: string | null;
+}
+
+export interface ListMemoriesFilter {
+  scope?: MemoryScope;
+  scopeKey?: string;
+  kind?: MemoryKind;
+  limit?: number;
+}
+
+export interface SearchMemoriesOptions {
+  scopes?: ReadonlyArray<{ scope: MemoryScope; scopeKey: string }>;
+  kind?: MemoryKind;
+  limit?: number;
 }
 
 export interface StoredTask {
@@ -147,16 +225,62 @@ export class SqliteRunStore implements RunStore {
   #initializeSchema(): void {
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        summary TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived_at TEXT
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
+        session_id TEXT,
         goal TEXT NOT NULL,
         cwd TEXT NOT NULL,
         status TEXT NOT NULL,
         summary TEXT,
         plan_json TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL
       ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS session_messages (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        run_id TEXT,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        task_id TEXT,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      ) STRICT;
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        memory_key TEXT,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        source_run_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_used_at TEXT
+      ) STRICT;
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+        memory_id UNINDEXED,
+        content,
+        tags,
+        memory_key
+      );
 
       CREATE TABLE IF NOT EXISTS tasks (
         run_id TEXT NOT NULL,
@@ -190,6 +314,15 @@ export class SqliteRunStore implements RunStore {
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       ) STRICT;
 
+      CREATE INDEX IF NOT EXISTS idx_sessions_updated
+        ON sessions(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_session_messages_session_seq
+        ON session_messages(session_id, seq ASC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup
+        ON memories(scope, scope_key, memory_key)
+        WHERE memory_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_memories_scope
+        ON memories(scope, scope_key, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_tasks_run_status
         ON tasks(run_id, status);
       CREATE INDEX IF NOT EXISTS idx_results_run
@@ -197,7 +330,19 @@ export class SqliteRunStore implements RunStore {
       CREATE INDEX IF NOT EXISTS idx_reviews_run
         ON reviews(run_id);
     `);
-    this.#db.exec("PRAGMA user_version = 1");
+
+    const runColumns = this.#db
+      .prepare("PRAGMA table_info(runs)")
+      .all() as Array<{ name?: unknown }>;
+    if (!runColumns.some((column) => column.name === "session_id")) {
+      this.#db.exec(
+        "ALTER TABLE runs ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL"
+      );
+    }
+    this.#db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at ASC)"
+    );
+    this.#db.exec("PRAGMA user_version = 2");
   }
 
   #transaction<T>(operation: () => T): T {
@@ -216,16 +361,21 @@ export class SqliteRunStore implements RunStore {
     }
   }
 
-  async createRun(runId: string, goal: string, cwd: string): Promise<void> {
+  async createRun(
+    runId: string,
+    goal: string,
+    cwd: string,
+    sessionId?: string
+  ): Promise<void> {
     this.#assertOpen();
     const timestamp = nowIso();
     try {
       this.#db
         .prepare(
-          `INSERT INTO runs (id, goal, cwd, status, summary, plan_json, created_at, updated_at)
-           VALUES (?, ?, ?, 'idle', NULL, NULL, ?, ?)`
+          `INSERT INTO runs (id, session_id, goal, cwd, status, summary, plan_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'idle', NULL, NULL, ?, ?)`
         )
-        .run(runId, goal, cwd, timestamp, timestamp);
+        .run(runId, sessionId ?? null, goal, cwd, timestamp, timestamp);
     } catch (error) {
       throw new RunStoreError(`Failed to create run ${runId}`, { cause: error });
     }
@@ -482,6 +632,449 @@ export class SqliteRunStore implements RunStore {
     return result.changes !== 0n && result.changes !== 0;
   }
 
+  listRunsBySession(sessionId: string): StoredRun[] {
+    this.#assertOpen();
+    const rows = this.#db
+      .prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY created_at ASC")
+      .all(sessionId) as SqliteRow[];
+    return rows.map((row) => this.#mapRun(row));
+  }
+
+  createSession(input: {
+    id?: string;
+    title: string;
+    cwd: string;
+    summary?: string | null;
+  }): StoredSession {
+    this.#assertOpen();
+    const id = input.id ?? `session-${randomUUID()}`;
+    const timestamp = nowIso();
+    try {
+      this.#db
+        .prepare(
+          `INSERT INTO sessions (id, title, cwd, summary, created_at, updated_at, archived_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL)`
+        )
+        .run(
+          id,
+          input.title.trim() || "Untitled session",
+          resolve(input.cwd),
+          input.summary ?? null,
+          timestamp,
+          timestamp
+        );
+    } catch (error) {
+      throw new RunStoreError(`Failed to create session ${id}`, { cause: error });
+    }
+    return this.getSession(id)!;
+  }
+
+  getSession(sessionId: string): StoredSession | null {
+    this.#assertOpen();
+    const row = this.#db
+      .prepare("SELECT * FROM sessions WHERE id = ?")
+      .get(sessionId) as SqliteRow | undefined;
+    return row === undefined ? null : this.#mapSession(row);
+  }
+
+  listSessions(
+    options: { cwd?: string; includeArchived?: boolean; limit?: number } = {}
+  ): StoredSession[] {
+    this.#assertOpen();
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.cwd !== undefined) {
+      clauses.push("cwd = ?");
+      params.push(resolve(options.cwd));
+    }
+    if (!options.includeArchived) {
+      clauses.push("archived_at IS NULL");
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit =
+      options.limit !== undefined && options.limit > 0
+        ? `LIMIT ${Math.floor(options.limit)}`
+        : "";
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM sessions ${where} ORDER BY updated_at DESC, created_at DESC ${limit}`
+      )
+      .all(...params) as SqliteRow[];
+    return rows.map((row) => this.#mapSession(row));
+  }
+
+  updateSession(
+    sessionId: string,
+    patch: { title?: string; summary?: string | null; archivedAt?: string | null }
+  ): StoredSession {
+    this.#assertOpen();
+    const existing = this.getSession(sessionId);
+    if (!existing) {
+      throw new RunStoreError(`Session not found: ${sessionId}`);
+    }
+    const timestamp = nowIso();
+    const nextTitle =
+      patch.title !== undefined
+        ? patch.title.trim() || existing.title
+        : existing.title;
+    const nextSummary =
+      patch.summary !== undefined ? patch.summary : existing.summary;
+    const nextArchived =
+      patch.archivedAt !== undefined ? patch.archivedAt : existing.archivedAt;
+    this.#db
+      .prepare(
+        `UPDATE sessions
+         SET title = ?, summary = ?, archived_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(nextTitle, nextSummary, nextArchived, timestamp, sessionId);
+    return this.getSession(sessionId)!;
+  }
+
+  deleteSession(sessionId: string): boolean {
+    this.#assertOpen();
+    return this.#transaction(() => {
+      const sessionMemories = this.#db
+        .prepare("SELECT id FROM memories WHERE scope = 'session' AND scope_key = ?")
+        .all(sessionId) as Array<{ id?: unknown }>;
+      for (const row of sessionMemories) {
+        if (typeof row.id === "string") {
+          this.#db
+            .prepare("DELETE FROM memories_fts WHERE memory_id = ?")
+            .run(row.id);
+        }
+      }
+      this.#db
+        .prepare("DELETE FROM memories WHERE scope = 'session' AND scope_key = ?")
+        .run(sessionId);
+      const result = this.#db
+        .prepare("DELETE FROM sessions WHERE id = ?")
+        .run(sessionId);
+      return result.changes !== 0n && result.changes !== 0;
+    });
+  }
+
+  appendSessionMessage(input: AppendSessionMessageInput): StoredSessionMessage {
+    this.#assertOpen();
+    const id = input.id ?? `msg-${randomUUID()}`;
+    const timestamp = input.createdAt ?? nowIso();
+    return this.#transaction(() => {
+      const session = this.#db
+        .prepare("SELECT 1 AS present FROM sessions WHERE id = ?")
+        .get(input.sessionId);
+      if (session === undefined) {
+        throw new RunStoreError(`Session not found: ${input.sessionId}`);
+      }
+      const nextRow = this.#db
+        .prepare(
+          "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM session_messages WHERE session_id = ?"
+        )
+        .get(input.sessionId) as { next_seq?: unknown };
+      const seq = Number(nextRow.next_seq ?? 1);
+      this.#db
+        .prepare(
+          `INSERT INTO session_messages
+             (id, session_id, run_id, seq, kind, task_id, content, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.sessionId,
+          input.runId ?? null,
+          seq,
+          input.kind,
+          input.taskId ?? null,
+          input.content,
+          timestamp
+        );
+      this.#db
+        .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
+        .run(timestamp, input.sessionId);
+      return {
+        id,
+        sessionId: input.sessionId,
+        runId: input.runId ?? null,
+        seq,
+        kind: input.kind,
+        taskId: input.taskId ?? null,
+        content: input.content,
+        createdAt: timestamp
+      };
+    });
+  }
+
+  listSessionMessages(
+    sessionId: string,
+    options: { limit?: number; afterSeq?: number } = {}
+  ): StoredSessionMessage[] {
+    this.#assertOpen();
+    const afterSeq = options.afterSeq ?? 0;
+    if (options.limit !== undefined && options.limit > 0) {
+      const rows = this.#db
+        .prepare(
+          `SELECT * FROM (
+             SELECT * FROM session_messages
+             WHERE session_id = ? AND seq > ?
+             ORDER BY seq DESC
+             LIMIT ?
+           ) ORDER BY seq ASC`
+        )
+        .all(sessionId, afterSeq, Math.floor(options.limit)) as SqliteRow[];
+      return rows.map((row) => this.#mapSessionMessage(row));
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM session_messages
+         WHERE session_id = ? AND seq > ?
+         ORDER BY seq ASC`
+      )
+      .all(sessionId, afterSeq) as SqliteRow[];
+    return rows.map((row) => this.#mapSessionMessage(row));
+  }
+
+  saveMemory(input: SaveMemoryInput): StoredMemory {
+    this.#assertOpen();
+    const content = input.content.trim();
+    if (content.length === 0) {
+      throw new RunStoreError("Memory content must not be empty");
+    }
+    const scopeKey = normalizeScopeKey(input.scope, input.scopeKey);
+    const memoryKey =
+      input.memoryKey !== undefined && input.memoryKey !== null
+        ? input.memoryKey.trim() || null
+        : null;
+    const tags = normalizeTags(input.tags ?? []);
+    const confidence = clampConfidence(input.confidence ?? 0.8);
+    const timestamp = nowIso();
+
+    const savedId = this.#transaction(() => {
+      let targetId = input.id ?? `mem-${randomUUID()}`;
+      if (memoryKey !== null) {
+        const existing = this.#db
+          .prepare(
+            `SELECT id FROM memories
+             WHERE scope = ? AND scope_key = ? AND memory_key = ?`
+          )
+          .get(input.scope, scopeKey, memoryKey) as { id?: unknown } | undefined;
+        if (typeof existing?.id === "string") {
+          targetId = existing.id;
+        }
+      }
+
+      const existingById = this.#db
+        .prepare("SELECT id FROM memories WHERE id = ?")
+        .get(targetId) as { id?: unknown } | undefined;
+
+      if (existingById !== undefined) {
+        this.#db
+          .prepare(
+            `UPDATE memories
+             SET scope = ?, scope_key = ?, kind = ?, memory_key = ?, content = ?,
+                 tags_json = ?, confidence = ?, source_run_id = COALESCE(?, source_run_id),
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            input.scope,
+            scopeKey,
+            input.kind,
+            memoryKey,
+            content,
+            JSON.stringify(tags),
+            confidence,
+            input.sourceRunId ?? null,
+            timestamp,
+            targetId
+          );
+        this.#db
+          .prepare("DELETE FROM memories_fts WHERE memory_id = ?")
+          .run(targetId);
+      } else {
+        this.#db
+          .prepare(
+            `INSERT INTO memories
+               (id, scope, scope_key, kind, memory_key, content, tags_json, confidence, source_run_id, created_at, updated_at, last_used_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+          )
+          .run(
+            targetId,
+            input.scope,
+            scopeKey,
+            input.kind,
+            memoryKey,
+            content,
+            JSON.stringify(tags),
+            confidence,
+            input.sourceRunId ?? null,
+            timestamp,
+            timestamp
+          );
+      }
+
+      this.#db
+        .prepare(
+          `INSERT INTO memories_fts (memory_id, content, tags, memory_key)
+           VALUES (?, ?, ?, ?)`
+        )
+        .run(targetId, content, tags.join(" "), memoryKey ?? "");
+
+      return targetId;
+    });
+
+    return this.getMemory(savedId)!;
+  }
+
+  getMemory(id: string): StoredMemory | null {
+    this.#assertOpen();
+    const row = this.#db
+      .prepare("SELECT * FROM memories WHERE id = ?")
+      .get(id) as SqliteRow | undefined;
+    return row === undefined ? null : this.#mapMemory(row);
+  }
+
+  listMemories(filter: ListMemoriesFilter = {}): StoredMemory[] {
+    this.#assertOpen();
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter.scope !== undefined) {
+      clauses.push("scope = ?");
+      params.push(filter.scope);
+    }
+    if (filter.scopeKey !== undefined) {
+      clauses.push("scope_key = ?");
+      params.push(
+        filter.scope === "project" ? resolve(filter.scopeKey) : filter.scopeKey
+      );
+    }
+    if (filter.kind !== undefined) {
+      clauses.push("kind = ?");
+      params.push(filter.kind);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit =
+      filter.limit !== undefined && filter.limit > 0
+        ? `LIMIT ${Math.floor(filter.limit)}`
+        : "";
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM memories ${where} ORDER BY updated_at DESC, created_at DESC ${limit}`
+      )
+      .all(...params) as SqliteRow[];
+    return rows.map((row) => this.#mapMemory(row));
+  }
+
+  searchMemories(
+    query: string,
+    options: SearchMemoriesOptions = {}
+  ): StoredMemory[] {
+    this.#assertOpen();
+    const limit = Math.max(1, Math.floor(options.limit ?? 12));
+    const scopes = (options.scopes ?? []).map(({ scope, scopeKey }) => ({
+      scope,
+      scopeKey: normalizeScopeKey(scope, scopeKey)
+    }));
+
+    const scopeFilterSql = (tableAlias: string): { sql: string; params: string[] } => {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (scopes.length > 0) {
+        const pairs = scopes.map(() => `(${tableAlias}.scope = ? AND ${tableAlias}.scope_key = ?)`);
+        clauses.push(`(${pairs.join(" OR ")})`);
+        for (const item of scopes) {
+          params.push(item.scope, item.scopeKey);
+        }
+      }
+      if (options.kind !== undefined) {
+        clauses.push(`${tableAlias}.kind = ?`);
+        params.push(options.kind);
+      }
+      return {
+        sql: clauses.length > 0 ? clauses.join(" AND ") : "1 = 1",
+        params
+      };
+    };
+
+    const collected = new Map<string, StoredMemory>();
+    const ftsQuery = buildFtsQuery(query);
+    if (ftsQuery.length > 0) {
+      const filter = scopeFilterSql("m");
+      try {
+        const rows = this.#db
+          .prepare(
+            `SELECT m.*
+             FROM memories_fts f
+             JOIN memories m ON m.id = f.memory_id
+             WHERE memories_fts MATCH ? AND ${filter.sql}
+             ORDER BY bm25(memories_fts), m.confidence DESC, m.updated_at DESC
+             LIMIT ?`
+          )
+          .all(ftsQuery, ...filter.params, limit) as SqliteRow[];
+        for (const row of rows) {
+          const memory = this.#mapMemory(row);
+          collected.set(memory.id, memory);
+        }
+      } catch {
+        // Fall through to LIKE matching on exotic punctuation queries.
+      }
+    }
+
+    // Substring fallback ensures CJK/Chinese terms and short tokens still match reliably.
+    if (collected.size < limit) {
+      const terms = extractSearchTerms(query);
+      if (terms.length > 0) {
+        const filter = scopeFilterSql("m");
+        const likeClauses = terms.map(
+          () => "(LOWER(m.content) LIKE ? OR LOWER(m.tags_json) LIKE ? OR LOWER(COALESCE(m.memory_key, '')) LIKE ?)"
+        );
+        const likeParams = terms.flatMap((term) => {
+          const pattern = `%${term}%`;
+          return [pattern, pattern, pattern];
+        });
+        const rows = this.#db
+          .prepare(
+            `SELECT m.*
+             FROM memories m
+             WHERE (${likeClauses.join(" OR ")}) AND ${filter.sql}
+             ORDER BY m.confidence DESC, m.updated_at DESC
+             LIMIT ?`
+          )
+          .all(...likeParams, ...filter.params, limit) as SqliteRow[];
+        for (const row of rows) {
+          const memory = this.#mapMemory(row);
+          if (!collected.has(memory.id)) {
+            collected.set(memory.id, memory);
+            if (collected.size >= limit) break;
+          }
+        }
+      }
+    }
+
+    return [...collected.values()].slice(0, limit);
+  }
+
+  touchMemories(ids: readonly string[]): void {
+    this.#assertOpen();
+    if (ids.length === 0) return;
+    const timestamp = nowIso();
+    this.#transaction(() => {
+      const stmt = this.#db.prepare(
+        "UPDATE memories SET last_used_at = ? WHERE id = ?"
+      );
+      for (const id of ids) {
+        stmt.run(timestamp, id);
+      }
+    });
+  }
+
+  deleteMemory(id: string): boolean {
+    this.#assertOpen();
+    return this.#transaction(() => {
+      this.#db.prepare("DELETE FROM memories_fts WHERE memory_id = ?").run(id);
+      const result = this.#db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+      return result.changes !== 0n && result.changes !== 0;
+    });
+  }
+
   close(): void {
     if (this.#closed) {
       return;
@@ -494,6 +1087,7 @@ export class SqliteRunStore implements RunStore {
     const plan = parseJson(row.plan_json);
     return {
       id: String(row.id),
+      sessionId: row.session_id == null ? null : String(row.session_id),
       goal: String(row.goal),
       cwd: String(row.cwd),
       status: String(row.status),
@@ -501,6 +1095,52 @@ export class SqliteRunStore implements RunStore {
       plan: plan === null ? null : teamPlanSchema.parse(plan),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at)
+    };
+  }
+
+  #mapSession(row: SqliteRow): StoredSession {
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      cwd: String(row.cwd),
+      summary: row.summary == null ? null : String(row.summary),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      archivedAt: row.archived_at == null ? null : String(row.archived_at)
+    };
+  }
+
+  #mapSessionMessage(row: SqliteRow): StoredSessionMessage {
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      runId: row.run_id == null ? null : String(row.run_id),
+      seq: Number(row.seq),
+      kind: String(row.kind) as SessionMessageKind,
+      taskId: row.task_id == null ? null : String(row.task_id),
+      content: String(row.content),
+      createdAt: String(row.created_at)
+    };
+  }
+
+  #mapMemory(row: SqliteRow): StoredMemory {
+    const parsedTags = parseJson(row.tags_json);
+    const tags = Array.isArray(parsedTags)
+      ? parsedTags.filter((item): item is string => typeof item === "string")
+      : [];
+    return {
+      id: String(row.id),
+      scope: String(row.scope) as MemoryScope,
+      scopeKey: String(row.scope_key),
+      kind: String(row.kind) as MemoryKind,
+      memoryKey: row.memory_key == null ? null : String(row.memory_key),
+      content: String(row.content),
+      tags,
+      confidence: Number(row.confidence),
+      sourceRunId: row.source_run_id == null ? null : String(row.source_run_id),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      lastUsedAt: row.last_used_at == null ? null : String(row.last_used_at)
     };
   }
 
@@ -535,4 +1175,58 @@ export class SqliteRunStore implements RunStore {
       updatedAt: String(row.updated_at)
     };
   }
+}
+
+function normalizeScopeKey(scope: MemoryScope, scopeKey?: string): string {
+  if (scope === "global") return "";
+  const raw = (scopeKey ?? "").trim();
+  if (scope === "project" && raw.length > 0) {
+    return resolve(raw);
+  }
+  return raw;
+}
+
+function normalizeTags(tags: readonly string[]): string[] {
+  const unique = new Set<string>();
+  for (const tag of tags) {
+    const trimmed = tag.trim().toLowerCase();
+    if (trimmed.length > 0) unique.add(trimmed);
+  }
+  return [...unique];
+}
+
+function clampConfidence(value: number): number {
+  if (!Number.isFinite(value)) return 0.8;
+  return Math.max(0, Math.min(1, value));
+}
+
+function buildFtsQuery(raw: string): string {
+  const tokens = raw
+    .toLowerCase()
+    .match(/[a-z0-9_]+/g);
+  if (!tokens || tokens.length === 0) return "";
+  const unique = [...new Set(tokens.filter((token) => token.length >= 2))].slice(0, 12);
+  if (unique.length === 0) return "";
+  return unique.map((token) => `"${token}"*`).join(" OR ");
+}
+
+function extractSearchTerms(raw: string): string[] {
+  const lowered = raw.trim().toLowerCase();
+  if (lowered.length === 0) return [];
+  const terms = new Set<string>();
+  for (const match of lowered.matchAll(/[a-z0-9_.-]{2,}|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,}/gu)) {
+    terms.add(match[0]);
+    // Also add 2-char CJK chunks for Chinese phrases so partial matches work.
+    if (/^[\p{Script=Han}]{3,}$/u.test(match[0])) {
+      const chars = [...match[0]];
+      for (let i = 0; i < Math.min(chars.length - 1, 6); i += 1) {
+        terms.add(`${chars[i]}${chars[i + 1]}`);
+      }
+    }
+    if (terms.size >= 12) break;
+  }
+  if (terms.size === 0 && lowered.length >= 1) {
+    terms.add(lowered.slice(0, 32));
+  }
+  return [...terms].slice(0, 12);
 }
