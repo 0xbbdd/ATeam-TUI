@@ -3,8 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  checkPluginUpdatesText,
+  pinLocalPluginText,
   pluginListText,
-  setLocalPluginEnabled
+  rollbackLocalPluginText,
+  setLocalPluginEnabled,
+  setPluginAutoUpdateText,
+  unpinLocalPluginText,
+  updateLocalPluginsText
 } from "../../src/cli/plugins.js";
 import { PLUGIN_API_VERSION } from "../../src/plugins/index.js";
 
@@ -69,5 +75,76 @@ describe("CLI plugin management", () => {
     await expect(
       setLocalPluginEnabled("@local/missing", false, { home })
     ).rejects.toThrow("Unknown plugin: @local/missing");
+  });
+
+  it("checks, pins, updates, rolls back, and configures auto-update", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ateam-cli-plugins-upd-"));
+    const upstream = await mkdtemp(join(tmpdir(), "ateam-cli-plugins-src-"));
+    tempDirs.push(home, upstream);
+
+    const directory = join(home, "plugins", "hello");
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      join(directory, "plugin.json"),
+      JSON.stringify({
+        id: "@local/hello",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION,
+        main: "./index.mjs",
+        source: { type: "local", path: upstream }
+      }),
+      "utf8"
+    );
+    await writeFile(
+      join(directory, "index.mjs"),
+      `export function activate() {}`,
+      "utf8"
+    );
+    await writeFile(
+      join(upstream, "plugin.json"),
+      JSON.stringify({
+        id: "@local/hello",
+        version: "1.3.0",
+        apiVersion: PLUGIN_API_VERSION,
+        main: "./index.mjs",
+        source: { type: "local", path: upstream }
+      }),
+      "utf8"
+    );
+    await writeFile(
+      join(upstream, "index.mjs"),
+      `export function activate() {}`,
+      "utf8"
+    );
+
+    const checked = await checkPluginUpdatesText({ home });
+    expect(checked).toContain("@local/hello@1.0.0 -> 1.3.0");
+
+    const pinned = await pinLocalPluginText("@local/hello", undefined, { home });
+    expect(pinned).toContain("Pinned @local/hello at 1.0.0.");
+    expect(pinned).toContain("pinned: 1.0.0");
+
+    const skippedAll = await updateLocalPluginsText(undefined, { home });
+    expect(skippedAll).toContain("Skipped @local/hello: Pinned at 1.0.0.");
+
+    const unpinned = await unpinLocalPluginText("@local/hello", { home });
+    expect(unpinned).toContain("Unpinned @local/hello.");
+
+    const updated = await updateLocalPluginsText("@local/hello", { home });
+    expect(updated).toContain("Updated @local/hello: 1.0.0 -> 1.3.0.");
+    expect(updated).toContain("@local/hello@1.3.0");
+
+    const rolled = await rollbackLocalPluginText("@local/hello", { home });
+    expect(rolled).toContain("Rolled back @local/hello: 1.3.0 -> 1.0.0.");
+    expect(rolled).toContain("@local/hello@1.0.0");
+
+    const autoOn = await setPluginAutoUpdateText(
+      { enabled: true, intervalMinutes: 30, autoApply: true },
+      { home }
+    );
+    expect(autoOn).toContain("Auto-update: on (auto-apply, every 30m");
+
+    const autoOff = await setPluginAutoUpdateText({ enabled: false }, { home });
+    expect(autoOff).toContain("Auto-update: off (interval: 30m)");
   });
 });

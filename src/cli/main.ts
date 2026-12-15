@@ -17,9 +17,15 @@ import { createTuiStore, runTui } from "../tui/index.js";
 import { createFileController } from "./file-controller.js";
 import { createManagementController } from "./management.js";
 import {
+  checkPluginUpdatesText,
+  pinLocalPluginText,
   pluginListText,
   reloadPluginsText,
-  setLocalPluginEnabled
+  rollbackLocalPluginText,
+  setLocalPluginEnabled,
+  setPluginAutoUpdateText,
+  unpinLocalPluginText,
+  updateLocalPluginsText
 } from "./plugins.js";
 import { TuiTerminalController } from "./terminal-controller.js";
 import {
@@ -66,6 +72,80 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       process.stdout.write(`${await reloadPluginsText()}\n`);
     });
 
+  plugin
+    .command("check")
+    .description("check local plugins for available updates")
+    .action(async () => {
+      process.stdout.write(`${await checkPluginUpdatesText()}\n`);
+    });
+
+  plugin
+    .command("update")
+    .argument("[id]", "plugin id to update (omit to update all)")
+    .option("-f, --force", "override version pin or reinstall same version", false)
+    .description("update one or all local plugins")
+    .action(async (id: string | undefined, opts: { force?: boolean }) => {
+      process.stdout.write(
+        `${await updateLocalPluginsText(id, { force: opts.force === true })}\n`
+      );
+    });
+
+  plugin
+    .command("rollback")
+    .argument("<id>", "plugin id")
+    .description("roll back a local plugin to its previous backup")
+    .action(async (id: string) => {
+      process.stdout.write(`${await rollbackLocalPluginText(id)}\n`);
+    });
+
+  plugin
+    .command("pin")
+    .argument("<id>", "plugin id")
+    .argument("[version]", "SemVer version to pin (defaults to current)")
+    .description("pin a local plugin version to prevent updates")
+    .action(async (id: string, version: string | undefined) => {
+      process.stdout.write(`${await pinLocalPluginText(id, version)}\n`);
+    });
+
+  plugin
+    .command("unpin")
+    .argument("<id>", "plugin id")
+    .description("remove version pin from a local plugin")
+    .action(async (id: string) => {
+      process.stdout.write(`${await unpinLocalPluginText(id)}\n`);
+    });
+
+  plugin
+    .command("auto-update")
+    .argument("[mode]", "on | off | status")
+    .option("--interval <minutes>", "check interval in minutes")
+    .option("--apply", "automatically install compatible updates")
+    .option("--notify-only", "only check and notify without auto-installing")
+    .description("configure automatic plugin update checks")
+    .action(
+      async (
+        mode: string | undefined,
+        opts: { interval?: string; apply?: boolean; notifyOnly?: boolean }
+      ) => {
+        const patch: {
+          enabled?: boolean;
+          intervalMinutes?: number;
+          autoApply?: boolean;
+        } = {};
+        if (mode === "on") patch.enabled = true;
+        else if (mode === "off") patch.enabled = false;
+        else if (mode !== undefined && mode !== "status") {
+          throw new Error(`Invalid auto-update mode "${mode}". Use on, off, or status.`);
+        }
+        if (opts.interval !== undefined) {
+          patch.intervalMinutes = Number(opts.interval);
+        }
+        if (opts.apply) patch.autoApply = true;
+        if (opts.notifyOnly) patch.autoApply = false;
+        process.stdout.write(`${await setPluginAutoUpdateText(patch)}\n`);
+      }
+    );
+
   program
     .name("ateam")
     .description("ATeam-TUI unified planner-worker agent workbench")
@@ -96,6 +176,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         builtins: createBuiltinPlugins()
       });
       await pluginHost.load();
+      pluginHost.startAutoUpdater();
       const pluginRegistry = pluginHost.registry;
       const configuredHarnesses = mergeHarnesses([
         ...ensured.config.harnesses,
