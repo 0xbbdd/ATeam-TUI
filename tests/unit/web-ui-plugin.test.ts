@@ -146,12 +146,48 @@ describe("built-in Web UI plugin", () => {
       maxConcurrency: 4,
       agents: [],
       runs: [],
+      sessions: [
+        {
+          id: "session-1",
+          title: "Initial session",
+          cwd: dir,
+          status: "completed",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+          messageCount: 1
+        }
+      ],
+      memories: [
+        {
+          id: "mem-1",
+          scope: "project" as const,
+          scopeKey: dir,
+          kind: "fact" as const,
+          content: "Use pnpm",
+          tags: [],
+          confidence: 0.9,
+          updatedAt: "2026-12-15T00:00:00.000Z"
+        }
+      ],
       pluginRoot: "/tmp/plugins",
       plugins: []
     };
     const save = vi.fn(async () => snapshot);
     const setPluginEnabled = vi.fn(async () => snapshot);
     const reloadPlugins = vi.fn(async () => snapshot);
+    const addMemory = vi.fn(async () => snapshot);
+    const deleteMemory = vi.fn(async () => snapshot);
+    const loadSession = vi.fn(async (id: string) => ({
+      session: snapshot.sessions[0]!,
+      messages: [
+        {
+          id: "msg-1",
+          kind: "user" as const,
+          content: `Loaded from ${id}`,
+          createdAt: "2026-12-15T00:00:00.000Z"
+        }
+      ]
+    }));
     const bridge: TuiWebBridge = {
       store,
       fileController: createFileController(dir),
@@ -162,7 +198,10 @@ describe("built-in Web UI plugin", () => {
         updateAgent: save,
         installAll: save,
         setPluginEnabled,
-        reloadPlugins
+        reloadPlugins,
+        loadSession,
+        addMemory,
+        deleteMemory
       },
       submitGoal: () => true,
       navigate: () => undefined,
@@ -228,6 +267,48 @@ describe("built-in Web UI plugin", () => {
     });
     expect(reloadRes.status).toBe(200);
     expect(reloadPlugins).toHaveBeenCalledTimes(1);
+
+    // Sessions and memories endpoints work and sync store state.
+    const openSessionRes = await fetch(`${origin}/api/sessions/open`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ id: "session-1" })
+    });
+    expect(openSessionRes.status).toBe(200);
+    expect(loadSession).toHaveBeenCalledWith("session-1");
+    expect(store.getSnapshot().sessionId).toBe("session-1");
+    expect(store.getSnapshot().transcript[0]?.text).toBe("Loaded from session-1");
+
+    const addMemRes = await fetch(`${origin}/api/memories`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        scope: "project",
+        kind: "preference",
+        content: "Use strict types"
+      })
+    });
+    expect(addMemRes.status).toBe(201);
+    expect(addMemory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "project",
+        kind: "preference",
+        content: "Use strict types"
+      })
+    );
+
+    const delMemRes = await fetch(`${origin}/api/memories?id=mem-1`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer test-token" }
+    });
+    expect(delMemRes.status).toBe(200);
+    expect(deleteMemory).toHaveBeenCalledWith("mem-1");
 
     // Open an SSE stream and verify dispose() completes without hanging.
     const sseAbort = new AbortController();
