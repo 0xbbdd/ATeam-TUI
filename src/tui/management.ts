@@ -85,6 +85,13 @@ export interface TuiMemoryInput {
   tags?: string[];
 }
 
+export interface TuiPluginAutoUpdateConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  autoApply: boolean;
+  lastCheckedAt?: string;
+}
+
 export interface TuiPluginStatus {
   id: string;
   version: string | null;
@@ -94,6 +101,13 @@ export interface TuiPluginStatus {
   loaded: boolean;
   contributionCount: number;
   error?: string;
+  ateamVersion?: string;
+  sourceType?: "local" | "git" | "manifest" | "none";
+  pinnedVersion?: string;
+  availableVersion?: string;
+  previousVersion?: string;
+  updatable?: boolean;
+  rollbackAvailable?: boolean;
 }
 
 export interface TuiManagementSnapshot {
@@ -110,6 +124,7 @@ export interface TuiManagementSnapshot {
   memories?: TuiMemoryRecord[];
   pluginRoot?: string;
   plugins?: TuiPluginStatus[];
+  pluginAutoUpdate?: TuiPluginAutoUpdateConfig;
 }
 
 export type TuiManagementUpdate = Pick<
@@ -135,6 +150,16 @@ export interface TuiManagementController {
   installAll(): Promise<TuiManagementSnapshot>;
   setPluginEnabled?(id: string, enabled: boolean): Promise<TuiManagementSnapshot>;
   reloadPlugins?(): Promise<TuiManagementSnapshot>;
+  checkPluginUpdates?(): Promise<TuiManagementSnapshot>;
+  updatePlugin?(id: string): Promise<TuiManagementSnapshot>;
+  updateAllPlugins?(): Promise<TuiManagementSnapshot>;
+  rollbackPlugin?(id: string): Promise<TuiManagementSnapshot>;
+  togglePluginPin?(id: string): Promise<TuiManagementSnapshot>;
+  setPluginAutoUpdate?(
+    patch: Partial<
+      Pick<TuiPluginAutoUpdateConfig, "enabled" | "intervalMinutes" | "autoApply">
+    >
+  ): Promise<TuiManagementSnapshot>;
   createSession?(cwd: string, title?: string): Promise<TuiSessionSummary>;
   loadSession?(sessionId: string): Promise<TuiSessionDetail | null>;
   deleteSession?(sessionId: string): Promise<TuiManagementSnapshot>;

@@ -8,9 +8,17 @@ import {
 } from "../adapters/index.js";
 import type { HarnessDescriptor } from "../adapters/types.js";
 import {
+  DEFAULT_PLUGIN_AUTO_UPDATE,
+  checkAllPluginUpdates,
   discoverPluginPackages,
+  pinPluginVersion,
   readPluginState,
+  rollbackPlugin,
+  setPluginAutoUpdate,
   setPluginEnabled,
+  unpinPluginVersion,
+  updateAllPlugins,
+  updatePlugin,
   type PluginHost,
   type PluginRegistry,
   type PluginStatus
@@ -33,6 +41,7 @@ import type {
   TuiMemoryInput,
   TuiMemoryRecord,
   TuiPermissionPolicy,
+  TuiPluginAutoUpdateConfig,
   TuiPluginStatus,
   TuiSessionDetail,
   TuiSessionSummary
@@ -65,28 +74,53 @@ export function createManagementController(
   const readPluginsSnapshot = async (): Promise<{
     pluginRoot: string;
     plugins: TuiPluginStatus[];
+    pluginAutoUpdate: TuiPluginAutoUpdateConfig;
   }> => {
     if (options.pluginHost) {
       const snapshot = options.pluginHost.snapshot ?? (await options.pluginHost.load());
+      const auto = snapshot.autoUpdate ?? options.pluginHost.autoUpdateConfig;
       return {
         pluginRoot: snapshot.root,
-        plugins: snapshot.plugins.map(toTuiPluginStatus)
+        plugins: snapshot.plugins.map(toTuiPluginStatus),
+        pluginAutoUpdate: {
+          enabled: auto.enabled,
+          intervalMinutes: auto.intervalMinutes,
+          autoApply: auto.autoApply,
+          ...(auto.lastCheckedAt ? { lastCheckedAt: auto.lastCheckedAt } : {})
+        }
       };
     }
     const root = resolvePluginRoot();
     const discovery = await discoverPluginPackages(root);
     const state = await readPluginState(root);
     const disabled = new Set(state.disabled);
+    const auto = state.autoUpdate ?? DEFAULT_PLUGIN_AUTO_UPDATE;
     const plugins: TuiPluginStatus[] = [
-      ...discovery.plugins.map((plugin) => ({
-        id: plugin.manifest.id,
-        version: plugin.manifest.version,
-        path: plugin.directory,
-        builtin: false,
-        enabled: !disabled.has(plugin.manifest.id),
-        loaded: false,
-        contributionCount: 0
-      })),
+      ...discovery.plugins.map((plugin) => {
+        const record = state.records?.[plugin.manifest.id];
+        const pinnedVersion =
+          state.pinned?.[plugin.manifest.id] ?? record?.pinnedVersion;
+        const availableVersion = record?.availableVersion;
+        return {
+          id: plugin.manifest.id,
+          version: plugin.manifest.version,
+          path: plugin.directory,
+          builtin: false,
+          enabled: !disabled.has(plugin.manifest.id),
+          loaded: false,
+          contributionCount: 0,
+          ...(plugin.manifest.ateamVersion
+            ? { ateamVersion: plugin.manifest.ateamVersion }
+            : {}),
+          sourceType: plugin.manifest.source?.type ?? ("none" as const),
+          ...(pinnedVersion ? { pinnedVersion } : {}),
+          ...(availableVersion ? { availableVersion, updatable: true } : {}),
+          ...(record?.previousVersion
+            ? { previousVersion: record.previousVersion }
+            : {}),
+          ...(record?.backupPath ? { rollbackAvailable: true } : {})
+        };
+      }),
       ...discovery.errors.map((error) => ({
         id: error.directory.split(/[\\/]/).at(-1) ?? error.directory,
         version: null,
@@ -98,7 +132,16 @@ export function createManagementController(
         error: error.error
       }))
     ].sort((left, right) => left.id.localeCompare(right.id));
-    return { pluginRoot: root, plugins };
+    return {
+      pluginRoot: root,
+      plugins,
+      pluginAutoUpdate: {
+        enabled: auto.enabled,
+        intervalMinutes: auto.intervalMinutes,
+        autoApply: auto.autoApply,
+        ...(auto.lastCheckedAt ? { lastCheckedAt: auto.lastCheckedAt } : {})
+      }
+    };
   };
 
   const refresh = async (): Promise<TuiManagementSnapshot> => {
@@ -199,7 +242,8 @@ export function createManagementController(
       sessions,
       memories,
       pluginRoot: pluginInfo.pluginRoot,
-      plugins: pluginInfo.plugins
+      plugins: pluginInfo.plugins,
+      pluginAutoUpdate: pluginInfo.pluginAutoUpdate
     };
   };
 
@@ -324,6 +368,63 @@ export function createManagementController(
       }
       return refresh();
     },
+    async checkPluginUpdates(): Promise<TuiManagementSnapshot> {
+      if (options.pluginHost) {
+        await options.pluginHost.checkUpdates();
+      } else {
+        await checkAllPluginUpdates(resolvePluginRoot());
+      }
+      return refresh();
+    },
+    async updatePlugin(id: string): Promise<TuiManagementSnapshot> {
+      if (options.pluginHost) {
+        await options.pluginHost.updatePlugin(id);
+      } else {
+        await updatePlugin(resolvePluginRoot(), id);
+      }
+      return refresh();
+    },
+    async updateAllPlugins(): Promise<TuiManagementSnapshot> {
+      if (options.pluginHost) {
+        await options.pluginHost.updateAllPlugins();
+      } else {
+        await updateAllPlugins(resolvePluginRoot());
+      }
+      return refresh();
+    },
+    async rollbackPlugin(id: string): Promise<TuiManagementSnapshot> {
+      if (options.pluginHost) {
+        await options.pluginHost.rollbackPlugin(id);
+      } else {
+        await rollbackPlugin(resolvePluginRoot(), id);
+      }
+      return refresh();
+    },
+    async togglePluginPin(id: string): Promise<TuiManagementSnapshot> {
+      const root = resolvePluginRoot();
+      const state = await readPluginState(root);
+      const isPinned = Boolean(state.pinned?.[id]);
+      if (options.pluginHost) {
+        if (isPinned) await options.pluginHost.unpinPlugin(id);
+        else await options.pluginHost.pinPlugin(id);
+      } else {
+        if (isPinned) await unpinPluginVersion(root, id);
+        else await pinPluginVersion(root, id);
+      }
+      return refresh();
+    },
+    async setPluginAutoUpdate(
+      patch: Partial<
+        Pick<TuiPluginAutoUpdateConfig, "enabled" | "intervalMinutes" | "autoApply">
+      >
+    ): Promise<TuiManagementSnapshot> {
+      if (options.pluginHost) {
+        await options.pluginHost.setAutoUpdate(patch);
+      } else {
+        await setPluginAutoUpdate(resolvePluginRoot(), patch);
+      }
+      return refresh();
+    },
     async createSession(
       cwd: string,
       title?: string
@@ -428,7 +529,18 @@ function toTuiPluginStatus(plugin: PluginStatus): TuiPluginStatus {
     enabled: plugin.enabled,
     loaded: plugin.loaded,
     contributionCount: plugin.contributionCount,
-    ...(plugin.error === null ? {} : { error: plugin.error })
+    ...(plugin.error === null ? {} : { error: plugin.error }),
+    ...(plugin.ateamVersion ? { ateamVersion: plugin.ateamVersion } : {}),
+    ...(plugin.sourceType ? { sourceType: plugin.sourceType } : {}),
+    ...(plugin.pinnedVersion ? { pinnedVersion: plugin.pinnedVersion } : {}),
+    ...(plugin.availableVersion
+      ? { availableVersion: plugin.availableVersion }
+      : {}),
+    ...(plugin.previousVersion
+      ? { previousVersion: plugin.previousVersion }
+      : {}),
+    ...(plugin.updatable ? { updatable: true } : {}),
+    ...(plugin.rollbackAvailable ? { rollbackAvailable: true } : {})
   };
 }
 

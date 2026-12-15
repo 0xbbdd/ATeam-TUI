@@ -1338,4 +1338,126 @@ describe("ATeam TUI management workbench", () => {
     );
   });
 
+  it("checks, updates, pins, rolls back, and cycles auto-update in the Plugins tab", async () => {
+    let pluginState = {
+      id: "@local/demo",
+      version: "1.0.0",
+      path: "/home/test/.ateam/plugins/demo",
+      builtin: false,
+      enabled: true,
+      loaded: true,
+      contributionCount: 1,
+      availableVersion: undefined as string | undefined,
+      updatable: false,
+      pinnedVersion: undefined as string | undefined,
+      previousVersion: undefined as string | undefined,
+      rollbackAvailable: false
+    };
+    let autoUpdate = {
+      enabled: false,
+      intervalMinutes: 60,
+      autoApply: false
+    };
+    const buildSnap = () =>
+      managementSnapshot({
+        pluginRoot: "/home/test/.ateam/plugins",
+        plugins: [{ ...pluginState }],
+        pluginAutoUpdate: { ...autoUpdate }
+      });
+
+    const { controller } = createManagementController(buildSnap());
+    controller.refresh = vi.fn(async () => buildSnap());
+    controller.checkPluginUpdates = vi.fn(async () => {
+      pluginState = { ...pluginState, availableVersion: "1.2.0", updatable: true };
+      return buildSnap();
+    });
+    controller.updatePlugin = vi.fn(async () => {
+      pluginState = {
+        ...pluginState,
+        version: "1.2.0",
+        previousVersion: "1.0.0",
+        availableVersion: undefined,
+        updatable: false,
+        rollbackAvailable: true
+      };
+      return buildSnap();
+    });
+    controller.rollbackPlugin = vi.fn(async () => {
+      pluginState = {
+        ...pluginState,
+        version: "1.0.0",
+        previousVersion: "1.2.0",
+        rollbackAvailable: true
+      };
+      return buildSnap();
+    });
+    controller.togglePluginPin = vi.fn(async () => {
+      pluginState = {
+        ...pluginState,
+        pinnedVersion: pluginState.pinnedVersion ? undefined : pluginState.version
+      };
+      return buildSnap();
+    });
+    controller.setPluginAutoUpdate = vi.fn(async (patch) => {
+      autoUpdate = { ...autoUpdate, ...patch };
+      return buildSnap();
+    });
+
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        viewport={{ columns: 100, rows: 30 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+
+    // Navigate Dashboard -> Plugins (5 steps forward)
+    await moveTab(app, "next", 5);
+    await waitFor(() => expect(frame(app)).toContain("Plugin management"));
+
+    // Check updates with 'c'
+    app.stdin.write("c");
+    await waitFor(() => {
+      expect(controller.checkPluginUpdates).toHaveBeenCalledTimes(1);
+      expect(frame(app)).toContain("Found 1 plugin update.");
+      expect(frame(app)).toContain("↑1.2.0");
+    });
+
+    // Update selected plugin with 'u'
+    app.stdin.write("u");
+    await waitFor(() => {
+      expect(controller.updatePlugin).toHaveBeenCalledWith("@local/demo");
+      expect(frame(app)).toContain("Updated @local/demo.");
+      expect(frame(app)).toContain("@1.2.0");
+    });
+
+    // Rollback selected plugin with 'b'
+    app.stdin.write("b");
+    await waitFor(() => {
+      expect(controller.rollbackPlugin).toHaveBeenCalledWith("@local/demo");
+      expect(frame(app)).toContain("Rolled back @local/demo.");
+      expect(frame(app)).toContain("@1.0.0");
+    });
+
+    // Pin selected plugin with 'p'
+    app.stdin.write("p");
+    await waitFor(() => {
+      expect(controller.togglePluginPin).toHaveBeenCalledWith("@local/demo");
+      expect(frame(app)).toContain("Pinned @local/demo.");
+      expect(frame(app)).toContain("pinned:1.0.0");
+    });
+
+    // Cycle auto-update with 'a' (off -> notify-only)
+    app.stdin.write("a");
+    await waitFor(() => {
+      expect(controller.setPluginAutoUpdate).toHaveBeenCalledWith({
+        enabled: true,
+        autoApply: false
+      });
+      expect(frame(app)).toContain("Auto-update: notify-only.");
+    });
+  });
+
 });

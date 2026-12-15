@@ -29,6 +29,7 @@ import type {
   TuiMemoryRecord,
   TuiMemoryScope,
   TuiPermissionPolicy,
+  TuiPluginAutoUpdateConfig,
   TuiPluginStatus,
   TuiRunSummary,
   TuiTab
@@ -912,6 +913,227 @@ export function ATeamApp({
     }
   }, [managementController]);
 
+  const checkSelectedPluginUpdates = useCallback(async (): Promise<void> => {
+    if (!managementController?.checkPluginUpdates) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin update check is not connected."
+      });
+      return;
+    }
+    setPluginActionState({
+      status: "working",
+      message: "Checking plugin updates…"
+    });
+    try {
+      const next = await managementController.checkPluginUpdates();
+      if (!mountedRef.current) return;
+      setManagement(next);
+      const count = (next.plugins ?? []).filter((plugin) => plugin.updatable).length;
+      setPluginActionState({
+        status: "done",
+        message:
+          count > 0
+            ? `Found ${count} plugin update${count === 1 ? "" : "s"}.`
+            : "All plugins are up to date."
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Update check failed: ${errorMessage(error)}`
+      });
+    }
+  }, [managementController]);
+
+  const updateSelectedPlugin = useCallback(async (): Promise<void> => {
+    const plugin = managedPlugins[clampedPluginIndex];
+    if (!plugin) return;
+    if (!managementController?.updatePlugin) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin updates are not connected."
+      });
+      return;
+    }
+    if (plugin.builtin) {
+      setPluginActionState({
+        status: "error",
+        message: `${plugin.id} is a built-in plugin.`
+      });
+      return;
+    }
+    setPluginActionState({
+      status: "working",
+      message: `Updating ${plugin.id}…`
+    });
+    try {
+      const next = await managementController.updatePlugin(plugin.id);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setPluginActionState({
+        status: "done",
+        message: `Updated ${plugin.id}.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Update failed: ${errorMessage(error)}`
+      });
+    }
+  }, [clampedPluginIndex, managedPlugins, managementController]);
+
+  const updateAllManagedPlugins = useCallback(async (): Promise<void> => {
+    if (!managementController?.updateAllPlugins) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin updates are not connected."
+      });
+      return;
+    }
+    setPluginActionState({
+      status: "working",
+      message: "Updating plugins…"
+    });
+    try {
+      const next = await managementController.updateAllPlugins();
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setPluginActionState({
+        status: "done",
+        message: "Plugin updates completed."
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Update all failed: ${errorMessage(error)}`
+      });
+    }
+  }, [managementController]);
+
+  const rollbackSelectedPlugin = useCallback(async (): Promise<void> => {
+    const plugin = managedPlugins[clampedPluginIndex];
+    if (!plugin) return;
+    if (!managementController?.rollbackPlugin) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin rollback is not connected."
+      });
+      return;
+    }
+    if (plugin.builtin) {
+      setPluginActionState({
+        status: "error",
+        message: `${plugin.id} is a built-in plugin.`
+      });
+      return;
+    }
+    setPluginActionState({
+      status: "working",
+      message: `Rolling back ${plugin.id}…`
+    });
+    try {
+      const next = await managementController.rollbackPlugin(plugin.id);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setPluginActionState({
+        status: "done",
+        message: `Rolled back ${plugin.id}.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Rollback failed: ${errorMessage(error)}`
+      });
+    }
+  }, [clampedPluginIndex, managedPlugins, managementController]);
+
+  const toggleSelectedPluginPin = useCallback(async (): Promise<void> => {
+    const plugin = managedPlugins[clampedPluginIndex];
+    if (!plugin) return;
+    if (!managementController?.togglePluginPin) {
+      setPluginActionState({
+        status: "error",
+        message: "Plugin pinning is not connected."
+      });
+      return;
+    }
+    if (plugin.builtin) {
+      setPluginActionState({
+        status: "error",
+        message: `${plugin.id} is a built-in plugin.`
+      });
+      return;
+    }
+    const wasPinned = Boolean(plugin.pinnedVersion);
+    setPluginActionState({
+      status: "working",
+      message: `${wasPinned ? "Unpinning" : "Pinning"} ${plugin.id}…`
+    });
+    try {
+      const next = await managementController.togglePluginPin(plugin.id);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setPluginActionState({
+        status: "done",
+        message: `${wasPinned ? "Unpinned" : "Pinned"} ${plugin.id}.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Pin failed: ${errorMessage(error)}`
+      });
+    }
+  }, [clampedPluginIndex, managedPlugins, managementController]);
+
+  const cyclePluginAutoUpdate = useCallback(async (): Promise<void> => {
+    if (!managementController?.setPluginAutoUpdate) {
+      setPluginActionState({
+        status: "error",
+        message: "Auto-update settings are not connected."
+      });
+      return;
+    }
+    const current = management.pluginAutoUpdate ?? {
+      enabled: false,
+      intervalMinutes: 60,
+      autoApply: false
+    };
+    const nextPatch = !current.enabled
+      ? { enabled: true, autoApply: false }
+      : !current.autoApply
+        ? { enabled: true, autoApply: true }
+        : { enabled: false, autoApply: false };
+    setPluginActionState({
+      status: "working",
+      message: "Updating auto-update policy…"
+    });
+    try {
+      const next = await managementController.setPluginAutoUpdate(nextPatch);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      const modeLabel = !nextPatch.enabled
+        ? "off"
+        : nextPatch.autoApply
+          ? "auto-apply"
+          : "notify-only";
+      setPluginActionState({
+        status: "done",
+        message: `Auto-update: ${modeLabel}.`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setPluginActionState({
+        status: "error",
+        message: `Auto-update failed: ${errorMessage(error)}`
+      });
+    }
+  }, [management.pluginAutoUpdate, managementController]);
+
   const allMemories = useMemo(
     () => management.memories ?? [],
     [management.memories]
@@ -1247,6 +1469,30 @@ export function ATeamApp({
       }
       if (input === "r" && !key.ctrl && !key.meta) {
         void reloadAllPlugins();
+        return;
+      }
+      if (input === "c" && !key.ctrl && !key.meta) {
+        void checkSelectedPluginUpdates();
+        return;
+      }
+      if (input === "u" && !key.ctrl && !key.meta) {
+        void updateSelectedPlugin();
+        return;
+      }
+      if (input === "U" && key.shift) {
+        void updateAllManagedPlugins();
+        return;
+      }
+      if (input === "b" && !key.ctrl && !key.meta) {
+        void rollbackSelectedPlugin();
+        return;
+      }
+      if (input === "p" && !key.ctrl && !key.meta) {
+        void toggleSelectedPluginPin();
+        return;
+      }
+      if (input === "a" && !key.ctrl && !key.meta) {
+        void cyclePluginAutoUpdate();
         return;
       }
       return;
@@ -1605,11 +1851,19 @@ export function ATeamApp({
             <PluginsPage
               plugins={managedPlugins}
               pluginRoot={management.pluginRoot ?? "~/.ateam/plugins"}
+              {...(management.pluginAutoUpdate
+                ? { autoUpdate: management.pluginAutoUpdate }
+                : {})}
               selectedIndex={clampedPluginIndex}
               actionState={pluginActionState}
               registerClick={registerClick}
               onToggleSelected={() => void toggleSelectedPlugin()}
               onReload={() => void reloadAllPlugins()}
+              onCheckUpdates={() => void checkSelectedPluginUpdates()}
+              onUpdateSelected={() => void updateSelectedPlugin()}
+              onRollbackSelected={() => void rollbackSelectedPlugin()}
+              onTogglePin={() => void toggleSelectedPluginPin()}
+              onCycleAutoUpdate={() => void cyclePluginAutoUpdate()}
             />
           ) : null}
           {activeTab === "memory" ? (
@@ -2370,23 +2624,36 @@ function RunsPage({ runs }: { runs: TuiRunSummary[] }): React.JSX.Element {
 function PluginsPage({
   plugins,
   pluginRoot,
+  autoUpdate,
   selectedIndex,
   actionState,
   registerClick,
   onToggleSelected,
-  onReload
+  onReload,
+  onCheckUpdates,
+  onUpdateSelected,
+  onRollbackSelected,
+  onTogglePin,
+  onCycleAutoUpdate
 }: {
   plugins: readonly TuiPluginStatus[];
   pluginRoot: string;
+  autoUpdate?: TuiPluginAutoUpdateConfig;
   selectedIndex: number;
   actionState: PluginActionState;
   registerClick: RegisterClick;
   onToggleSelected: () => void;
   onReload: () => void;
+  onCheckUpdates: () => void;
+  onUpdateSelected: () => void;
+  onRollbackSelected: () => void;
+  onTogglePin: () => void;
+  onCycleAutoUpdate: () => void;
 }): React.JSX.Element {
   const loaded = plugins.filter((plugin) => plugin.loaded).length;
   const disabled = plugins.filter((plugin) => !plugin.enabled).length;
   const errors = plugins.filter((plugin) => plugin.error !== undefined).length;
+  const updates = plugins.filter((plugin) => plugin.updatable).length;
   const selectedPlugin = plugins[selectedIndex];
   const toggleLabel =
     selectedPlugin && !selectedPlugin.builtin
@@ -2394,6 +2661,13 @@ function PluginsPage({
         ? " Disable selected "
         : " Enable selected "
       : " Toggle selected ";
+  const pinLabel =
+    selectedPlugin?.pinnedVersion ? " Unpin " : " Pin ";
+  const autoMode = !autoUpdate?.enabled
+    ? "off"
+    : autoUpdate.autoApply
+      ? `auto (${autoUpdate.intervalMinutes}m)`
+      : `notify (${autoUpdate.intervalMinutes}m)`;
 
   return (
     <Box
@@ -2407,15 +2681,19 @@ function PluginsPage({
         <Text bold color="cyan">
           Plugin management
         </Text>
-        <Text color={errors > 0 ? "red" : "green"}>
+        <Text color={errors > 0 ? "red" : updates > 0 ? "yellow" : "green"}>
           {loaded}/{plugins.length} loaded
           {disabled > 0 ? ` · ${disabled} disabled` : ""}
+          {updates > 0 ? ` · ${updates} update${updates === 1 ? "" : "s"}` : ""}
           {errors > 0 ? ` · ${errors} error${errors === 1 ? "" : "s"}` : ""}
         </Text>
       </Box>
-      <Text dimColor wrap="truncate-middle">
-        root {pluginRoot}
-      </Text>
+      <Box justifyContent="space-between">
+        <Text dimColor wrap="truncate-middle">
+          root {pluginRoot}
+        </Text>
+        <Text dimColor>auto-update: {autoMode}</Text>
+      </Box>
       {plugins.length === 0 ? (
         <Text dimColor>
           No plugins found. Add trusted local plugins under {pluginRoot}.
@@ -2429,7 +2707,7 @@ function PluginsPage({
           />
         ))
       )}
-      <Box marginTop={1}>
+      <Box marginTop={1} flexWrap="wrap">
         <Clickable
           id="plugin-toggle-selected"
           registerClick={registerClick}
@@ -2437,6 +2715,56 @@ function PluginsPage({
         >
           <Text color="black" backgroundColor="cyan" bold>
             {toggleLabel}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="plugin-check-updates"
+          registerClick={registerClick}
+          onClick={onCheckUpdates}
+        >
+          <Text color="black" backgroundColor="yellow" bold>
+            {" Check "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="plugin-update-selected"
+          registerClick={registerClick}
+          onClick={onUpdateSelected}
+        >
+          <Text color="black" backgroundColor="magenta" bold>
+            {" Update "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="plugin-rollback-selected"
+          registerClick={registerClick}
+          onClick={onRollbackSelected}
+        >
+          <Text color="black" backgroundColor="white" bold>
+            {" Rollback "}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="plugin-pin-selected"
+          registerClick={registerClick}
+          onClick={onTogglePin}
+        >
+          <Text color="black" backgroundColor="blue" bold>
+            {pinLabel}
+          </Text>
+        </Clickable>
+        <Text> </Text>
+        <Clickable
+          id="plugin-auto-update"
+          registerClick={registerClick}
+          onClick={onCycleAutoUpdate}
+        >
+          <Text color="black" backgroundColor="gray" bold>
+            {` Auto: ${autoMode} `}
           </Text>
         </Clickable>
         <Text> </Text>
@@ -2462,9 +2790,9 @@ function PluginsPage({
         }
       >
         {actionState.message ||
-          "↑/↓ select · Enter/e enable or disable · r reload · Ctrl+R refresh"}
+          "↑/↓ select · e toggle · c check · u/U update · b rollback · p pin · a auto · r reload"}
       </Text>
-      <Text dimColor>● loaded · ○ disabled · ✗ error · builtin/local</Text>
+      <Text dimColor>● loaded · ○ disabled · ✗ error · ↑ update · 📌 pinned</Text>
     </Box>
   );
 }
@@ -2497,6 +2825,12 @@ function PluginRow({
       : plugin.loaded
         ? `loaded (${plugin.contributionCount})`
         : "not loaded";
+  const badges: string[] = [];
+  if (plugin.pinnedVersion) badges.push(`pinned:${plugin.pinnedVersion}`);
+  if (plugin.availableVersion) badges.push(`↑${plugin.availableVersion}`);
+  if (plugin.rollbackAvailable && plugin.previousVersion) {
+    badges.push(`↩${plugin.previousVersion}`);
+  }
 
   return (
     <Box flexDirection="column">
@@ -2516,6 +2850,7 @@ function PluginRow({
           <Text bold>{plugin.id}</Text>
           <Text dimColor={!selected}>
             @{plugin.version ?? "?"} · {plugin.builtin ? "builtin" : "local"}
+            {badges.length > 0 ? ` · ${badges.join(" ")}` : ""}
           </Text>
         </Text>
         <Box flexShrink={0}>
@@ -2735,7 +3070,7 @@ function Footer({
         hint = activeTab === "agents"
           ? "↑/↓ select · i install · u update · I install all · Ctrl+B/E/T docks · q quit"
           : activeTab === "plugins"
-            ? "↑/↓ select · Enter/e toggle · r reload · Ctrl+B/E/T docks · q quit"
+            ? "↑/↓ select · e toggle · c check · u update · b rollback · p pin · a auto · r reload · q quit"
             : activeTab === "memory"
               ? "↑/↓ select · n add · d delete · f filter · Ctrl+B/E/T docks · q quit"
               : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
