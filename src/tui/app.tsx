@@ -13,6 +13,7 @@ import {
   Component,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -169,9 +170,14 @@ const DEFAULT_WORKBENCH_PANELS: TuiWorkbenchPanelState = {
   terminal: false
 };
 
-const TABS: ReadonlyArray<{ id: TuiTab; label: string; short: string }> = [
+type SettingsTab = Exclude<TuiTab, "chat">;
+
+const SETTINGS_TABS: ReadonlyArray<{
+  id: SettingsTab;
+  label: string;
+  short: string;
+}> = [
   { id: "dashboard", label: "Dashboard", short: "Dash" },
-  { id: "chat", label: "Chat", short: "Chat" },
   { id: "config", label: "Config", short: "Config" },
   { id: "agents", label: "Agents", short: "Agents" },
   { id: "runs", label: "Runs", short: "Runs" },
@@ -220,8 +226,9 @@ export function ATeamApp({
   const viewportTooSmall = isTuiViewportTooSmall(columns, rows);
   const clickRegistrations = useRef(new Map<string, ClickRegistration>());
   const displayCwd = cwd ?? state.cwd;
-  const [activeTab, setActiveTab] = useState<TuiTab>("dashboard");
-  const activeTabRef = useRef<TuiTab>("dashboard");
+  const [activeTab, setActiveTab] = useState<TuiTab>("chat");
+  const activeTabRef = useRef<TuiTab>("chat");
+  const lastSettingsTabRef = useRef<SettingsTab>("dashboard");
   const [openPanels, setOpenPanels] = useState<TuiWorkbenchPanelState>(() => ({
     ...DEFAULT_WORKBENCH_PANELS,
     ...initialPanels
@@ -334,7 +341,7 @@ export function ATeamApp({
     };
   }, [stdin]);
 
-  const transcriptLimit = Math.max(4, Math.min(16, rows - 20));
+  const transcriptLimit = Math.max(6, Math.min(24, rows - 10));
   const visibleTranscript = useMemo(
     () => getVisibleTranscript(state.transcript, transcriptLimit, scrollOffset),
     [state.transcript, transcriptLimit, scrollOffset]
@@ -388,11 +395,22 @@ export function ATeamApp({
   }, [refreshManagement, state.busy]);
 
   const switchTab = useCallback((tab: TuiTab): void => {
+    if (tab !== "chat") {
+      lastSettingsTabRef.current = tab;
+    }
     activeTabRef.current = tab;
     setActiveTab(tab);
     updateFocusArea("main");
     if (tab !== "chat") setScrollOffset(0);
   }, [updateFocusArea]);
+
+  const openSettings = useCallback((): void => {
+    switchTab(lastSettingsTabRef.current);
+  }, [switchTab]);
+
+  const returnToChat = useCallback((): void => {
+    switchTab("chat");
+  }, [switchTab]);
 
   const closePanel = useCallback((panel: TuiWorkbenchPanel): void => {
     updateOpenPanels((current) => ({ ...current, [panel]: false }));
@@ -560,6 +578,7 @@ export function ATeamApp({
           displayCwd,
           quit,
           switchTab,
+          openSettings,
           togglePanel,
           managementController,
           setManagement,
@@ -603,6 +622,7 @@ export function ATeamApp({
     [
       displayCwd,
       managementController,
+      openSettings,
       pluginRegistry,
       quit,
       runGoal,
@@ -1393,23 +1413,31 @@ export function ATeamApp({
       return;
     }
 
+    if (activeTab !== "chat" && input === "q") {
+      quit();
+      return;
+    }
+
+    if (activeTab !== "chat" && key.escape) {
+      returnToChat();
+      return;
+    }
+
     if (
-      (activeTab !== "chat" && input === "q") ||
-      (key.escape &&
-        (activeTab !== "chat" || composerRef.current.draft.length === 0))
+      activeTab === "chat" &&
+      key.escape &&
+      composerRef.current.draft.length === 0
     ) {
       quit();
       return;
     }
 
-    const canSwitchWithBracket =
-      activeTab !== "chat" || composerRef.current.draft.length === 0;
-    if (canSwitchWithBracket && input === "[") {
-      switchTab(cycleTab(activeTab, -1));
+    if (activeTab !== "chat" && input === "[") {
+      switchTab(cycleSettingsTab(activeTab, -1));
       return;
     }
-    if (canSwitchWithBracket && input === "]") {
-      switchTab(cycleTab(activeTab, 1));
+    if (activeTab !== "chat" && input === "]") {
+      switchTab(cycleSettingsTab(activeTab, 1));
       return;
     }
 
@@ -1706,10 +1734,15 @@ export function ATeamApp({
     (pluginLocation === "right" ? pluginPanelWidth : 0);
   const centralWidth = Math.max(20, columns - occupiedColumns);
   const wide = centralWidth >= 100;
-  const availableHeight = Math.max(
-    10,
-    rows - (pluginPanels.length > 0 ? 11 : 9)
-  );
+  const isChatView = activeTab === "chat";
+  const headerChrome = isChatView
+    ? pluginPanels.length > 0
+      ? 5
+      : 4
+    : pluginPanels.length > 0
+      ? 11
+      : 9;
+  const availableHeight = Math.max(10, rows - headerChrome);
   const terminalDrawerHeight = openPanels.terminal
     ? Math.max(7, Math.min(14, Math.floor(availableHeight * 0.32)))
     : 0;
@@ -1733,23 +1766,43 @@ export function ATeamApp({
       paddingX={1}
       overflow="hidden"
     >
-      <Header
-        state={state}
-        snapshot={management}
-        cwd={displayCwd}
-        columns={columns}
-        activeTab={activeTab}
-        statusColor={statusColor}
-        busyLabel={busyLabel}
-        openPanels={openPanels}
-        focusArea={focusArea}
-        pluginPanels={pluginPanels}
-        activePluginPanelId={activePluginPanelId}
-        registerClick={registerClick}
-        onSwitchTab={switchTab}
-        onTogglePanel={togglePanel}
-        onTogglePluginPanel={togglePluginPanel}
-      />
+      {isChatView ? (
+        <ChatHeader
+          state={state}
+          snapshot={management}
+          cwd={displayCwd}
+          columns={columns}
+          statusColor={statusColor}
+          busyLabel={busyLabel}
+          openPanels={openPanels}
+          focusArea={focusArea}
+          pluginPanels={pluginPanels}
+          activePluginPanelId={activePluginPanelId}
+          registerClick={registerClick}
+          onOpenSettings={openSettings}
+          onTogglePanel={togglePanel}
+          onTogglePluginPanel={togglePluginPanel}
+        />
+      ) : (
+        <SettingsHeader
+          state={state}
+          snapshot={management}
+          cwd={displayCwd}
+          columns={columns}
+          activeTab={activeTab}
+          statusColor={statusColor}
+          busyLabel={busyLabel}
+          openPanels={openPanels}
+          focusArea={focusArea}
+          pluginPanels={pluginPanels}
+          activePluginPanelId={activePluginPanelId}
+          registerClick={registerClick}
+          onSwitchTab={switchTab}
+          onBackToChat={returnToChat}
+          onTogglePanel={togglePanel}
+          onTogglePluginPanel={togglePluginPanel}
+        />
+      )}
 
       <Box
         flexDirection="row"
@@ -1815,6 +1868,8 @@ export function ATeamApp({
           {activeTab === "chat" ? (
             <ChatPage
               state={state}
+              snapshot={management}
+              cwd={displayCwd}
               composer={composer}
               visibleTranscript={visibleTranscript}
               hiddenOlder={hiddenOlder}
@@ -2091,7 +2146,131 @@ const DOCK_BUTTONS: ReadonlyArray<{
   { id: "terminal", label: "Terminal", short: "Term" }
 ];
 
-function Header({
+function ChatHeader({
+  state,
+  snapshot,
+  cwd,
+  columns,
+  statusColor,
+  busyLabel,
+  openPanels,
+  focusArea,
+  pluginPanels,
+  activePluginPanelId,
+  registerClick,
+  onOpenSettings,
+  onTogglePanel,
+  onTogglePluginPanel
+}: {
+  state: TuiState;
+  snapshot: TuiManagementSnapshot;
+  cwd: string;
+  columns: number;
+  statusColor: string;
+  busyLabel: string;
+  openPanels: TuiWorkbenchPanelState;
+  focusArea: TuiWorkbenchFocus;
+  pluginPanels: readonly PanelContribution[];
+  activePluginPanelId: string | null;
+  registerClick: RegisterClick;
+  onOpenSettings: () => void;
+  onTogglePanel: (panel: TuiWorkbenchPanel) => void;
+  onTogglePluginPanel: (panelId: string) => void;
+}): React.JSX.Element {
+  const wide = columns >= 100;
+  const dividerWidth = Math.max(20, (columns > 0 ? columns : 80) - 2);
+  return (
+    <Box flexDirection="column">
+      <Box justifyContent="space-between">
+        <Box flexShrink={1}>
+          <Text bold color="cyan">
+            ◆ ATeam
+          </Text>
+          <Text dimColor wrap="truncate-middle">
+            {" · "}
+            {cwd}
+            {wide
+              ? ` · ${snapshot.plannerHarness}→${snapshot.workerHarness}`
+              : ""}
+          </Text>
+          <Text color={statusColor}>
+            {" "}
+            {statusIcon(state.runStatus)} {busyLabel}
+          </Text>
+        </Box>
+        <Box flexShrink={0}>
+          {DOCK_BUTTONS.map((panel) => {
+            const open = openPanels[panel.id];
+            const focused = focusArea === panel.id;
+            const label = wide ? panel.label : panel.short;
+            return (
+              <Clickable
+                key={panel.id}
+                id={`dock-toggle-${panel.id}`}
+                registerClick={registerClick}
+                onClick={() => onTogglePanel(panel.id)}
+              >
+                <Text
+                  {...(focused
+                    ? { color: "black", backgroundColor: "blue" }
+                    : open
+                      ? { color: "gray" }
+                      : { dimColor: true })}
+                  bold={focused || open}
+                >
+                  {` ${open ? "▣" : "□"} ${label} `}
+                </Text>
+              </Clickable>
+            );
+          })}
+          <Text> </Text>
+          <Clickable
+            id="header-open-settings"
+            registerClick={registerClick}
+            onClick={onOpenSettings}
+          >
+            <Text color="black" backgroundColor="cyan" bold>
+              {" ⚙ Settings "}
+            </Text>
+          </Clickable>
+        </Box>
+      </Box>
+
+      {pluginPanels.length > 0 ? (
+        <Box>
+          <Text dimColor>Plugins </Text>
+          {pluginPanels.map((panel) => {
+            const active = activePluginPanelId === panel.id;
+            const focused = active && focusArea === "plugin";
+            return (
+              <Clickable
+                key={panel.id}
+                id={`plugin-panel-${panel.id}`}
+                registerClick={registerClick}
+                onClick={() => onTogglePluginPanel(panel.id)}
+              >
+                <Text
+                  {...(focused
+                    ? { color: "black", backgroundColor: "blue" }
+                    : active
+                      ? { color: "gray" }
+                      : { dimColor: true })}
+                  bold={active}
+                >
+                  {` ${active ? "▣" : "□"} ${panel.title} `}
+                </Text>
+              </Clickable>
+            );
+          })}
+        </Box>
+      ) : null}
+
+      <Text dimColor>{"─".repeat(dividerWidth)}</Text>
+    </Box>
+  );
+}
+
+function SettingsHeader({
   state,
   snapshot,
   cwd,
@@ -2105,6 +2284,7 @@ function Header({
   activePluginPanelId,
   registerClick,
   onSwitchTab,
+  onBackToChat,
   onTogglePanel,
   onTogglePluginPanel
 }: {
@@ -2121,6 +2301,7 @@ function Header({
   activePluginPanelId: string | null;
   registerClick: RegisterClick;
   onSwitchTab: (tab: TuiTab) => void;
+  onBackToChat: () => void;
   onTogglePanel: (panel: TuiWorkbenchPanel) => void;
   onTogglePluginPanel: (panelId: string) => void;
 }): React.JSX.Element {
@@ -2138,17 +2319,29 @@ function Header({
             ATeam-TUI
           </Text>
           <Text dimColor>
-            {wide ? " · unified agent team workbench" : ` · ${activeTab}`}
+            {wide ? " · Settings" : ` · Settings (${activeTab})`}
           </Text>
         </Box>
-        <Text color={statusColor} bold>
-          {statusIcon(state.runStatus)} {state.runStatus} · {busyLabel}
-        </Text>
+        <Box>
+          <Text color={statusColor} bold>
+            {statusIcon(state.runStatus)} {state.runStatus} · {busyLabel}
+          </Text>
+          <Text> </Text>
+          <Clickable
+            id="header-back-chat"
+            registerClick={registerClick}
+            onClick={onBackToChat}
+          >
+            <Text color="black" backgroundColor="cyan" bold>
+              {" ← Chat "}
+            </Text>
+          </Clickable>
+        </Box>
       </Box>
 
       <Box marginTop={1} justifyContent="space-between">
         <Box>
-          {TABS.map((tab) => {
+          {SETTINGS_TABS.map((tab) => {
             const selected = tab.id === activeTab;
             const label = wide ? tab.label : tab.short;
             return (
@@ -2228,12 +2421,16 @@ function Header({
       ) : null}
 
       <Box justifyContent="space-between">
-        <Text dimColor wrap="truncate-middle">
-          cwd: {cwd} · planner:{" "}
-          <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
-          <Text color="white">{snapshot.workerHarness}</Text>
-        </Text>
-        <Text dimColor>[ / ] switch · Ctrl+B/E/T docks · Ctrl+R refresh · q quit</Text>
+        <Box flexShrink={1} marginRight={1}>
+          <Text dimColor wrap="truncate-middle">
+            cwd: {cwd} · planner:{" "}
+            <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
+            <Text color="white">{snapshot.workerHarness}</Text>
+          </Text>
+        </Box>
+        <Box flexShrink={0}>
+          <Text dimColor>[ / ] switch · Esc Chat · Ctrl+R refresh</Text>
+        </Box>
       </Box>
     </Box>
   );
@@ -2308,6 +2505,8 @@ function DashboardPage({
 
 function ChatPage({
   state,
+  snapshot,
+  cwd,
   composer,
   visibleTranscript,
   hiddenOlder,
@@ -2315,34 +2514,58 @@ function ChatPage({
   wide
 }: {
   state: TuiState;
+  snapshot: TuiManagementSnapshot;
+  cwd: string;
   composer: ComposerState;
   visibleTranscript: TuiState["transcript"];
   hiddenOlder: boolean;
   hiddenNewer: boolean;
   wide: boolean;
 }): React.JSX.Element {
+  const hasExecution = state.tasks.length > 0 || state.workers.length > 0;
   return (
-    <Box flexDirection="column">
+    <Box
+      flexDirection="column"
+      flexGrow={1}
+      justifyContent="space-between"
+      overflow="hidden"
+    >
       <Box
-        marginTop={1}
         flexDirection="column"
-        borderStyle="round"
-        borderColor="gray"
+        flexGrow={1}
         paddingX={1}
+        paddingTop={1}
+        overflow="hidden"
       >
-        <Box justifyContent="space-between">
-          <Text bold color="cyan">
-            Conversation
-          </Text>
-          <Text dimColor>
-            {hiddenOlder ? "PgUp older" : "latest"}
-            {hiddenNewer ? " · PgDn newer" : ""}
-          </Text>
-        </Box>
+        {hiddenOlder || hiddenNewer ? (
+          <Box justifyContent="flex-end">
+            <Text dimColor>
+              {hiddenOlder ? "↑ PgUp older" : "latest"}
+              {hiddenNewer ? " · ↓ PgDn newer" : ""}
+            </Text>
+          </Box>
+        ) : null}
         {visibleTranscript.length === 0 ? (
-          <Text dimColor>
-            Ask the planner for a goal. Only the planner is addressable.
-          </Text>
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold color="cyan">
+              ◆ ATeam
+              <Text dimColor bold={false}>
+                {" "}
+                · planner {snapshot.plannerHarness} · worker {snapshot.workerHarness}
+              </Text>
+            </Text>
+            <Text dimColor wrap="truncate-middle">
+              Workspace: {cwd}
+            </Text>
+            <Box marginTop={1} flexDirection="column">
+              <Text>
+                Ask the planner to plan, build, or debug.
+              </Text>
+              <Text dimColor>
+                Type /help for commands · /settings or ⚙ Settings to configure · Ctrl+B/E/T docks.
+              </Text>
+            </Box>
+          </Box>
         ) : (
           visibleTranscript.map((entry) => (
             <TranscriptRow key={entry.id} entry={entry} />
@@ -2350,47 +2573,47 @@ function ChatPage({
         )}
       </Box>
 
-      <Box flexDirection={wide ? "row" : "column"} marginTop={1}>
-        <Panel title="Task graph" width={wide ? "50%" : "100%"}>
-          {state.tasks.length === 0 ? (
-            <Text dimColor>No plan yet.</Text>
-          ) : (
-            state.tasks.map((task) => <TaskRow key={task.id} task={task} />)
-          )}
-        </Panel>
-        <Panel
-          title="Workers"
-          width={wide ? "50%" : "100%"}
-          marginLeft={wide ? 1 : 0}
-          marginTop={wide ? 0 : 1}
-        >
-          {state.workers.length === 0 ? (
-            <Text dimColor>Workers appear here after planning.</Text>
-          ) : (
-            state.workers.map((worker) => (
-              <WorkerRow key={worker.taskId} worker={worker} />
-            ))
-          )}
-        </Panel>
-      </Box>
+      <Box flexDirection="column" flexShrink={0}>
+        {hasExecution ? (
+          <Box flexDirection={wide ? "row" : "column"} marginTop={1}>
+            <Panel title="Task graph" width={wide ? "50%" : "100%"}>
+              {state.tasks.length === 0 ? (
+                <Text dimColor>No plan yet.</Text>
+              ) : (
+                state.tasks.map((task) => <TaskRow key={task.id} task={task} />)
+              )}
+            </Panel>
+            <Panel
+              title="Workers"
+              width={wide ? "50%" : "100%"}
+              marginLeft={wide ? 1 : 0}
+              marginTop={wide ? 0 : 1}
+            >
+              {state.workers.length === 0 ? (
+                <Text dimColor>Workers appear here after planning.</Text>
+              ) : (
+                state.workers.map((worker) => (
+                  <WorkerRow key={worker.taskId} worker={worker} />
+                ))
+              )}
+            </Panel>
+          </Box>
+        ) : null}
 
-      <Box
-        marginTop={1}
-        flexDirection="column"
-        borderStyle="round"
-        borderColor={state.busy ? "yellow" : "cyan"}
-        paddingX={1}
-      >
-        <Box>
-          <Text bold color={state.busy ? "yellow" : "cyan"}>
-            planner ›{" "}
-          </Text>
-          <ComposerView composer={composer} />
+        <Box
+          marginTop={1}
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={state.busy ? "yellow" : "cyan"}
+          paddingX={1}
+        >
+          <Box>
+            <Text bold color={state.busy ? "yellow" : "cyan"}>
+              ›{" "}
+            </Text>
+            <ComposerView composer={composer} />
+          </Box>
         </Box>
-        <Text dimColor wrap="truncate-end">
-          Enter send · Ctrl+J newline · Ctrl+C{" "}
-          {state.busy ? "cancel" : "quit"} · PgUp/PgDn scroll · /help
-        </Text>
       </Box>
     </Box>
   );
@@ -3060,20 +3283,20 @@ function Footer({
     switch (activeTab) {
       case "chat":
         hint = state.busy
-          ? "Planner is coordinating · Ctrl+C cancel · Ctrl+B/E/T docks · [ / ] switch · q quit"
-          : "Planner ready · Ctrl+J newline · Ctrl+B/E/T docks · PgUp/PgDn scroll · q quit";
+          ? "Planning… · Ctrl+C cancel · Ctrl+B/E/T docks · /settings"
+          : "Enter send · Ctrl+J newline · /settings · /help · Ctrl+C quit";
         break;
       case "config":
-        hint = "↑/↓ fields · ←/→ values · Ctrl+S save · Ctrl+B/E/T docks · q quit";
+        hint = "↑/↓ fields · ←/→ values · Ctrl+S save · Esc Chat · q quit";
         break;
       default:
         hint = activeTab === "agents"
-          ? "↑/↓ select · i install · u update · I install all · Ctrl+B/E/T docks · q quit"
+          ? "↑/↓ select · i install · u update · I install all · Esc Chat · q quit"
           : activeTab === "plugins"
-            ? "↑/↓ select · e toggle · c check · u update · b rollback · p pin · a auto · r reload · q quit"
+            ? "↑/↓ select · e toggle · c check · u update · b rollback · p pin · a auto · r reload · Esc Chat"
             : activeTab === "memory"
-              ? "↑/↓ select · n add · d delete · f filter · Ctrl+B/E/T docks · q quit"
-              : "Ctrl+R refresh · Ctrl+B/E/T docks · [ / ] switch · Esc/q quit";
+              ? "↑/↓ select · n add · d delete · f filter · Esc Chat · q quit"
+              : "Ctrl+R refresh · [ / ] switch · Esc Chat · q quit";
     }
   }
 
@@ -3081,10 +3304,10 @@ function Footer({
 
   return (
     <Box justifyContent="space-between" marginTop={1}>
-      <Text color={refreshState.status === "error" ? "red" : "gray"}>
+      <Text color={refreshState.status === "error" ? "red" : "gray"} wrap="truncate-end">
         {refreshState.message || hint}
       </Text>
-      <Box>
+      <Box flexShrink={0}>
         <Text dimColor>
           {columns > 0 ? `${columns} cols · ` : ""}
           {openCount} docks ·{" "}
@@ -3282,7 +3505,7 @@ function Clickable({
   children: React.ReactNode;
 }): React.JSX.Element {
   const ref = useRef<unknown>(null);
-  useEffect(() => registerClick(id, ref, onClick), [id, onClick, registerClick]);
+  useLayoutEffect(() => registerClick(id, ref, onClick), [id, onClick, registerClick]);
   return <Box ref={ref as React.Ref<never>}>{children}</Box>;
 }
 
@@ -3556,6 +3779,7 @@ async function executeSlashCommand(
   cwd: string,
   quit: () => void,
   switchTab: (tab: TuiTab) => void,
+  openSettings: () => void,
   togglePanel: (panel: TuiWorkbenchPanel) => void,
   managementController?: TuiManagementController,
   onManagementUpdate?: (snapshot: TuiManagementSnapshot) => void,
@@ -3575,6 +3799,9 @@ async function executeSlashCommand(
       return;
     case "/workers":
       store.addSystemMessage(workersText(state));
+      return;
+    case "/settings":
+      openSettings();
       return;
     case "/dashboard":
       switchTab("dashboard");
@@ -3756,12 +3983,12 @@ function workersText(state: TuiState): string {
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /help, /quit",
+    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
-    "Navigate: /dashboard, /chat, /config, /agents, /runs, /plugins, /memory",
-    "Tabs: [ / ] switch tabs.",
+    "Settings: /settings, /dashboard, /config, /agents, /runs, /plugins, /memory",
+    "In Settings: [ / ] switch tabs, Esc returns to Chat.",
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
     "Ctrl+R refreshes management data.",
@@ -3977,9 +4204,11 @@ function configValue(
   return String(snapshot[field]);
 }
 
-function cycleTab(current: TuiTab, delta: number): TuiTab {
-  const index = TABS.findIndex((tab) => tab.id === current);
-  return TABS[wrapIndex(index + delta, TABS.length)]?.id ?? current;
+function cycleSettingsTab(current: SettingsTab, delta: number): SettingsTab {
+  const index = SETTINGS_TABS.findIndex((tab) => tab.id === current);
+  return (
+    SETTINGS_TABS[wrapIndex(index + delta, SETTINGS_TABS.length)]?.id ?? current
+  );
 }
 
 function wrapIndex(index: number, length: number): number {

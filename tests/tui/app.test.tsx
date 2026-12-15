@@ -244,9 +244,9 @@ function createManagementController(
   };
 }
 
-async function switchToChat(app: ReturnType<typeof render>): Promise<void> {
-  app.stdin.write("]");
-  await waitFor(() => expect(frame(app)).toContain("Conversation"));
+async function openSettingsView(app: ReturnType<typeof render>): Promise<void> {
+  clickText(app, "Settings");
+  await waitFor(() => expect(frame(app)).toContain("Team health"));
 }
 
 async function moveTab(
@@ -309,7 +309,7 @@ class AppFakeTerminalProcess extends EventEmitter {
 }
 
 describe("ATeam TUI management workbench", () => {
-  it("opens on Dashboard and renders refreshed management state", async () => {
+  it("opens on minimalist Chat by default and opens Settings from the top-right button", async () => {
     const { controller, refresh } = createManagementController();
     const store = createTuiStore({
       cwd: "/work/ateam",
@@ -326,22 +326,51 @@ describe("ATeam TUI management workbench", () => {
 
     await waitFor(() => {
       expect(refresh).toHaveBeenCalledTimes(1);
-      expect(frame(app)).toContain("/home/test/.ateam/config.yaml");
+      expect(frame(app)).toContain("Ask the planner to plan, build, or debug.");
     });
 
-    const output = frame(app);
-    expect(output).toContain("ATeam-TUI");
-    expect(output).toContain("Dashboard");
-    expect(output).toContain("Chat");
-    expect(output).toContain("Config");
-    expect(output).toContain("Agents");
-    expect(output).toContain("Runs");
-    expect(output).toContain("[ / ] switch");
-    expect(output).toContain("Ctrl+R refresh");
-    expect(output).toContain("Team health");
-    expect(output).toContain("2/3 harnesses ready");
-    expect(output).toContain("Recent runs");
-    expect(output).toContain("Harden the ACP lifecycle");
+    const chatOutput = frame(app);
+    expect(chatOutput).toContain("◆ ATeam");
+    expect(chatOutput).toContain("⚙ Settings");
+    expect(chatOutput).not.toContain("Team health");
+    expect(chatOutput).not.toContain("No plan yet.");
+    expect(chatOutput).not.toContain("Workers appear here");
+
+    // Click the top-right Settings button to open the Settings screen.
+    clickText(app, "Settings");
+    await waitFor(() => {
+      expect(frame(app)).toContain("/home/test/.ateam/config.yaml");
+      expect(frame(app)).toContain("Team health");
+    });
+
+    const settingsOutput = frame(app);
+    expect(settingsOutput).toContain("ATeam-TUI");
+    expect(settingsOutput).toContain("Settings");
+    expect(settingsOutput).toContain("← Chat");
+    expect(settingsOutput).toContain("Dashboard");
+    expect(settingsOutput).toContain("Config");
+    expect(settingsOutput).toContain("Agents");
+    expect(settingsOutput).toContain("Runs");
+    expect(settingsOutput).toContain("Plugins");
+    expect(settingsOutput).toContain("Memory");
+    expect(settingsOutput).toContain("[ / ] switch");
+    expect(settingsOutput).toContain("Ctrl+R refresh");
+    expect(settingsOutput).toContain("2/3 harnesses ready");
+    expect(settingsOutput).toContain("Recent runs");
+    expect(settingsOutput).toContain("Harden the ACP lifecycle");
+
+    // The Settings tab bar must not contain a Chat tab.
+    const tabBarLine = settingsOutput
+      .split("\n")
+      .find((line) => line.includes("Dashboard") && line.includes("Config"));
+    expect(tabBarLine).toBeDefined();
+    expect(tabBarLine).not.toContain("Chat");
+
+    // Clicking ← Chat in the top-right returns to the Chat view.
+    clickText(app, "← Chat");
+    await waitFor(() =>
+      expect(frame(app)).toContain("Ask the planner to plan, build, or debug.")
+    );
   });
 
   it("consumes plugin panels, commands and goal hooks in the TUI", async () => {
@@ -405,7 +434,6 @@ describe("ATeam TUI management workbench", () => {
         expect(frame(app)).not.toContain("Plugin panel body");
         expect(frame(app)).not.toContain("Plugin pane focused");
       });
-      app.stdin.write("]");
       await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
       app.stdin.write("/ping");
       app.stdin.write("\r");
@@ -433,11 +461,12 @@ describe("ATeam TUI management workbench", () => {
       />
     );
 
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
     const output = frame(app);
     expect(output).toContain("□ Sessions");
     expect(output).toContain("□ Files");
     expect(output).toContain("□ Terminal");
+    expect(output).toContain("⚙ Settings");
     expect(output).not.toContain("No sessions yet.");
     expect(output).not.toContain("ATeam-TUI / ./");
   });
@@ -482,7 +511,7 @@ describe("ATeam TUI management workbench", () => {
     await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
   });
 
-  it("switches all tabs with [ and ] plus Chat slash commands", async () => {
+  it("switches all Settings tabs with [ and ] without Chat, and opens Settings via slash commands", async () => {
     const { controller } = createManagementController();
     const app = render(
       <ATeamApp
@@ -491,10 +520,8 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
-
-    await moveTab(app, "next");
-    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
 
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Planner harness"));
@@ -511,11 +538,13 @@ describe("ATeam TUI management workbench", () => {
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Agent memory"));
 
+    // Wraps directly back to Dashboard without ever entering Chat.
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Team health"));
 
-    await moveTab(app, "next");
-    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+    // Esc in Settings returns to Chat.
+    app.stdin.write("\u001B");
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     app.stdin.write("/agents");
     app.stdin.write("\r");
@@ -524,7 +553,9 @@ describe("ATeam TUI management workbench", () => {
     app.stdin.write("[");
     await waitFor(() => expect(frame(app)).toContain("Planner harness"));
     app.stdin.write("[");
-    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    app.stdin.write("\u001B");
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
     app.stdin.write("/runs");
     app.stdin.write("\r");
     await waitFor(() => expect(frame(app)).toContain("Run history"));
@@ -540,9 +571,10 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Configuration"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
 
-    await moveTab(app, "next", 2);
+    await moveTab(app, "next", 1);
     await waitFor(() => expect(frame(app)).toContain("Planner harness"));
 
     app.stdin.write("\u001B[B");
@@ -575,9 +607,10 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
 
-    await moveTab(app, "next", 3);
+    await moveTab(app, "next", 2);
     await waitFor(() => {
       const output = frame(app);
       expect(output).toContain("Agent health");
@@ -626,8 +659,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={runGoal}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
-    await switchToChat(app);
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     app.stdin.write("Implement login");
     app.stdin.write("\r");
@@ -653,8 +685,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
-    await switchToChat(app);
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     await store.events.emit({
       type: "plan.created",
@@ -694,13 +725,12 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
-    await switchToChat(app);
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     app.stdin.write("/help");
     app.stdin.write("\r");
     await waitFor(() =>
-      expect(frame(app)).toContain("Navigate: /dashboard, /chat, /config")
+      expect(frame(app)).toContain("Settings: /settings, /dashboard, /config")
     );
 
     app.stdin.write("/status");
@@ -721,8 +751,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
-    await switchToChat(app);
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     const decision = store.permissionHandler(permissionRequest());
     await waitFor(() => expect(frame(app)).toContain("Permission required"));
@@ -756,8 +785,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={runGoal}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
-    await switchToChat(app);
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     app.stdin.write("Long running task");
     app.stdin.write("\r");
@@ -779,9 +807,10 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
 
-    await moveTab(app, "next", 3);
+    await moveTab(app, "next", 2);
     await waitFor(() => expect(frame(app)).toContain("Agent health"));
 
     app.stdin.write("i");
@@ -803,7 +832,7 @@ describe("ATeam TUI management workbench", () => {
     });
   });
 
-  it("parses SGR mouse clicks and switches tabs by clicking", async () => {
+  it("parses SGR mouse clicks and opens Settings / switches tabs by clicking", async () => {
     expect(parseMouseClicks("\u001B[<0;12;3M")).toEqual([{ x: 11, y: 2 }]);
     const { controller } = createManagementController();
     const app = render(
@@ -813,22 +842,21 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
+    await waitFor(() => expect(frame(app)).toContain("⚙ Settings"));
+
+    clickText(app, "Settings");
     await waitFor(() => expect(frame(app)).toContain("Team health"));
 
-    const lines = frame(app).split("\n");
-    const rowIndex = lines.findIndex((line) => line.includes("Chat"));
-    const columnIndex = lines[rowIndex]?.indexOf("Chat") ?? -1;
-    expect(rowIndex).toBeGreaterThanOrEqual(0);
-    expect(columnIndex).toBeGreaterThanOrEqual(0);
-    const column = columnIndex + 2;
-    const row = rowIndex + 1;
-    app.stdin.write(`\u001B[<0;${column};${row}M\u001B[<0;${column};${row}m`);
+    clickText(app, "Config");
+    await waitFor(() => expect(frame(app)).toContain("Planner harness"));
 
-    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+    clickText(app, "← Chat");
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
   });
 
-  it("exits the TUI with q or Escape", async () => {
-    for (const key of ["q", "\u001B"]) {
+  it("exits the TUI with Escape in Chat or q in Settings", async () => {
+    // Esc in empty Chat exits
+    {
       const { controller } = createManagementController();
       const onExit = vi.fn();
       const app = render(
@@ -839,8 +867,26 @@ describe("ATeam TUI management workbench", () => {
           onExit={onExit}
         />
       );
-      await waitFor(() => expect(frame(app)).toContain("Team health"));
-      app.stdin.write(key);
+      await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+      app.stdin.write("\u001B");
+      await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+      app.unmount();
+    }
+    // q in Settings exits, whereas Esc returns to Chat
+    {
+      const { controller } = createManagementController();
+      const onExit = vi.fn();
+      const app = render(
+        <ATeamApp
+          store={createTuiStore({ cwd: "/work/ateam" })}
+          managementController={controller}
+          runGoal={async () => ({ status: "completed", summary: "" })}
+          onExit={onExit}
+        />
+      );
+      await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+      await openSettingsView(app);
+      app.stdin.write("q");
       await waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
       app.unmount();
     }
@@ -873,7 +919,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     const header = frame(app);
     expect(header).toContain("Sessions");
@@ -882,7 +928,7 @@ describe("ATeam TUI management workbench", () => {
 
     app.stdin.write("\u0002");
     await waitFor(() => {
-      expect(frame(app)).toContain("Harden the ACP lifecycle");
+      expect(frame(app)).toContain("Harden the ACP");
       expect(frame(app)).toContain("Sessions focused");
     });
     app.stdin.write("c");
@@ -926,7 +972,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     app.stdin.write("\u0014");
     await waitFor(() => {
@@ -959,7 +1005,7 @@ describe("ATeam TUI management workbench", () => {
         onExit={onExit}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     app.stdin.write("\u0014");
     app.stdin.write("\u001B");
@@ -979,7 +1025,7 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
 
     clickText(app, "Sessions");
     await waitFor(() => expect(frame(app)).toContain("Sessions focused"));
@@ -1003,8 +1049,9 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Configuration"));
-    await moveTab(app, "next", 2);
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
+    await moveTab(app, "next", 1);
     await waitFor(() => expect(frame(app)).toContain("Planner harness"));
 
     app.stdin.write("\u001B[B");
@@ -1076,15 +1123,15 @@ describe("ATeam TUI management workbench", () => {
       );
 
       // Typing "q" in Chat with an empty composer must type "q", not quit.
-      await switchToChat(app);
       app.stdin.write("quick fix");
       await waitFor(() => expect(frame(app)).toContain("quick fix"));
       expect(onExit).not.toHaveBeenCalled();
 
-      // Clear draft, switch to Config, edit model with "q" and cancel with Esc.
+      // Clear draft, open Config via Settings, edit model with "q" and cancel with Esc.
       app.stdin.write("\u001B");
       await waitFor(() => expect(frame(app)).not.toContain("quick fix"));
-      await moveTab(app, "next");
+      app.stdin.write("/config");
+      app.stdin.write("\r");
       await waitFor(() => expect(frame(app)).toContain("Planner harness"));
       app.stdin.write("\u001B[B");
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -1171,7 +1218,8 @@ describe("ATeam TUI management workbench", () => {
       />
     );
 
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
     // Open Plugins tab via two [ steps from Dashboard (wraps: Memory -> Plugins)
     await moveTab(app, "previous", 2);
     await waitFor(() => {
@@ -1206,9 +1254,9 @@ describe("ATeam TUI management workbench", () => {
       expect(frame(app)).toContain("Plugins reloaded.");
     });
 
-    // Switch via /plugins slash command from Chat (Plugins -> Memory -> Dashboard -> Chat).
-    await moveTab(app, "next", 3);
-    await waitFor(() => expect(frame(app)).toContain("Conversation"));
+    // Return to Chat with Esc, then jump to Plugins via /plugins slash command.
+    app.stdin.write("\u001B");
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
     app.stdin.write("/plugins");
     app.stdin.write("\r");
     await waitFor(() => expect(frame(app)).toContain("Plugin management"));
@@ -1292,7 +1340,8 @@ describe("ATeam TUI management workbench", () => {
       />
     );
 
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
     // Open Memory tab (Dashboard -> [ wraps to Memory)
     app.stdin.write("[");
     await waitFor(() => {
@@ -1411,10 +1460,11 @@ describe("ATeam TUI management workbench", () => {
         runGoal={async () => ({ status: "completed", summary: "" })}
       />
     );
-    await waitFor(() => expect(frame(app)).toContain("Team health"));
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+    await openSettingsView(app);
 
-    // Navigate Dashboard -> Plugins (5 steps forward)
-    await moveTab(app, "next", 5);
+    // Navigate Dashboard -> Plugins (4 steps forward in Settings tabs)
+    await moveTab(app, "next", 4);
     await waitFor(() => expect(frame(app)).toContain("Plugin management"));
 
     // Check updates with 'c'
