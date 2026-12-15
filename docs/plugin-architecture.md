@@ -1,8 +1,8 @@
 # ATeam 插件架构、P0 内核与 P1 宿主接入
 
-> 状态：P0 contribution registry 与 P1 trusted local loader 已落地。
-> 代码：`src/plugins/types.ts`、`src/plugins/registry.ts`、`src/plugins/loader.ts`、`src/plugins/host.ts`。
-> 测试：`tests/unit/plugins.test.ts`、`tests/unit/plugins-host.test.ts`、`tests/unit/cli-plugins.test.ts`。
+> 状态：P0 contribution registry、P1 trusted local loader 及版本管理/自动更新机制已落地。
+> 代码：`src/plugins/types.ts`、`src/plugins/semver.ts`、`src/plugins/registry.ts`、`src/plugins/loader.ts`、`src/plugins/updater.ts`、`src/plugins/host.ts`。
+> 测试：`tests/unit/plugins.test.ts`、`tests/unit/plugins-host.test.ts`、`tests/unit/plugins-versioning.test.ts`、`tests/unit/cli-plugins.test.ts`。
 > 当前已接入 CLI 生命周期、TUI panel/command/goal-hook 消费，以及 runtime harness/tool 消费；内置 `@ateam/builtin-web-ui` 通过 `tui/ready` hook 暴露 HTTP/SSE 接口。P2 profile/patch 与 P3 sandbox 尚未实现。
 
 ## 1. 结论
@@ -367,9 +367,22 @@ $ATEAM_HOME/plugins/<name>/
   "id": "@local/example",
   "version": "1.0.0",
   "apiVersion": 1,
-  "main": "./index.mjs"
+  "main": "./index.mjs",
+  "ateamVersion": "^0.6.0",
+  "dependencies": {
+    "@local/shared": "^1.0.0"
+  },
+  "source": {
+    "type": "manifest",
+    "url": "https://example.com/plugins/example/release.json"
+  }
 }
 ```
+
+`source` 支持三种可选更新源：
+- `local`：`{ "type": "local", "path": "../source-dir" }`（本地目录同步）
+- `git`：`{ "type": "git", "url"?: "...", "branch"?: "main" }`（基于 `git fetch` 与 `FETCH_HEAD` 更新）
+- `manifest`：`{ "type": "manifest", "url": "https://... 或 file://..." }`（拉取发行 manifest 及文件，支持按文件 SHA-256 校验）
 
 `index.mjs` 导出：
 
@@ -392,9 +405,19 @@ ateam plugin list
 ateam plugin disable <id>
 ateam plugin enable <id>
 ateam plugin reload
+ateam plugin check
+ateam plugin update [id] [--force]
+ateam plugin rollback <id>
+ateam plugin pin <id> [version]
+ateam plugin unpin <id>
+ateam plugin auto-update [on|off|status] [--interval <minutes>] [--apply|--notify-only]
 ```
 
-启用状态保存在 `$ATEAM_HOME/plugins/plugins.json`。插件管理命令只发现本地目录，不提供远程安装。
+版本管理与自动更新机制：
+
+- **SemVer 兼容与依赖拓扑**：`PluginHost` 在激活前校验 `version`、`apiVersion`、`ateamVersion` 与 `dependencies` 范围，检测循环依赖，并按依赖优先拓扑顺序激活插件。
+- **事务化更新与回滚**：更新先在 `$ATEAM_HOME/plugins/.staging` 中校验 manifest、SHA-256（如提供）并执行 smoke `import()`，通过后再将旧版本备份至 `$ATEAM_HOME/plugins/.backups` 并原子替换；失败自动恢复，支持 `rollback` 回退。
+- **版本锁定与自动更新**：启用状态、版本锁定（`pinned`）、检查/备份记录（`records`）与自动更新策略（`autoUpdate`）均保存在 `$ATEAM_HOME/plugins/plugins.json`。自动更新默认关闭，开启后支持 `notify-only` 或 `auto-apply` 模式，并在 TUI `Plugins` tab 与内置 Web UI 中均可管理。
 动态 import 仍运行在 ATeam 主进程内，不是安全沙箱。
 
 
