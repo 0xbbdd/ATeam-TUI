@@ -329,6 +329,92 @@ async function handleRequest(
       sendJson(response, 200, await management.reloadPlugins());
       return;
     }
+    if (request.method === "POST" && url.pathname === "/api/plugins/check") {
+      const management = requireManagement(bridge);
+      if (!management.checkPluginUpdates) {
+        throw new Error("Plugin update check is not available.");
+      }
+      sendJson(response, 200, await management.checkPluginUpdates());
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/plugins/update") {
+      const management = requireManagement(bridge);
+      const body = await readJson(request);
+      if (typeof body.id === "string" && body.id.trim().length > 0) {
+        if (!management.updatePlugin) {
+          throw new Error("Plugin update is not available.");
+        }
+        sendJson(response, 200, await management.updatePlugin(body.id.trim()));
+      } else {
+        if (!management.updateAllPlugins) {
+          throw new Error("Plugin batch update is not available.");
+        }
+        sendJson(response, 200, await management.updateAllPlugins());
+      }
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/plugins/rollback") {
+      const management = requireManagement(bridge);
+      if (!management.rollbackPlugin) {
+        throw new Error("Plugin rollback is not available.");
+      }
+      const body = await readJson(request);
+      sendJson(
+        response,
+        200,
+        await management.rollbackPlugin(requiredString(body, "id"))
+      );
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/plugins/pin") {
+      const management = requireManagement(bridge);
+      if (!management.togglePluginPin) {
+        throw new Error("Plugin pinning is not available.");
+      }
+      const body = await readJson(request);
+      sendJson(
+        response,
+        200,
+        await management.togglePluginPin(requiredString(body, "id"))
+      );
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/plugins/auto-update") {
+      const management = requireManagement(bridge);
+      if (!management.setPluginAutoUpdate) {
+        throw new Error("Plugin auto-update configuration is not available.");
+      }
+      const body = await readJson(request);
+      const patch: {
+        enabled?: boolean;
+        intervalMinutes?: number;
+        autoApply?: boolean;
+      } = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== "boolean") {
+          throw new Error('Field "enabled" must be a boolean.');
+        }
+        patch.enabled = body.enabled;
+      }
+      if (body.autoApply !== undefined) {
+        if (typeof body.autoApply !== "boolean") {
+          throw new Error('Field "autoApply" must be a boolean.');
+        }
+        patch.autoApply = body.autoApply;
+      }
+      if (body.intervalMinutes !== undefined) {
+        if (
+          typeof body.intervalMinutes !== "number" ||
+          !Number.isFinite(body.intervalMinutes) ||
+          body.intervalMinutes < 1
+        ) {
+          throw new Error('Field "intervalMinutes" must be a positive number.');
+        }
+        patch.intervalMinutes = Math.floor(body.intervalMinutes);
+      }
+      sendJson(response, 200, await management.setPluginAutoUpdate(patch));
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/sessions") {
       const snapshot = await requireManagement(bridge).refresh();
       sendJson(response, 200, { sessions: snapshot.sessions ?? [] });
@@ -678,7 +764,7 @@ function renderAgents(m){app.innerHTML=card('Agents','<table><tr><th>ID</th><th>
 function renderRuns(m){app.innerHTML=card('Runs','<table><tr><th>ID</th><th>Status</th><th>Goal</th><th>Created</th></tr>'+(m?.runs||[]).map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.goal)+'</td><td>'+esc(r.createdAt)+'</td></tr>').join('')+'</table>')}
 function renderSessions(m){const sessions=m?.sessions||[];app.innerHTML=card('Sessions','<div class="row"><button id="new-session">New session</button></div><table><tr><th>Title</th><th>Status</th><th>Messages</th><th>Actions</th></tr>'+sessions.map(s=>'<tr><td><b>'+esc(s.title)+'</b><br><span class="muted">'+esc(s.id)+'</span></td><td>'+esc(s.status)+'</td><td>'+s.messageCount+'</td><td><button data-open-session="'+esc(s.id)+'">Open</button> <button data-del-session="'+esc(s.id)+'">Delete</button></td></tr>').join('')+'</table>');document.getElementById('new-session').onclick=async()=>{await api('/api/sessions',{method:'POST',body:JSON.stringify({})});setActive('chat')};document.querySelectorAll('[data-open-session]').forEach(b=>b.onclick=async()=>{await api('/api/sessions/open',{method:'POST',body:JSON.stringify({id:b.dataset.openSession})});setActive('chat')});document.querySelectorAll('[data-del-session]').forEach(b=>b.onclick=async()=>{await api('/api/sessions?id='+encodeURIComponent(b.dataset.delSession),{method:'DELETE'});load(true)})}
 function renderMemory(m){const memories=m?.memories||[];app.innerHTML=card('Agent Memory','<div class="row"><input id="mem-scope" value="project" placeholder="scope"><input id="mem-kind" value="fact" placeholder="kind"><input id="mem-content" placeholder="Memory content"><button id="add-memory">Add</button></div><table><tr><th>Scope</th><th>Kind</th><th>Content</th><th>Actions</th></tr>'+memories.map(x=>'<tr><td>'+esc(x.scope)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(x.content)+'</td><td><button data-del-memory="'+esc(x.id)+'">Delete</button></td></tr>').join('')+'</table>');document.getElementById('add-memory').onclick=async()=>{const content=val('mem-content').trim();if(!content)return;await api('/api/memories',{method:'POST',body:JSON.stringify({scope:val('mem-scope').trim()||'project',kind:val('mem-kind').trim()||'fact',content})});load(true)};document.querySelectorAll('[data-del-memory]').forEach(b=>b.onclick=async()=>{await api('/api/memories?id='+encodeURIComponent(b.dataset.delMemory),{method:'DELETE'});load(true)})}
-function renderPlugins(m){const plugins=m?.plugins||[];app.innerHTML=card('Plugins','<div class="row"><span class="muted">root: '+esc(m?.pluginRoot||'~/.ateam/plugins')+'</span><button id="reload-plugins">Reload</button></div><table><tr><th>ID</th><th>Type</th><th>Status</th><th>Actions</th></tr>'+plugins.map(p=>'<tr><td><b>'+esc(p.id)+'</b>@'+esc(p.version||'?')+'<br><span class="muted">'+esc(p.error||p.path)+'</span></td><td>'+(p.builtin?'builtin':'local')+'</td><td>'+(p.error?'✗ error':!p.enabled?'○ disabled':p.loaded?'● loaded ('+p.contributionCount+')':'! not loaded')+'</td><td>'+(p.builtin?'<span class="muted">built-in</span>':'<button data-toggle-plugin="'+esc(p.id)+'" data-enabled="'+(!p.enabled)+'">'+(p.enabled?'Disable':'Enable')+'</button>')+'</td></tr>').join('')+'</table>');document.getElementById('reload-plugins').onclick=async()=>{await api('/api/plugins/reload',{method:'POST'});load(true)};document.querySelectorAll('[data-toggle-plugin]').forEach(b=>b.onclick=async()=>{await api('/api/plugins/toggle',{method:'POST',body:JSON.stringify({id:b.dataset.togglePlugin,enabled:b.dataset.enabled==='true'})});load(true)})}
+function renderPlugins(m){const plugins=m?.plugins||[];const auto=m?.pluginAutoUpdate||{enabled:false,intervalMinutes:60,autoApply:false};const autoLabel=!auto.enabled?'Auto-update: off':auto.autoApply?'Auto-update: auto-apply ('+auto.intervalMinutes+'m)':'Auto-update: notify ('+auto.intervalMinutes+'m)';app.innerHTML=card('Plugins','<div class="row"><span class="muted">root: '+esc(m?.pluginRoot||'~/.ateam/plugins')+'</span><button id="check-plugins">Check updates</button><button id="update-all-plugins">Update all</button><button id="toggle-auto-update">'+esc(autoLabel)+'</button><button id="reload-plugins">Reload</button></div><table><tr><th>ID</th><th>Version</th><th>Status</th><th>Actions</th></tr>'+plugins.map(p=>{const tags=[];if(p.pinnedVersion)tags.push('pinned:'+p.pinnedVersion);if(p.availableVersion)tags.push('↑'+p.availableVersion);if(p.rollbackAvailable&&p.previousVersion)tags.push('↩'+p.previousVersion);return '<tr><td><b>'+esc(p.id)+'</b><br><span class="muted">'+esc(p.error||p.path)+'</span></td><td>'+esc(p.version||'?')+(tags.length?'<br><span class="warn">'+esc(tags.join(' · '))+'</span>':'')+'</td><td>'+(p.error?'✗ error':!p.enabled?'○ disabled':p.loaded?'● loaded ('+p.contributionCount+')':'! not loaded')+'</td><td>'+(p.builtin?'<span class="muted">built-in</span>':'<button data-toggle-plugin="'+esc(p.id)+'" data-enabled="'+(!p.enabled)+'">'+(p.enabled?'Disable':'Enable')+'</button> <button data-update-plugin="'+esc(p.id)+'">Update</button> <button data-pin-plugin="'+esc(p.id)+'">'+(p.pinnedVersion?'Unpin':'Pin')+'</button>'+(p.rollbackAvailable?' <button data-rollback-plugin="'+esc(p.id)+'">Rollback</button>':''))+'</td></tr>'}).join('')+'</table>');document.getElementById('reload-plugins').onclick=async()=>{await api('/api/plugins/reload',{method:'POST'});load(true)};document.getElementById('check-plugins').onclick=async()=>{await api('/api/plugins/check',{method:'POST'});load(true)};document.getElementById('update-all-plugins').onclick=async()=>{await api('/api/plugins/update',{method:'POST',body:JSON.stringify({})});load(true)};document.getElementById('toggle-auto-update').onclick=async()=>{const patch=!auto.enabled?{enabled:true,autoApply:false}:!auto.autoApply?{enabled:true,autoApply:true}:{enabled:false,autoApply:false};await api('/api/plugins/auto-update',{method:'POST',body:JSON.stringify(patch)});load(true)};document.querySelectorAll('[data-toggle-plugin]').forEach(b=>b.onclick=async()=>{await api('/api/plugins/toggle',{method:'POST',body:JSON.stringify({id:b.dataset.togglePlugin,enabled:b.dataset.enabled==='true'})});load(true)});document.querySelectorAll('[data-update-plugin]').forEach(b=>b.onclick=async()=>{await api('/api/plugins/update',{method:'POST',body:JSON.stringify({id:b.dataset.updatePlugin})});load(true)});document.querySelectorAll('[data-pin-plugin]').forEach(b=>b.onclick=async()=>{await api('/api/plugins/pin',{method:'POST',body:JSON.stringify({id:b.dataset.pinPlugin})});load(true)});document.querySelectorAll('[data-rollback-plugin]').forEach(b=>b.onclick=async()=>{await api('/api/plugins/rollback',{method:'POST',body:JSON.stringify({id:b.dataset.rollbackPlugin})});load(true)})}
 async function renderFiles(){app.innerHTML=card('Files','<div class="row"><input id="path" value="'+esc(filesPath)+'"><button id="open">Open</button></div><div id="file"></div>');document.getElementById('open').onclick=()=>{filesPath=val('path');renderFiles()};const box=document.getElementById('file');try{const listing=await api('/api/files?path='+encodeURIComponent(filesPath));box.innerHTML='<div class="list">'+listing.entries.map(e=>'<button data-path="'+esc(e.path)+'">'+(e.type==='directory'?'▸':'·')+' '+esc(e.name)+'</button>').join('')+'</div>';box.querySelectorAll('[data-path]').forEach(b=>b.onclick=async()=>{const entry=listing.entries.find(e=>e.path===b.dataset.path);if(entry.type==='directory'){filesPath=entry.path;renderFiles()}else{const f=await api('/api/file?path='+encodeURIComponent(entry.path));box.innerHTML='<div class="row"><b>'+esc(entry.path)+'</b><button id="savefile">Save</button></div><textarea id="content">'+esc(f.content)+'</textarea>';document.getElementById('savefile').onclick=async()=>{await api('/api/file',{method:'PUT',body:JSON.stringify({path:entry.path,content:val('content')})});renderFiles()}}})}catch(e){box.innerHTML='<p class="err">'+esc(e.message)+'</p>'}}
 function renderTerminal(full){const out=latest.terminal?.output||'',status=(latest.terminal?.status||'idle')+' · '+(latest.terminal?.cwd||'');if(!full&&renderedTab==='terminal'){const pre=document.getElementById('term-out'),st=document.getElementById('term-status');if(pre&&st){pre.textContent=out;st.textContent=status;return}}renderedTab='terminal';app.innerHTML=card('Terminal','<pre id="term-out">'+esc(out)+'</pre><div class="row"><input id="cmd"><button id="start">Start</button><button id="run">Run</button><button id="clear">Clear</button><button id="stop">Stop</button></div><p id="term-status" class="muted">'+esc(status)+'</p>');document.getElementById('start').onclick=async()=>{latest.terminal=await api('/api/terminal',{method:'POST',body:JSON.stringify({action:'start'})});renderTerminal(false)};document.getElementById('run').onclick=async()=>{const data=val('cmd');if(data){if(latest.terminal?.status!=='running'){latest.terminal=await api('/api/terminal',{method:'POST',body:JSON.stringify({action:'start'})})}latest.terminal=await api('/api/terminal',{method:'POST',body:JSON.stringify({action:'write',data:data+'\\n'})});document.getElementById('cmd').value='';renderTerminal(false)}};document.getElementById('clear').onclick=async()=>{latest.terminal=await api('/api/terminal',{method:'POST',body:JSON.stringify({action:'clear'})});renderTerminal(false)};document.getElementById('stop').onclick=async()=>{latest.terminal=await api('/api/terminal',{method:'POST',body:JSON.stringify({action:'stop'})});renderTerminal(false)}}
 renderTabs();load(true);const events=new EventSource('/api/events?token='+encodeURIComponent(token));events.addEventListener('state',e=>{latest={...latest,...JSON.parse(e.data)};render(false)});setInterval(()=>load(false),5000);

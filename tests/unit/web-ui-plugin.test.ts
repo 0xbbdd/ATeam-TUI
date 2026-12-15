@@ -175,6 +175,12 @@ describe("built-in Web UI plugin", () => {
     const save = vi.fn(async () => snapshot);
     const setPluginEnabled = vi.fn(async () => snapshot);
     const reloadPlugins = vi.fn(async () => snapshot);
+    const checkPluginUpdates = vi.fn(async () => snapshot);
+    const updatePlugin = vi.fn(async () => snapshot);
+    const updateAllPlugins = vi.fn(async () => snapshot);
+    const rollbackPlugin = vi.fn(async () => snapshot);
+    const togglePluginPin = vi.fn(async () => snapshot);
+    const setPluginAutoUpdate = vi.fn(async () => snapshot);
     const addMemory = vi.fn(async () => snapshot);
     const deleteMemory = vi.fn(async () => snapshot);
     const loadSession = vi.fn(async (id: string) => ({
@@ -199,6 +205,12 @@ describe("built-in Web UI plugin", () => {
         installAll: save,
         setPluginEnabled,
         reloadPlugins,
+        checkPluginUpdates,
+        updatePlugin,
+        updateAllPlugins,
+        rollbackPlugin,
+        togglePluginPin,
+        setPluginAutoUpdate,
         loadSession,
         addMemory,
         deleteMemory
@@ -267,6 +279,72 @@ describe("built-in Web UI plugin", () => {
     });
     expect(reloadRes.status).toBe(200);
     expect(reloadPlugins).toHaveBeenCalledTimes(1);
+
+    const checkRes = await fetch(`${origin}/api/plugins/check`, {
+      method: "POST",
+      headers: { Authorization: "Bearer test-token" }
+    });
+    expect(checkRes.status).toBe(200);
+    expect(checkPluginUpdates).toHaveBeenCalledTimes(1);
+
+    const updateOneRes = await fetch(`${origin}/api/plugins/update`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ id: "@local/demo" })
+    });
+    expect(updateOneRes.status).toBe(200);
+    expect(updatePlugin).toHaveBeenCalledWith("@local/demo");
+
+    const updateAllRes = await fetch(`${origin}/api/plugins/update`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({})
+    });
+    expect(updateAllRes.status).toBe(200);
+    expect(updateAllPlugins).toHaveBeenCalledTimes(1);
+
+    const rollbackRes = await fetch(`${origin}/api/plugins/rollback`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ id: "@local/demo" })
+    });
+    expect(rollbackRes.status).toBe(200);
+    expect(rollbackPlugin).toHaveBeenCalledWith("@local/demo");
+
+    const pinRes = await fetch(`${origin}/api/plugins/pin`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ id: "@local/demo" })
+    });
+    expect(pinRes.status).toBe(200);
+    expect(togglePluginPin).toHaveBeenCalledWith("@local/demo");
+
+    const autoRes = await fetch(`${origin}/api/plugins/auto-update`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ enabled: true, intervalMinutes: 30, autoApply: true })
+    });
+    expect(autoRes.status).toBe(200);
+    expect(setPluginAutoUpdate).toHaveBeenCalledWith({
+      enabled: true,
+      intervalMinutes: 30,
+      autoApply: true
+    });
 
     // Sessions and memories endpoints work and sync store state.
     const openSessionRes = await fetch(`${origin}/api/sessions/open`, {
