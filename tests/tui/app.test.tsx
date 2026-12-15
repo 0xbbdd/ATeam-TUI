@@ -936,7 +936,7 @@ describe("ATeam TUI management workbench", () => {
       expect(frame(app)).not.toContain("Sessions focused")
     );
 
-    app.stdin.write("\u0005");
+    app.stdin.write("\u000F");
     await waitFor(() => {
       expect(frame(app)).toContain("Files");
       expect(frame(app)).toContain("README.md");
@@ -1508,6 +1508,79 @@ describe("ATeam TUI management workbench", () => {
       });
       expect(frame(app)).toContain("Auto-update: notify-only.");
     });
+  });
+
+  it("supports native terminal editing shortcuts (Ctrl+A/E/U/K/W/D/H) in Chat and renders placeholder cursor at start", async () => {
+    const { controller } = createManagementController();
+    const runGoal = vi.fn<TuiRunGoal>(async (goal) => ({
+      status: "completed",
+      summary: `Done: ${goal}`
+    }));
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        runGoal={runGoal}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Describe a goal…"));
+
+    // Verify the composer placeholder shows the prompt right before "Describe a goal…"
+    // with cursor at the beginning (not after a trailing space at the end).
+    const initialInputLine = frame(app)
+      .split("\n")
+      .find((line) => line.includes("Describe a goal…"));
+    expect(initialInputLine).toBeDefined();
+    expect(initialInputLine).toContain("› Describe a goal…");
+
+    // Type "world", press Ctrl+A to jump to start, type "hello " -> "hello world"
+    app.stdin.write("world");
+    await waitFor(() => expect(frame(app)).toContain("world"));
+    app.stdin.write("\u0001"); // Ctrl+A
+    app.stdin.write("hello ");
+    await waitFor(() => expect(frame(app)).toContain("hello world"));
+
+    // Press Ctrl+A then Ctrl+E (must move to end of line, NOT open Files dock!)
+    app.stdin.write("\u0001"); // Ctrl+A
+    app.stdin.write("\u0005"); // Ctrl+E
+    app.stdin.write(" today");
+    await waitFor(() => {
+      expect(frame(app)).toContain("hello world today");
+      expect(frame(app)).not.toContain("Files focused");
+    });
+
+    // Ctrl+W deletes previous word ("today")
+    app.stdin.write("\u0017"); // Ctrl+W
+    await waitFor(() => expect(frame(app)).not.toContain("today"));
+
+    // Ctrl+A, Ctrl+F (move right past 'h'), Ctrl+D (delete 'e') -> "hllo world "
+    app.stdin.write("\u0001"); // Ctrl+A
+    app.stdin.write("\u0006"); // Ctrl+F
+    app.stdin.write("\u0004"); // Ctrl+D
+    await waitFor(() => expect(frame(app)).toContain("hllo world"));
+
+    // Ctrl+H deletes char before cursor ('h') -> "llo world "
+    app.stdin.write("\u0008"); // Ctrl+H
+    await waitFor(() => expect(frame(app)).not.toContain("hllo"));
+
+    // Ctrl+E then Ctrl+U kills everything before cursor -> empty placeholder returns
+    app.stdin.write("\u0005"); // Ctrl+E
+    app.stdin.write("\u0015"); // Ctrl+U
+    await waitFor(() => expect(frame(app)).toContain("Describe a goal…"));
+
+    // Type "keep drop", move to start, move forward 4 chars, Ctrl+K kills " drop"
+    app.stdin.write("keep drop");
+    await waitFor(() => expect(frame(app)).toContain("keep drop"));
+    app.stdin.write("\u0001"); // Ctrl+A
+    for (let i = 0; i < 4; i += 1) {
+      app.stdin.write("\u0006"); // Ctrl+F
+    }
+    app.stdin.write("\u000B"); // Ctrl+K
+    await waitFor(() => expect(frame(app)).not.toContain("drop"));
+
+    // Submit and verify the exact resulting text ("keep") reaches runGoal
+    app.stdin.write("\r");
+    await waitFor(() => expect(runGoal).toHaveBeenCalledWith("keep", expect.any(AbortSignal)));
   });
 
 });

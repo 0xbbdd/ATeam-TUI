@@ -1325,7 +1325,15 @@ export function ATeamApp({
       togglePanel("sessions");
       return;
     }
-    if (key.ctrl && input.toLowerCase() === "e") {
+    if (key.ctrl && input.toLowerCase() === "o") {
+      togglePanel("files");
+      return;
+    }
+    if (
+      key.ctrl &&
+      input.toLowerCase() === "e" &&
+      (activeTab !== "chat" || focusAreaRef.current !== "main")
+    ) {
       togglePanel("files");
       return;
     }
@@ -1372,6 +1380,10 @@ export function ATeamApp({
         setMemoryDraft("");
         return;
       }
+      if (key.ctrl && input.toLowerCase() === "u") {
+        setMemoryDraft("");
+        return;
+      }
       if (key.backspace || key.delete) {
         setMemoryDraft((current) =>
           key.backspace ? current.slice(0, -1) : ""
@@ -1397,6 +1409,10 @@ export function ATeamApp({
       }
       if (key.escape) {
         setEditingModelField(null);
+        setModelDraft("");
+        return;
+      }
+      if (key.ctrl && input.toLowerCase() === "u") {
         setModelDraft("");
         return;
       }
@@ -1599,6 +1615,73 @@ export function ATeamApp({
       return;
     }
 
+    if (key.ctrl) {
+      const lower = input.toLowerCase();
+      if (lower === "a") {
+        updateComposer(moveLineStart);
+        return;
+      }
+      if (lower === "e") {
+        updateComposer(moveLineEnd);
+        return;
+      }
+      if (lower === "u") {
+        updateComposer(killToLineStart);
+        return;
+      }
+      if (lower === "k") {
+        updateComposer(killToLineEnd);
+        return;
+      }
+      if (lower === "w") {
+        updateComposer(killPreviousWord);
+        return;
+      }
+      if (lower === "h") {
+        updateComposer((current) => deleteText(current, true));
+        return;
+      }
+      if (lower === "d") {
+        updateComposer((current) => deleteText(current, false));
+        return;
+      }
+      if (lower === "f") {
+        updateComposer((current) => ({
+          ...current,
+          cursor: Math.min(current.draft.length, current.cursor + 1)
+        }));
+        return;
+      }
+      if (key.leftArrow) {
+        updateComposer(moveWordLeft);
+        return;
+      }
+      if (key.rightArrow) {
+        updateComposer(moveWordRight);
+        return;
+      }
+    }
+
+    if (key.meta) {
+      const lower = input.toLowerCase();
+      if (lower === "b" || key.leftArrow) {
+        updateComposer(moveWordLeft);
+        return;
+      }
+      if (lower === "f" || key.rightArrow) {
+        updateComposer(moveWordRight);
+        return;
+      }
+      if (key.backspace) {
+        updateComposer(killPreviousWord);
+        return;
+      }
+      if (lower === "d") {
+        updateComposer(killNextWord);
+        return;
+      }
+    }
+
     if (key.pageUp) {
       setScrollOffset((offset) =>
         Math.min(
@@ -1655,7 +1738,10 @@ export function ATeamApp({
     }
 
     if (input.length > 0 && !key.ctrl && !key.meta) {
-      updateComposer((current) => insertText(current, input));
+      const printable = input.replace(/[\u0000-\u001F\u007F]/g, "");
+      if (printable.length > 0) {
+        updateComposer((current) => insertText(current, printable));
+      }
     }
   });
 
@@ -2562,7 +2648,7 @@ function ChatPage({
                 Ask the planner to plan, build, or debug.
               </Text>
               <Text dimColor>
-                Type /help for commands · /settings or ⚙ Settings to configure · Ctrl+B/E/T docks.
+                Type /help for commands · /settings or ⚙ Settings to configure · Ctrl+B/O/T docks.
               </Text>
             </Box>
           </Box>
@@ -3283,7 +3369,7 @@ function Footer({
     switch (activeTab) {
       case "chat":
         hint = state.busy
-          ? "Planning… · Ctrl+C cancel · Ctrl+B/E/T docks · /settings"
+          ? "Planning… · Ctrl+C cancel · Ctrl+B/O/T docks · /settings"
           : "Enter send · Ctrl+J newline · /settings · /help · Ctrl+C quit";
         break;
       case "config":
@@ -3755,13 +3841,26 @@ function ComposerView({
 }): React.JSX.Element {
   if (composer.draft.length === 0) {
     return (
-      <Text dimColor>
-        Describe a goal… <Text inverse> </Text>
+      <Text>
+        <Text inverse>D</Text>
+        <Text dimColor>escribe a goal…</Text>
       </Text>
     );
   }
 
   const before = composer.draft.slice(0, composer.cursor);
+  const currentChar = composer.draft[composer.cursor];
+  if (currentChar !== undefined && currentChar !== "\n") {
+    const after = composer.draft.slice(composer.cursor + 1);
+    return (
+      <Text wrap="wrap">
+        {before}
+        <Text inverse>{currentChar}</Text>
+        {after}
+      </Text>
+    );
+  }
+
   const after = composer.draft.slice(composer.cursor);
   return (
     <Text wrap="wrap">
@@ -3793,6 +3892,12 @@ async function executeSlashCommand(
       return;
     case "/sessions":
       togglePanel("sessions");
+      return;
+    case "/files":
+      togglePanel("files");
+      return;
+    case "/terminal":
+      togglePanel("terminal");
       return;
     case "/status":
       store.addSystemMessage(statusText(state));
@@ -3983,16 +4088,17 @@ function workersText(state: TuiState): string {
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /settings, /help, /quit",
+    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /files, /terminal, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
     "Settings: /settings, /dashboard, /config, /agents, /runs, /plugins, /memory",
     "In Settings: [ / ] switch tabs, Esc returns to Chat.",
+    "Editing: Ctrl+A/E start/end · Ctrl+U/K kill to start/end · Ctrl+W delete word · Ctrl+D/H delete.",
     "Enter sends the goal to the planner.",
     "Ctrl+J inserts a newline.",
     "Ctrl+R refreshes management data.",
-    "Ctrl+B sessions · Ctrl+E files · Ctrl+T terminal.",
+    "Ctrl+B sessions · Ctrl+O files · Ctrl+T terminal.",
     "Ctrl+C cancels while busy; otherwise it exits.",
     "PageUp/PageDown scrolls the conversation.",
     "Permission dialog: ↑/↓ select, Enter confirm, Esc cancel."
@@ -4237,6 +4343,104 @@ function deleteText(current: ComposerState, backspace: boolean): ComposerState {
   return {
     draft: current.draft.slice(0, from) + current.draft.slice(to),
     cursor: backspace ? current.cursor - 1 : current.cursor
+  };
+}
+
+function moveLineStart(current: ComposerState): ComposerState {
+  if (current.cursor === 0) return current;
+  const prevNewline = current.draft.lastIndexOf("\n", current.cursor - 1);
+  return { ...current, cursor: prevNewline + 1 };
+}
+
+function moveLineEnd(current: ComposerState): ComposerState {
+  const nextNewline = current.draft.indexOf("\n", current.cursor);
+  return {
+    ...current,
+    cursor: nextNewline === -1 ? current.draft.length : nextNewline
+  };
+}
+
+function killToLineStart(current: ComposerState): ComposerState {
+  if (current.cursor === 0) return current;
+  const prevNewline = current.draft.lastIndexOf("\n", current.cursor - 1);
+  const lineStart = prevNewline + 1;
+  const cutFrom = current.cursor > lineStart ? lineStart : current.cursor - 1;
+  return {
+    draft: current.draft.slice(0, cutFrom) + current.draft.slice(current.cursor),
+    cursor: cutFrom
+  };
+}
+
+function killToLineEnd(current: ComposerState): ComposerState {
+  if (current.cursor >= current.draft.length) return current;
+  const nextNewline = current.draft.indexOf("\n", current.cursor);
+  const lineEnd = nextNewline === -1 ? current.draft.length : nextNewline;
+  const cutTo = current.cursor < lineEnd ? lineEnd : current.cursor + 1;
+  return {
+    draft: current.draft.slice(0, current.cursor) + current.draft.slice(cutTo),
+    cursor: current.cursor
+  };
+}
+
+function moveWordLeft(current: ComposerState): ComposerState {
+  let index = current.cursor;
+  while (index > 0 && /\s/.test(current.draft[index - 1] ?? "")) {
+    index -= 1;
+  }
+  while (index > 0 && !/\s/.test(current.draft[index - 1] ?? "")) {
+    index -= 1;
+  }
+  return { ...current, cursor: index };
+}
+
+function moveWordRight(current: ComposerState): ComposerState {
+  let index = current.cursor;
+  const len = current.draft.length;
+  while (index < len && /\s/.test(current.draft[index] ?? "")) {
+    index += 1;
+  }
+  while (index < len && !/\s/.test(current.draft[index] ?? "")) {
+    index += 1;
+  }
+  return { ...current, cursor: index };
+}
+
+function killPreviousWord(current: ComposerState): ComposerState {
+  if (current.cursor === 0) return current;
+  let index = current.cursor;
+  if (current.draft[index - 1] === "\n") {
+    index -= 1;
+  } else {
+    while (index > 0 && /[ \t]/.test(current.draft[index - 1] ?? "")) {
+      index -= 1;
+    }
+    while (index > 0 && !/\s/.test(current.draft[index - 1] ?? "")) {
+      index -= 1;
+    }
+  }
+  return {
+    draft: current.draft.slice(0, index) + current.draft.slice(current.cursor),
+    cursor: index
+  };
+}
+
+function killNextWord(current: ComposerState): ComposerState {
+  const len = current.draft.length;
+  if (current.cursor >= len) return current;
+  let index = current.cursor;
+  if (current.draft[index] === "\n") {
+    index += 1;
+  } else {
+    while (index < len && /[ \t]/.test(current.draft[index] ?? "")) {
+      index += 1;
+    }
+    while (index < len && !/\s/.test(current.draft[index] ?? "")) {
+      index += 1;
+    }
+  }
+  return {
+    draft: current.draft.slice(0, current.cursor) + current.draft.slice(index),
+    cursor: current.cursor
   };
 }
 
