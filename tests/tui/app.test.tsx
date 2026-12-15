@@ -1583,4 +1583,53 @@ describe("ATeam TUI management workbench", () => {
     await waitFor(() => expect(runGoal).toHaveBeenCalledWith("keep", expect.any(AbortSignal)));
   });
 
+  it("switches themes (system, dark, light) via /theme and Settings Config", async () => {
+    let currentTheme: "system" | "dark" | "light" = "system";
+    const base = managementSnapshot({ theme: currentTheme });
+    const { controller, save } = createManagementController(base);
+    controller.refresh = vi.fn(async () => ({ ...base, theme: currentTheme }));
+    controller.setTheme = vi.fn(async (nextTheme) => {
+      currentTheme = nextTheme;
+      return { ...base, theme: currentTheme };
+    });
+
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        detectSystemTheme={() => "light"}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // Inspect current theme via /theme (resolves system -> light)
+    app.stdin.write("/theme");
+    app.stdin.write("\r");
+    await waitFor(() =>
+      expect(frame(app)).toContain("Theme: system (light). Options: system, dark, light.")
+    );
+
+    // Switch to dark via /theme dark
+    app.stdin.write("/theme dark");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(controller.setTheme).toHaveBeenCalledWith("dark");
+      expect(frame(app)).toContain("Theme set to dark.");
+    });
+
+    // Open Config tab, jump to Theme field (1 step up wraps to index 6), cycle dark -> light, save
+    app.stdin.write("/config");
+    app.stdin.write("\r");
+    await waitFor(() => expect(frame(app)).toContain("Theme"));
+    app.stdin.write("\u001B[A"); // Up arrow wraps to Theme
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    app.stdin.write("\u001B[C"); // Right arrow cycles dark -> light
+    await waitFor(() => expect(frame(app)).toContain("light"));
+    app.stdin.write("\u0013"); // Ctrl+S
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({ theme: "light" }))
+    );
+  });
+
 });

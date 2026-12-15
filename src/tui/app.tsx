@@ -21,6 +21,17 @@ import {
   type ErrorInfo,
   type ReactNode
 } from "react";
+import {
+  DARK_THEME,
+  THEME_MODES,
+  createThemeState,
+  formatThemeLabel,
+  isThemeMode,
+  type SystemThemeDetector,
+  type TuiThemeMode,
+  type TuiThemePalette,
+  type TuiThemeState
+} from "./theme.js";
 import type {
   TuiAgentStatus,
   TuiManagementController,
@@ -79,6 +90,7 @@ export interface ATeamAppProps {
   initialPanels?: Partial<TuiWorkbenchPanelState>;
   viewport?: TuiViewport;
   pluginRegistry?: PluginRegistry;
+  detectSystemTheme?: SystemThemeDetector;
 }
 
 export interface RunTuiOptions {
@@ -191,7 +203,8 @@ const CONFIG_FIELDS: ReadonlyArray<{ key: ConfigField; label: string }> = [
   { key: "workerHarness", label: "Worker harness" },
   { key: "workerModel", label: "Worker model" },
   { key: "permissionPolicy", label: "Permission policy" },
-  { key: "maxConcurrency", label: "Max concurrency" }
+  { key: "maxConcurrency", label: "Max concurrency" },
+  { key: "theme", label: "Theme" }
 ];
 
 const PERMISSION_POLICIES: ReadonlyArray<TuiPermissionPolicy> = [
@@ -211,7 +224,8 @@ export function ATeamApp({
   terminalController,
   initialPanels,
   viewport,
-  pluginRegistry
+  pluginRegistry,
+  detectSystemTheme
 }: ATeamAppProps): React.JSX.Element {
   const state = useSyncExternalStore(
     store.subscribe,
@@ -242,6 +256,11 @@ export function ATeamApp({
   const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
     fallbackManagementSnapshot(store.getSnapshot())
   );
+  const themeState = useMemo(
+    () => createThemeState(management.theme ?? "system", detectSystemTheme),
+    [detectSystemTheme, management.theme]
+  );
+  const palette = themeState.palette;
   const pluginPanels = useMemo(
     () => pluginRegistry?.list("panel") ?? [],
     [pluginRegistry, management.plugins]
@@ -412,6 +431,23 @@ export function ATeamApp({
     switchTab("chat");
   }, [switchTab]);
 
+  const applyTheme = useCallback(
+    async (nextTheme: TuiThemeMode): Promise<TuiThemeState> => {
+      if (managementController?.setTheme) {
+        const next = await managementController.setTheme(nextTheme);
+        if (mountedRef.current) {
+          setManagement(next);
+        }
+        return createThemeState(next.theme ?? nextTheme, detectSystemTheme);
+      }
+      if (mountedRef.current) {
+        setManagement((current) => ({ ...current, theme: nextTheme }));
+      }
+      return createThemeState(nextTheme, detectSystemTheme);
+    },
+    [detectSystemTheme, managementController]
+  );
+
   const closePanel = useCallback((panel: TuiWorkbenchPanel): void => {
     updateOpenPanels((current) => ({ ...current, [panel]: false }));
     updateFocusArea((focus) => (focus === panel ? "main" : focus));
@@ -580,6 +616,8 @@ export function ATeamApp({
           switchTab,
           openSettings,
           togglePanel,
+          themeState,
+          applyTheme,
           managementController,
           setManagement,
           pluginRegistry
@@ -620,6 +658,7 @@ export function ATeamApp({
         });
     },
     [
+      applyTheme,
       displayCwd,
       managementController,
       openSettings,
@@ -629,6 +668,7 @@ export function ATeamApp({
       state,
       store,
       switchTab,
+      themeState,
       togglePanel,
       updateComposer
     ]
@@ -1860,6 +1900,7 @@ export function ATeamApp({
           columns={columns}
           statusColor={statusColor}
           busyLabel={busyLabel}
+          palette={palette}
           openPanels={openPanels}
           focusArea={focusArea}
           pluginPanels={pluginPanels}
@@ -1878,6 +1919,7 @@ export function ATeamApp({
           activeTab={activeTab}
           statusColor={statusColor}
           busyLabel={busyLabel}
+          palette={palette}
           openPanels={openPanels}
           focusArea={focusArea}
           pluginPanels={pluginPanels}
@@ -1949,7 +1991,11 @@ export function ATeamApp({
           overflow="hidden"
         >
           {activeTab === "dashboard" ? (
-            <DashboardPage snapshot={management} wide={wide} />
+            <DashboardPage
+              snapshot={management}
+              themeState={themeState}
+              wide={wide}
+            />
           ) : null}
           {activeTab === "chat" ? (
             <ChatPage
@@ -1960,12 +2006,14 @@ export function ATeamApp({
               visibleTranscript={visibleTranscript}
               hiddenOlder={hiddenOlder}
               hiddenNewer={hiddenNewer}
+              palette={palette}
               wide={wide}
             />
           ) : null}
           {activeTab === "config" ? (
             <ConfigPage
               snapshot={management}
+              themeState={themeState}
               selectedIndex={selectedConfigField}
               saveState={saveState}
               dirty={configDirty}
@@ -2122,6 +2170,7 @@ export function ATeamApp({
         focusArea={focusArea}
         openPanels={openPanels}
         refreshState={refreshState}
+        palette={palette}
         registerClick={registerClick}
         onQuit={quit}
       />
@@ -2239,6 +2288,7 @@ function ChatHeader({
   columns,
   statusColor,
   busyLabel,
+  palette,
   openPanels,
   focusArea,
   pluginPanels,
@@ -2254,6 +2304,7 @@ function ChatHeader({
   columns: number;
   statusColor: string;
   busyLabel: string;
+  palette: TuiThemePalette;
   openPanels: TuiWorkbenchPanelState;
   focusArea: TuiWorkbenchFocus;
   pluginPanels: readonly PanelContribution[];
@@ -2269,7 +2320,7 @@ function ChatHeader({
     <Box flexDirection="column">
       <Box justifyContent="space-between">
         <Box flexShrink={1}>
-          <Text bold color="cyan">
+          <Text bold color={palette.accent}>
             ◆ ATeam
           </Text>
           <Text dimColor wrap="truncate-middle">
@@ -2298,9 +2349,9 @@ function ChatHeader({
               >
                 <Text
                   {...(focused
-                    ? { color: "black", backgroundColor: "blue" }
+                    ? { color: palette.selectionFg, backgroundColor: palette.selectionBg }
                     : open
-                      ? { color: "gray" }
+                      ? { color: palette.muted }
                       : { dimColor: true })}
                   bold={focused || open}
                 >
@@ -2315,7 +2366,11 @@ function ChatHeader({
             registerClick={registerClick}
             onClick={onOpenSettings}
           >
-            <Text color="black" backgroundColor="cyan" bold>
+            <Text
+              color={palette.primaryButtonFg}
+              backgroundColor={palette.primaryButtonBg}
+              bold
+            >
               {" ⚙ Settings "}
             </Text>
           </Clickable>
@@ -2364,6 +2419,7 @@ function SettingsHeader({
   activeTab,
   statusColor,
   busyLabel,
+  palette,
   openPanels,
   focusArea,
   pluginPanels,
@@ -2381,6 +2437,7 @@ function SettingsHeader({
   activeTab: TuiTab;
   statusColor: string;
   busyLabel: string;
+  palette: TuiThemePalette;
   openPanels: TuiWorkbenchPanelState;
   focusArea: TuiWorkbenchFocus;
   pluginPanels: readonly PanelContribution[];
@@ -2401,7 +2458,7 @@ function SettingsHeader({
     >
       <Box justifyContent="space-between">
         <Box>
-          <Text bold color="cyan">
+          <Text bold color={palette.accent}>
             ATeam-TUI
           </Text>
           <Text dimColor>
@@ -2418,7 +2475,11 @@ function SettingsHeader({
             registerClick={registerClick}
             onClick={onBackToChat}
           >
-            <Text color="black" backgroundColor="cyan" bold>
+            <Text
+              color={palette.primaryButtonFg}
+              backgroundColor={palette.primaryButtonBg}
+              bold
+            >
               {" ← Chat "}
             </Text>
           </Clickable>
@@ -2439,8 +2500,8 @@ function SettingsHeader({
               >
                 <Text
                   {...(selected
-                    ? { color: "black", backgroundColor: "blue" }
-                    : { color: "gray" })}
+                    ? { color: palette.selectionFg, backgroundColor: palette.selectionBg }
+                    : { color: palette.muted })}
                   bold={selected}
                 >
                   {` ${label} `}
@@ -2510,8 +2571,8 @@ function SettingsHeader({
         <Box flexShrink={1} marginRight={1}>
           <Text dimColor wrap="truncate-middle">
             cwd: {cwd} · planner:{" "}
-            <Text color="white">{snapshot.plannerHarness}</Text> · worker:{" "}
-            <Text color="white">{snapshot.workerHarness}</Text>
+            <Text color={palette.text}>{snapshot.plannerHarness}</Text> · worker:{" "}
+            <Text color={palette.text}>{snapshot.workerHarness}</Text>
           </Text>
         </Box>
         <Box flexShrink={0}>
@@ -2524,11 +2585,14 @@ function SettingsHeader({
 
 function DashboardPage({
   snapshot,
+  themeState,
   wide
 }: {
   snapshot: TuiManagementSnapshot;
+  themeState: TuiThemeState;
   wide: boolean;
 }): React.JSX.Element {
+  const palette = themeState.palette;
   const installed = snapshot.agents.filter((agent) => agent.installed).length;
   const unavailable = snapshot.agents.length - installed;
   const recentRuns = snapshot.runs.slice(0, 5);
@@ -2536,22 +2600,24 @@ function DashboardPage({
   return (
     <Box flexDirection="column" marginTop={1}>
       <Box flexDirection={wide ? "row" : "column"}>
-        <Panel title="Configuration" width={wide ? "50%" : "100%"}>
+        <Panel title="Configuration" width={wide ? "50%" : "100%"} palette={palette}>
           <Text wrap="truncate-middle">
             <Text dimColor>file </Text>
-            <Text color="white">{snapshot.configPath}</Text>
+            <Text color={palette.text}>{snapshot.configPath}</Text>
           </Text>
           <Text>
             <Text dimColor>planner </Text>
-            <Text color="cyan">{snapshot.plannerHarness}</Text>
+            <Text color={palette.accent}>{snapshot.plannerHarness}</Text>
             <Text dimColor> · worker </Text>
-            <Text color="magenta">{snapshot.workerHarness}</Text>
+            <Text color={palette.accentSecondary}>{snapshot.workerHarness}</Text>
           </Text>
           <Text>
             <Text dimColor>permissions </Text>
             {snapshot.permissionPolicy}
             <Text dimColor> · concurrency </Text>
             {snapshot.maxConcurrency}
+            <Text dimColor> · theme </Text>
+            {formatThemeLabel(themeState.mode, themeState.resolved)}
           </Text>
         </Panel>
 
@@ -2560,9 +2626,10 @@ function DashboardPage({
           width={wide ? "50%" : "100%"}
           marginLeft={wide ? 1 : 0}
           marginTop={wide ? 0 : 1}
+          palette={palette}
         >
           <Text>
-            <Text color={unavailable === 0 ? "green" : "yellow"}>
+            <Text color={unavailable === 0 ? palette.success : palette.warning}>
               {unavailable === 0 ? "✓" : "!"}
             </Text>{" "}
             {installed}/{snapshot.agents.length} harnesses ready
@@ -2578,7 +2645,7 @@ function DashboardPage({
         </Panel>
       </Box>
 
-      <Panel title="Recent runs" marginTop={1}>
+      <Panel title="Recent runs" marginTop={1} palette={palette}>
         {recentRuns.length === 0 ? (
           <Text dimColor>No runs recorded yet.</Text>
         ) : (
@@ -2597,6 +2664,7 @@ function ChatPage({
   visibleTranscript,
   hiddenOlder,
   hiddenNewer,
+  palette,
   wide
 }: {
   state: TuiState;
@@ -2606,6 +2674,7 @@ function ChatPage({
   visibleTranscript: TuiState["transcript"];
   hiddenOlder: boolean;
   hiddenNewer: boolean;
+  palette: TuiThemePalette;
   wide: boolean;
 }): React.JSX.Element {
   const hasExecution = state.tasks.length > 0 || state.workers.length > 0;
@@ -2633,7 +2702,7 @@ function ChatPage({
         ) : null}
         {visibleTranscript.length === 0 ? (
           <Box flexDirection="column" marginTop={1}>
-            <Text bold color="cyan">
+            <Text bold color={palette.accent}>
               ◆ ATeam
               <Text dimColor bold={false}>
                 {" "}
@@ -2654,7 +2723,7 @@ function ChatPage({
           </Box>
         ) : (
           visibleTranscript.map((entry) => (
-            <TranscriptRow key={entry.id} entry={entry} />
+            <TranscriptRow key={entry.id} entry={entry} palette={palette} />
           ))
         )}
       </Box>
@@ -2662,7 +2731,7 @@ function ChatPage({
       <Box flexDirection="column" flexShrink={0}>
         {hasExecution ? (
           <Box flexDirection={wide ? "row" : "column"} marginTop={1}>
-            <Panel title="Task graph" width={wide ? "50%" : "100%"}>
+            <Panel title="Task graph" width={wide ? "50%" : "100%"} palette={palette}>
               {state.tasks.length === 0 ? (
                 <Text dimColor>No plan yet.</Text>
               ) : (
@@ -2674,6 +2743,7 @@ function ChatPage({
               width={wide ? "50%" : "100%"}
               marginLeft={wide ? 1 : 0}
               marginTop={wide ? 0 : 1}
+              palette={palette}
             >
               {state.workers.length === 0 ? (
                 <Text dimColor>Workers appear here after planning.</Text>
@@ -2690,11 +2760,11 @@ function ChatPage({
           marginTop={1}
           flexDirection="column"
           borderStyle="round"
-          borderColor={state.busy ? "yellow" : "cyan"}
+          borderColor={state.busy ? palette.warning : palette.borderFocused}
           paddingX={1}
         >
           <Box>
-            <Text bold color={state.busy ? "yellow" : "cyan"}>
+            <Text bold color={state.busy ? palette.warning : palette.accent}>
               ›{" "}
             </Text>
             <ComposerView composer={composer} />
@@ -2707,6 +2777,7 @@ function ChatPage({
 
 function ConfigPage({
   snapshot,
+  themeState,
   selectedIndex,
   saveState,
   dirty,
@@ -2717,6 +2788,7 @@ function ConfigPage({
   modelDraft
 }: {
   snapshot: TuiManagementSnapshot;
+  themeState: TuiThemeState;
   selectedIndex: number;
   saveState: SaveState;
   dirty: boolean;
@@ -2726,16 +2798,17 @@ function ConfigPage({
   editingModelField: "plannerModel" | "workerModel" | null;
   modelDraft: string;
 }): React.JSX.Element {
+  const palette = themeState.palette;
   return (
     <Box
       marginTop={1}
       flexDirection="column"
       borderStyle="round"
-      borderColor="cyan"
+      borderColor={palette.borderFocused}
       paddingX={1}
     >
       <Box justifyContent="space-between">
-        <Text bold color="cyan">
+        <Text bold color={palette.accent}>
           Configuration
         </Text>
         <Text dimColor wrap="truncate-middle">
@@ -2749,7 +2822,7 @@ function ConfigPage({
           return (
             <Text
               key={field.key}
-              {...(selected ? { color: "cyan" } : {})}
+              {...(selected ? { color: palette.accent } : {})}
               wrap="truncate-middle"
             >
               {selected ? "›" : " "} {field.label.padEnd(20)}
@@ -2757,7 +2830,7 @@ function ConfigPage({
               <Text bold>
                 {field.key === editingModelField
                   ? `${modelDraft}█`
-                  : configValue(snapshot, field.key)}
+                  : configValue(snapshot, field.key, themeState)}
               </Text>
               <Text dimColor> ▸</Text>
             </Text>
@@ -3344,6 +3417,7 @@ function Footer({
   focusArea,
   openPanels,
   refreshState,
+  palette,
   registerClick,
   onQuit
 }: {
@@ -3353,6 +3427,7 @@ function Footer({
   focusArea: TuiWorkbenchFocus;
   openPanels: TuiWorkbenchPanelState;
   refreshState: RefreshState;
+  palette: TuiThemePalette;
   registerClick: RegisterClick;
   onQuit: () => void;
 }): React.JSX.Element {
@@ -3399,7 +3474,11 @@ function Footer({
           {openCount} docks ·{" "}
         </Text>
         <Clickable id="footer-quit" registerClick={registerClick} onClick={onQuit}>
-          <Text color="black" backgroundColor="red" bold>
+          <Text
+            color={palette.dangerButtonFg}
+            backgroundColor={palette.dangerButtonBg}
+            bold
+          >
             {" Quit "}
           </Text>
         </Clickable>
@@ -3600,13 +3679,15 @@ function Panel({
   children,
   width = "100%",
   marginLeft = 0,
-  marginTop = 0
+  marginTop = 0,
+  palette = DARK_THEME
 }: {
   title: string;
   children: React.ReactNode;
   width?: number | `${number}%`;
   marginLeft?: number;
   marginTop?: number;
+  palette?: TuiThemePalette;
 }): React.JSX.Element {
   return (
     <Box
@@ -3615,10 +3696,10 @@ function Panel({
       marginTop={marginTop}
       flexDirection="column"
       borderStyle="round"
-      borderColor="gray"
+      borderColor={palette.border}
       paddingX={1}
     >
-      <Text bold color="cyan">
+      <Text bold color={palette.accent}>
         {title}
       </Text>
       {children}
@@ -3739,11 +3820,13 @@ function RunRow({
 }
 
 function TranscriptRow({
-  entry
+  entry,
+  palette = DARK_THEME
 }: {
   entry: TuiState["transcript"][number];
+  palette?: TuiThemePalette;
 }): React.JSX.Element {
-  const presentation = transcriptPresentation(entry.kind);
+  const presentation = transcriptPresentation(entry.kind, palette);
   return (
     <Box flexDirection="column" marginTop={1}>
       <Text color={presentation.color} bold>
@@ -3880,12 +3963,40 @@ async function executeSlashCommand(
   switchTab: (tab: TuiTab) => void,
   openSettings: () => void,
   togglePanel: (panel: TuiWorkbenchPanel) => void,
+  themeState: TuiThemeState,
+  applyTheme: (theme: TuiThemeMode) => Promise<TuiThemeState>,
   managementController?: TuiManagementController,
   onManagementUpdate?: (snapshot: TuiManagementSnapshot) => void,
   pluginRegistry?: PluginRegistry
 ): Promise<void> {
   const [command = "", ...args] = commandLine.trim().split(/\s+/);
   switch (command.toLowerCase()) {
+    case "/theme": {
+      const requested = args[0]?.trim().toLowerCase();
+      if (!requested) {
+        store.addSystemMessage(
+          `Theme: ${formatThemeLabel(themeState.mode, themeState.resolved)}. Options: system, dark, light.`
+        );
+        return;
+      }
+      if (!isThemeMode(requested)) {
+        store.addSystemMessage(
+          `Invalid theme "${requested}". Use: /theme system | dark | light`
+        );
+        return;
+      }
+      try {
+        const next = await applyTheme(requested);
+        store.addSystemMessage(
+          `Theme set to ${formatThemeLabel(next.mode, next.resolved)}.`
+        );
+      } catch (error: unknown) {
+        store.addSystemMessage(
+          `Failed to update theme: ${errorMessage(error)}`
+        );
+      }
+      return;
+    }
     case "/new":
       store.resetConversation();
       store.addSystemMessage("Started a new conversation.");
@@ -4088,7 +4199,7 @@ function workersText(state: TuiState): string {
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /files, /terminal, /settings, /help, /quit",
+    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /files, /terminal, /theme, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
@@ -4115,21 +4226,24 @@ function getVisibleTranscript(
   return transcript.slice(start, end);
 }
 
-function transcriptPresentation(kind: TuiState["transcript"][number]["kind"]): {
+function transcriptPresentation(
+  kind: TuiState["transcript"][number]["kind"],
+  palette: TuiThemePalette = DARK_THEME
+): {
   label: string;
   color: string;
 } {
   switch (kind) {
     case "user":
-      return { label: "you", color: "white" };
+      return { label: "you", color: palette.userRole };
     case "planner":
-      return { label: "planner", color: "cyan" };
+      return { label: "planner", color: palette.plannerRole };
     case "worker":
-      return { label: "worker", color: "magenta" };
+      return { label: "worker", color: palette.workerRole };
     case "system":
-      return { label: "system", color: "yellow" };
+      return { label: "system", color: palette.systemRole };
     case "error":
-      return { label: "error", color: "red" };
+      return { label: "error", color: palette.errorRole };
   }
 }
 
@@ -4234,7 +4348,8 @@ function managementUpdate(
     workerHarness: snapshot.workerHarness,
     workerModel: snapshot.workerModel,
     permissionPolicy: snapshot.permissionPolicy,
-    maxConcurrency: snapshot.maxConcurrency
+    maxConcurrency: snapshot.maxConcurrency,
+    ...(snapshot.theme === undefined ? {} : { theme: snapshot.theme })
   };
 }
 
@@ -4274,6 +4389,11 @@ function adjustManagement(
           Math.min(32, snapshot.maxConcurrency + delta)
         )
       };
+    case "theme":
+      return {
+        ...snapshot,
+        theme: cycleValue(THEME_MODES, snapshot.theme ?? "system", delta)
+      };
   }
 }
 
@@ -4302,10 +4422,18 @@ function cycleValue<T extends string>(
 
 function configValue(
   snapshot: TuiManagementSnapshot,
-  field: ConfigField
+  field: ConfigField,
+  themeState?: TuiThemeState
 ): string {
   if (field === "plannerModel" || field === "workerModel") {
     return snapshot[field].trim().length > 0 ? snapshot[field] : "default";
+  }
+  if (field === "theme") {
+    const mode = snapshot.theme ?? "system";
+    if (themeState && themeState.mode === mode) {
+      return formatThemeLabel(themeState.mode, themeState.resolved);
+    }
+    return mode;
   }
   return String(snapshot[field]);
 }

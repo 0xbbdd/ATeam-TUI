@@ -62,7 +62,10 @@ describe("built-in Web UI plugin", () => {
 
     const page = await fetch(url);
     expect(page.status).toBe(200);
-    expect(await page.text()).toContain("ATeam Web UI");
+    const html = await page.text();
+    expect(html).toContain("ATeam Web UI");
+    expect(html).toContain('data-theme="light"');
+    expect(html).toContain("prefers-color-scheme: light");
 
     const unauthorized = await fetch(
       url.replace("?token=test-token", "")
@@ -144,6 +147,7 @@ describe("built-in Web UI plugin", () => {
       workerModel: "",
       permissionPolicy: "ask" as const,
       maxConcurrency: 4,
+      theme: "system" as const,
       agents: [],
       runs: [],
       sessions: [
@@ -173,6 +177,10 @@ describe("built-in Web UI plugin", () => {
       plugins: []
     };
     const save = vi.fn(async () => snapshot);
+    const setTheme = vi.fn(async (theme: "system" | "dark" | "light") => ({
+      ...snapshot,
+      theme
+    }));
     const setPluginEnabled = vi.fn(async () => snapshot);
     const reloadPlugins = vi.fn(async () => snapshot);
     const checkPluginUpdates = vi.fn(async () => snapshot);
@@ -200,6 +208,7 @@ describe("built-in Web UI plugin", () => {
       managementController: {
         refresh: save,
         save,
+        setTheme,
         installAgent: save,
         updateAgent: save,
         installAll: save,
@@ -260,6 +269,37 @@ describe("built-in Web UI plugin", () => {
     });
     expect(badSave.status).toBe(400);
     expect(save).not.toHaveBeenCalled();
+
+    // Theme endpoints return current theme, validate input, and persist changes.
+    const getThemeRes = await fetch(`${origin}/api/theme`, {
+      headers: { Authorization: "Bearer test-token" }
+    });
+    expect(getThemeRes.status).toBe(200);
+    expect(await getThemeRes.json()).toMatchObject({
+      theme: "system",
+      modes: ["system", "dark", "light"]
+    });
+
+    const postThemeRes = await fetch(`${origin}/api/theme`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ theme: "light" })
+    });
+    expect(postThemeRes.status).toBe(200);
+    expect(setTheme).toHaveBeenCalledWith("light");
+
+    const badThemeRes = await fetch(`${origin}/api/theme`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer test-token",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ theme: "neon" })
+    });
+    expect(badThemeRes.status).toBe(400);
 
     // Plugin toggle & reload endpoints map to managementController.
     const toggleRes = await fetch(`${origin}/api/plugins/toggle`, {

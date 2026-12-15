@@ -1,3 +1,5 @@
+import type { TuiThemeMode } from "./theme.js";
+
 export type TuiTab =
   | "dashboard"
   | "chat"
@@ -118,6 +120,7 @@ export interface TuiManagementSnapshot {
   workerModel: string;
   permissionPolicy: TuiPermissionPolicy;
   maxConcurrency: number;
+  theme?: TuiThemeMode;
   agents: TuiAgentStatus[];
   runs: TuiRunSummary[];
   sessions?: TuiSessionSummary[];
@@ -135,6 +138,7 @@ export type TuiManagementUpdate = Pick<
   | "workerModel"
   | "permissionPolicy"
   | "maxConcurrency"
+  | "theme"
 >;
 
 /**
@@ -145,6 +149,7 @@ export type TuiManagementUpdate = Pick<
 export interface TuiManagementController {
   refresh(): Promise<TuiManagementSnapshot>;
   save(update: TuiManagementUpdate): Promise<TuiManagementSnapshot>;
+  setTheme?(theme: TuiThemeMode): Promise<TuiManagementSnapshot>;
   installAgent(id: string): Promise<TuiManagementSnapshot>;
   updateAgent(id: string): Promise<TuiManagementSnapshot>;
   installAll(): Promise<TuiManagementSnapshot>;

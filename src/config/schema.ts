@@ -58,6 +58,14 @@ export const workspaceConfigSchema = z
 
 export const permissionPolicySchema = z.enum(["safe", "confirm", "deny", "allow"]);
 
+export const themeModeSchema = z.enum(["system", "dark", "light"]);
+
+export const uiConfigSchema = z
+  .object({
+    theme: themeModeSchema.default("system")
+  })
+  .strict();
+
 export const permissionsConfigSchema = z
   .object({
     defaultPolicy: permissionPolicySchema.default("confirm"),
@@ -152,6 +160,9 @@ export const teamConfigSchema = z
       autoApproveReadOnly: true,
       allowedPaths: [],
       deniedPaths: []
+    }),
+    ui: uiConfigSchema.default({
+      theme: "system"
     })
   })
   .strict();
@@ -168,4 +179,6 @@ export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
 export type WorkspaceConfig = z.infer<typeof workspaceConfigSchema>;
 export type PermissionPolicy = z.infer<typeof permissionPolicySchema>;
 export type PermissionsConfig = z.infer<typeof permissionsConfigSchema>;
+export type ThemeMode = z.infer<typeof themeModeSchema>;
+export type UiConfig = z.infer<typeof uiConfigSchema>;
 export type TeamConfig = z.infer<typeof teamConfigSchema>;

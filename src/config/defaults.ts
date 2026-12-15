@@ -42,6 +42,9 @@ export const defaultConfig: TeamConfig = deepFreeze(
       autoApproveReadOnly: true,
       allowedPaths: [],
       deniedPaths: []
+    },
+    ui: {
+      theme: "system"
     }
   })
 );

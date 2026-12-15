@@ -1,3 +1,4 @@
+export * from "./theme.js";
 export * from "./store.js";
 export * from "./management.js";
 export * from "./session-browser.js";

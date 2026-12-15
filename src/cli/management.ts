@@ -44,7 +44,8 @@ import type {
   TuiPluginAutoUpdateConfig,
   TuiPluginStatus,
   TuiSessionDetail,
-  TuiSessionSummary
+  TuiSessionSummary,
+  TuiThemeMode
 } from "../tui/index.js";
 
 export interface ManagementControllerOptions {
@@ -237,6 +238,7 @@ export function createManagementController(
       workerModel: config.defaultWorker.model ?? "",
       permissionPolicy: toTuiPermissionPolicy(config.permissions.defaultPolicy),
       maxConcurrency: config.orchestration.maxConcurrency,
+      theme: config.ui.theme,
       agents,
       runs,
       sessions,
@@ -314,6 +316,22 @@ export function createManagementController(
         permissions: {
           ...config.permissions,
           defaultPolicy: fromTuiPermissionPolicy(update.permissionPolicy)
+        },
+        ui: {
+          ...config.ui,
+          ...(update.theme === undefined ? {} : { theme: update.theme })
+        }
+      };
+      writeGlobalConfig(next, options.configPath);
+      return refresh();
+    },
+    async setTheme(theme: TuiThemeMode): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const next: TeamConfig = {
+        ...config,
+        ui: {
+          ...config.ui,
+          theme
         }
       };
       writeGlobalConfig(next, options.configPath);
