@@ -1,5 +1,5 @@
 import { Box, Text, measureElement, useInput, useStdin } from "ink";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TuiRunSummary } from "./management.js";
 import {
   WorkbenchPaneFooter,
@@ -139,7 +139,7 @@ export function SessionBrowser({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (focused && !previousFocusedRef.current) onFocusRef.current();
     previousFocusedRef.current = focused;
   }, [focused]);

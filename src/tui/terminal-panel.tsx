@@ -1,5 +1,11 @@
 import { Box, Text, measureElement, useInput, useStdin } from "ink";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from "react";
 import type {
   TuiTerminalController,
   TuiTerminalSnapshot,
@@ -63,9 +69,13 @@ export function TerminalPanel({
     setDraft(next);
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!focused) return;
     focusCallbackRef.current();
+  }, [focused]);
+
+  useEffect(() => {
+    if (!focused) return;
     controller.start();
     return () => {
       controller.stop();

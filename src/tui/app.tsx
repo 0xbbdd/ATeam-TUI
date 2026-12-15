@@ -342,27 +342,28 @@ export function ATeamApp({
 
   permissionModalOpenRef.current = state.permissionModal !== null;
 
+  const isChatView = activeTab === "chat";
+  const showSessionsDock = isChatView && openPanels.sessions;
+  const showFilesDock = isChatView && openPanels.files;
+  const showTerminalDock = isChatView && openPanels.terminal;
   const leftPanelWidth = Math.max(22, Math.min(34, Math.floor(columns * 0.22)));
   const rightPanelWidth = Math.max(26, Math.min(44, Math.floor(columns * 0.3)));
   const pluginPanelWidth = Math.max(24, Math.min(34, Math.floor(columns * 0.25)));
-  const pluginLocation = activePluginPanel?.location ?? null;
+  const pluginLocation = isChatView ? (activePluginPanel?.location ?? null) : null;
   const occupiedColumns =
-    (openPanels.sessions ? leftPanelWidth : 0) +
-    (openPanels.files ? rightPanelWidth : 0) +
+    (showSessionsDock ? leftPanelWidth : 0) +
+    (showFilesDock ? rightPanelWidth : 0) +
     (pluginLocation === "left" ? pluginPanelWidth : 0) +
     (pluginLocation === "right" ? pluginPanelWidth : 0);
   const centralWidth = Math.max(20, columns - occupiedColumns);
   const wide = centralWidth >= 100;
-  const isChatView = activeTab === "chat";
   const headerChrome = isChatView
     ? pluginPanels.length > 0
       ? 5
       : 4
-    : pluginPanels.length > 0
-      ? 11
-      : 9;
+    : 8;
   const availableHeight = Math.max(10, rows - headerChrome);
-  const terminalDrawerHeight = openPanels.terminal
+  const terminalDrawerHeight = showTerminalDock
     ? Math.max(7, Math.min(14, Math.floor(availableHeight * 0.32)))
     : 0;
   const bottomPluginHeight =
@@ -1484,25 +1485,27 @@ export function ATeamApp({
       return;
     }
 
-    if (key.ctrl && input.toLowerCase() === "b") {
-      togglePanel("sessions");
-      return;
-    }
-    if (key.ctrl && input.toLowerCase() === "o") {
-      togglePanel("files");
-      return;
-    }
-    if (
-      key.ctrl &&
-      input.toLowerCase() === "e" &&
-      (activeTab !== "chat" || focusAreaRef.current !== "main")
-    ) {
-      togglePanel("files");
-      return;
-    }
-    if (key.ctrl && input.toLowerCase() === "t") {
-      togglePanel("terminal");
-      return;
+    if (activeTabRef.current === "chat") {
+      if (key.ctrl && input.toLowerCase() === "b") {
+        togglePanel("sessions");
+        return;
+      }
+      if (key.ctrl && input.toLowerCase() === "o") {
+        togglePanel("files");
+        return;
+      }
+      if (
+        key.ctrl &&
+        input.toLowerCase() === "e" &&
+        focusAreaRef.current !== "main"
+      ) {
+        togglePanel("files");
+        return;
+      }
+      if (key.ctrl && input.toLowerCase() === "t") {
+        togglePanel("terminal");
+        return;
+      }
     }
 
     if (focusAreaRef.current === "plugin") {
@@ -2009,15 +2012,9 @@ export function ATeamApp({
           statusColor={statusColor}
           busyLabel={busyLabel}
           palette={palette}
-          openPanels={openPanels}
-          focusArea={focusArea}
-          pluginPanels={pluginPanels}
-          activePluginPanelId={activePluginPanelId}
           registerClick={registerClick}
           onSwitchTab={switchTab}
           onBackToChat={returnToChat}
-          onTogglePanel={togglePanel}
-          onTogglePluginPanel={togglePluginPanel}
         />
       )}
 
@@ -2027,7 +2024,7 @@ export function ATeamApp({
         flexGrow={1}
         overflow="hidden"
       >
-        {openPanels.sessions ? (
+        {showSessionsDock ? (
           <DockErrorBoundary
             name="Sessions"
             width={leftPanelWidth}
@@ -2187,7 +2184,7 @@ export function ATeamApp({
           </DockErrorBoundary>
         ) : null}
 
-        {openPanels.files ? (
+        {showFilesDock ? (
           <DockErrorBoundary
             name="Files"
             width={rightPanelWidth}
@@ -2206,7 +2203,7 @@ export function ATeamApp({
         ) : null}
       </Box>
 
-      {openPanels.terminal ? (
+      {showTerminalDock ? (
         <DockErrorBoundary
           name="Terminal"
           width="100%"
@@ -2520,15 +2517,9 @@ function SettingsHeader({
   statusColor,
   busyLabel,
   palette,
-  openPanels,
-  focusArea,
-  pluginPanels,
-  activePluginPanelId,
   registerClick,
   onSwitchTab,
-  onBackToChat,
-  onTogglePanel,
-  onTogglePluginPanel
+  onBackToChat
 }: {
   state: TuiState;
   snapshot: TuiManagementSnapshot;
@@ -2538,15 +2529,9 @@ function SettingsHeader({
   statusColor: string;
   busyLabel: string;
   palette: TuiThemePalette;
-  openPanels: TuiWorkbenchPanelState;
-  focusArea: TuiWorkbenchFocus;
-  pluginPanels: readonly PanelContribution[];
-  activePluginPanelId: string | null;
   registerClick: RegisterClick;
   onSwitchTab: (tab: TuiTab) => void;
   onBackToChat: () => void;
-  onTogglePanel: (panel: TuiWorkbenchPanel) => void;
-  onTogglePluginPanel: (panelId: string) => void;
 }): React.JSX.Element {
   const wide = columns >= 92;
   return (
@@ -2586,86 +2571,29 @@ function SettingsHeader({
         </Box>
       </Box>
 
-      <Box marginTop={1} justifyContent="space-between">
-        <Box>
-          {SETTINGS_TABS.map((tab) => {
-            const selected = tab.id === activeTab;
-            const label = wide ? tab.label : tab.short;
-            return (
-              <Clickable
-                key={tab.id}
-                id={`tab-${tab.id}`}
-                registerClick={registerClick}
-                onClick={() => onSwitchTab(tab.id)}
+      <Box marginTop={1}>
+        {SETTINGS_TABS.map((tab) => {
+          const selected = tab.id === activeTab;
+          const label = wide ? tab.label : tab.short;
+          return (
+            <Clickable
+              key={tab.id}
+              id={`tab-${tab.id}`}
+              registerClick={registerClick}
+              onClick={() => onSwitchTab(tab.id)}
+            >
+              <Text
+                {...(selected
+                  ? { color: palette.selectionFg, backgroundColor: palette.selectionBg }
+                  : { color: palette.muted })}
+                bold={selected}
               >
-                <Text
-                  {...(selected
-                    ? { color: palette.selectionFg, backgroundColor: palette.selectionBg }
-                    : { color: palette.muted })}
-                  bold={selected}
-                >
-                  {` ${label} `}
-                </Text>
-              </Clickable>
-            );
-          })}
-        </Box>
-        <Box>
-          {DOCK_BUTTONS.map((panel) => {
-            const open = openPanels[panel.id];
-            const focused = focusArea === panel.id;
-            const label = wide ? panel.label : panel.short;
-            return (
-              <Clickable
-                key={panel.id}
-                id={`dock-toggle-${panel.id}`}
-                registerClick={registerClick}
-                onClick={() => onTogglePanel(panel.id)}
-              >
-                <Text
-                  {...(focused
-                    ? { color: "black", backgroundColor: "blue" }
-                    : open
-                      ? { color: "gray" }
-                      : { dimColor: true })}
-                  bold={focused || open}
-                >
-                  {` ${open ? "▣" : "□"} ${label} `}
-                </Text>
-              </Clickable>
-            );
-          })}
-        </Box>
+                {` ${label} `}
+              </Text>
+            </Clickable>
+          );
+        })}
       </Box>
-
-      {pluginPanels.length > 0 ? (
-        <Box marginTop={1}>
-          <Text dimColor>Plugins </Text>
-          {pluginPanels.map((panel) => {
-            const active = activePluginPanelId === panel.id;
-            const focused = active && focusArea === "plugin";
-            return (
-              <Clickable
-                key={panel.id}
-                id={`plugin-panel-${panel.id}`}
-                registerClick={registerClick}
-                onClick={() => onTogglePluginPanel(panel.id)}
-              >
-                <Text
-                  {...(focused
-                    ? { color: "black", backgroundColor: "blue" }
-                    : active
-                      ? { color: "gray" }
-                      : { dimColor: true })}
-                  bold={active}
-                >
-                  {` ${active ? "▣" : "□"} ${panel.title} `}
-                </Text>
-              </Clickable>
-            );
-          })}
-        </Box>
-      ) : null}
 
       <Box justifyContent="space-between">
         <Box flexShrink={1} marginRight={1}>
@@ -3589,7 +3517,7 @@ function Footer({
       <Box flexShrink={0}>
         <Text dimColor>
           {columns > 0 ? `${columns} cols · ` : ""}
-          {openCount} docks ·{" "}
+          {activeTab === "chat" ? `${openCount} docks · ` : ""}
         </Text>
         <Clickable id="footer-quit" registerClick={registerClick} onClick={onQuit}>
           <Text

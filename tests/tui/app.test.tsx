@@ -361,18 +361,94 @@ describe("ATeam TUI management workbench", () => {
     expect(settingsOutput).toContain("Recent runs");
     expect(settingsOutput).toContain("Harden the ACP lifecycle");
 
-    // The Settings tab bar must not contain a Chat tab.
+    // The Settings tab bar must not contain a Chat tab or dock toggles.
     const tabBarLine = settingsOutput
       .split("\n")
       .find((line) => line.includes("Dashboard") && line.includes("Config"));
     expect(tabBarLine).toBeDefined();
     expect(tabBarLine).not.toContain("Chat");
+    expect(tabBarLine).not.toContain("Sessions");
+    expect(tabBarLine).not.toContain("Files");
+    expect(tabBarLine).not.toContain("Terminal");
+    expect(settingsOutput).not.toContain("□ Sessions");
+    expect(settingsOutput).not.toContain("□ Files");
+    expect(settingsOutput).not.toContain("□ Terminal");
 
     // Clicking ← Chat in the top-right returns to the Chat view.
     clickText(app, "← Chat");
     await waitFor(() =>
       expect(frame(app)).toContain("Ask the planner to plan, build, or debug.")
     );
+  });
+
+  it("enables Sessions, Files and Terminal docks only in Chat and hides them in Settings", async () => {
+    const { controller } = createManagementController();
+    const terminalProcess = new AppFakeTerminalProcess();
+    const spawn = vi.fn<TuiTerminalSpawn>(() => terminalProcess.asProcess());
+    const terminalController = new TuiTerminalController({
+      cwd: "/work/ateam",
+      spawn
+    });
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        terminalController={terminalController}
+        viewport={{ columns: 120, rows: 35 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // Open all 3 docks in Chat.
+    clickText(app, "Sessions");
+    await waitFor(() => expect(frame(app)).toContain("Sessions focused"));
+    clickText(app, "Files");
+    await waitFor(() => expect(frame(app)).toContain("Files focused"));
+    clickText(app, "Terminal");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Terminal focused");
+      expect(frame(app)).toContain("running");
+      expect(frame(app)).toContain("3 docks");
+    });
+
+    // Entering Settings must hide all docks, stop the shell, and only show Settings tabs.
+    clickText(app, "Settings");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Team health");
+      expect(output).toContain("Dashboard");
+      expect(output).toContain("Config");
+      expect(output).not.toContain("▣ Sessions");
+      expect(output).not.toContain("▣ Files");
+      expect(output).not.toContain("▣ Terminal");
+      expect(output).not.toContain("Terminal focused");
+      expect(output).not.toContain("Interactive shell ready");
+      expect(output).not.toContain("3 docks");
+      expect(terminalProcess.kill).toHaveBeenCalledWith("SIGTERM");
+    });
+
+    // Dock shortcuts must be ignored while in Settings.
+    app.stdin.write("\u0002");
+    app.stdin.write("\u000F");
+    app.stdin.write("\u0005");
+    app.stdin.write("\u0014");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const afterShortcuts = frame(app);
+    expect(afterShortcuts).toContain("Team health");
+    expect(afterShortcuts).not.toContain("Sessions focused");
+    expect(afterShortcuts).not.toContain("Files focused");
+    expect(afterShortcuts).not.toContain("Terminal focused");
+
+    // Returning to Chat restores dock availability.
+    clickText(app, "← Chat");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("▣ Sessions");
+      expect(output).toContain("▣ Files");
+      expect(output).toContain("▣ Terminal");
+      expect(output).toContain("3 docks");
+    });
   });
 
   it("consumes plugin panels, commands and goal hooks in the TUI", async () => {
@@ -1448,7 +1524,12 @@ describe("ATeam TUI management workbench", () => {
     app.stdin.write("d");
     await waitFor(() => expect(controller.deleteMemory).toHaveBeenCalledTimes(1));
 
-    // Open Sessions dock with Ctrl+B and press Enter to restore full session transcript
+    // Return to Chat (docks are only enabled in Chat), then open Sessions dock
+    // with Ctrl+B and press Enter to restore full session transcript.
+    app.stdin.write("\u001B");
+    await waitFor(() =>
+      expect(frame(app)).toContain("Ask the planner to plan, build, or debug.")
+    );
     app.stdin.write("\u0002");
     await waitFor(() => expect(frame(app)).toContain("Auth refactor"));
     app.stdin.write("\r");
