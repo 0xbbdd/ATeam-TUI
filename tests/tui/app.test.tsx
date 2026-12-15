@@ -996,6 +996,62 @@ describe("ATeam TUI management workbench", () => {
     });
   });
 
+  it("opens Sessions -> Files -> Terminal sequentially via clicks and shortcuts without losing focus or crashing", async () => {
+    const { controller } = createManagementController();
+    const terminalProcess = new AppFakeTerminalProcess();
+    const spawn = vi.fn<TuiTerminalSpawn>(() => terminalProcess.asProcess());
+    const terminalController = new TuiTerminalController({
+      cwd: "/work/ateam",
+      spawn
+    });
+    const app = render(
+      <ATeamApp
+        store={createTuiStore({ cwd: "/work/ateam" })}
+        managementController={controller}
+        terminalController={terminalController}
+        viewport={{ columns: 120, rows: 35 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // Click sequence: Sessions -> Files -> Terminal
+    clickText(app, "Sessions");
+    await waitFor(() => expect(frame(app)).toContain("Sessions focused"));
+
+    clickText(app, "Files");
+    await waitFor(() => expect(frame(app)).toContain("Files focused"));
+
+    clickText(app, "Terminal");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Terminal focused");
+      expect(frame(app)).toContain("running");
+      expect(frame(app)).toContain("3 docks");
+      expect(frame(app)).not.toContain("pane failed");
+    });
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    // Close Terminal, re-focus Files, then open Terminal via Ctrl+T:
+    // FileViewer must NOT steal focus back on the same keypress.
+    app.stdin.write("\u0017");
+    await waitFor(() => expect(frame(app)).toContain("2 docks"));
+
+    clickText(app, "Files");
+    await waitFor(() => expect(frame(app)).toContain("Files focused"));
+
+    app.stdin.write("\u0014");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Terminal focused");
+      expect(frame(app)).toContain("running");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(frame(app)).toContain("Terminal focused");
+
+    app.stdin.write("echo ok");
+    app.stdin.write("\r");
+    await waitFor(() => expect(frame(app)).toContain("sent: echo ok"));
+  });
+
   it("does not quit when the terminal is opened and Escape or q arrives immediately", async () => {
     const { controller } = createManagementController();
     const onExit = vi.fn();

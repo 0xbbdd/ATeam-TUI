@@ -134,21 +134,26 @@ export function SessionBrowser({
     });
   }, [activeIndex, runs.length]);
 
+  const onFocusRef = useRef(onFocus);
+  onFocusRef.current = onFocus;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
-    if (focused && !previousFocusedRef.current) onFocus();
+    if (focused && !previousFocusedRef.current) onFocusRef.current();
     previousFocusedRef.current = focused;
-  }, [focused, onFocus]);
+  }, [focused]);
 
   useEffect(() => {
     const handleData = (chunk: Buffer | string): void => {
       const value = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       for (const click of parseMouseClicks(value)) {
         if (isClickInside(closeRef.current, click)) {
-          onClose();
+          onCloseRef.current();
           return;
         }
         if (isClickInside(panelRef.current, click)) {
-          onFocus();
+          onFocusRef.current();
           return;
         }
       }
@@ -157,7 +162,7 @@ export function SessionBrowser({
     return () => {
       stdin.off("data", handleData);
     };
-  }, [onClose, onFocus, stdin]);
+  }, [stdin]);
 
   useInput(
     (input, key) => {
@@ -330,7 +335,12 @@ function parseMouseClicks(input: string): BrowserMouseClick[] {
   const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
   for (const match of input.matchAll(pattern)) {
     const button = Number(match[1]);
-    if (match[4] === "M" && Number.isInteger(button) && (button & 3) === 0) {
+    if (
+      match[4] === "M" &&
+      Number.isInteger(button) &&
+      (button & 64) === 0 &&
+      (button & 3) === 0
+    ) {
       clicks.push({ x: Number(match[2]) - 1, y: Number(match[3]) - 1 });
     }
   }
@@ -342,11 +352,16 @@ function isClickInside(
   click: BrowserMouseClick
 ): boolean {
   if (!element) return false;
-  const metrics = measureElement(element as never);
-  return (
-    click.x >= metrics.x &&
-    click.x < metrics.x + metrics.width &&
-    click.y >= metrics.y &&
-    click.y < metrics.y + metrics.height
-  );
+  try {
+    const metrics = measureElement(element as never);
+    if (metrics.width <= 0 || metrics.height <= 0) return false;
+    return (
+      click.x >= metrics.x &&
+      click.x < metrics.x + metrics.width &&
+      click.y >= metrics.y &&
+      click.y < metrics.y + metrics.height
+    );
+  } catch {
+    return false;
+  }
 }

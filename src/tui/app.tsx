@@ -438,7 +438,13 @@ export function ATeamApp({
         for (const registration of clickRegistrations.current.values()) {
           const element = registration.ref.current;
           if (!element) continue;
-          const metrics = measureElement(element as never);
+          let metrics: ReturnType<typeof measureElement>;
+          try {
+            metrics = measureElement(element as never);
+          } catch {
+            continue;
+          }
+          if (metrics.width <= 0 || metrics.height <= 0) continue;
           if (
             event.x >= metrics.x &&
             event.x < metrics.x + metrics.width &&
@@ -566,6 +572,34 @@ export function ATeamApp({
 
   const blurPanel = useCallback((): void => {
     updateFocusArea("main");
+  }, [updateFocusArea]);
+
+  const focusSessions = useCallback((): void => {
+    focusPanel("sessions");
+  }, [focusPanel]);
+
+  const closeSessions = useCallback((): void => {
+    closePanel("sessions");
+  }, [closePanel]);
+
+  const focusFiles = useCallback((): void => {
+    focusPanel("files");
+  }, [focusPanel]);
+
+  const closeFiles = useCallback((): void => {
+    closePanel("files");
+  }, [closePanel]);
+
+  const focusTerminal = useCallback((): void => {
+    focusPanel("terminal");
+  }, [focusPanel]);
+
+  const closeTerminal = useCallback((): void => {
+    closePanel("terminal");
+  }, [closePanel]);
+
+  const focusPlugin = useCallback((): void => {
+    updateFocusArea("plugin");
   }, [updateFocusArea]);
 
   const closePluginPanel = useCallback((): void => {
@@ -2006,8 +2040,8 @@ export function ATeamApp({
               height={workbenchHeight}
               width={leftPanelWidth}
               onOpenRun={(run) => void openSession(run)}
-              onFocus={() => focusPanel("sessions")}
-              onClose={() => closePanel("sessions")}
+              onFocus={focusSessions}
+              onClose={closeSessions}
               onBlur={blurPanel}
               onRefresh={() => void refreshManagement()}
               onNewSession={() => void createNewSession()}
@@ -2033,7 +2067,7 @@ export function ATeamApp({
               width={pluginPanelWidth}
               height={workbenchHeight}
               registerClick={registerClick}
-              onFocus={() => updateFocusArea("plugin")}
+              onFocus={focusPlugin}
               onClose={closePluginPanel}
             />
           </DockErrorBoundary>
@@ -2147,7 +2181,7 @@ export function ATeamApp({
               width={pluginPanelWidth}
               height={workbenchHeight}
               registerClick={registerClick}
-              onFocus={() => updateFocusArea("plugin")}
+              onFocus={focusPlugin}
               onClose={closePluginPanel}
             />
           </DockErrorBoundary>
@@ -2165,8 +2199,8 @@ export function ATeamApp({
               focused={focusArea === "files" && state.permissionModal === null}
               height={workbenchHeight}
               width={rightPanelWidth}
-              onFocus={() => focusPanel("files")}
-              onClose={() => closePanel("files")}
+              onFocus={focusFiles}
+              onClose={closeFiles}
             />
           </DockErrorBoundary>
         ) : null}
@@ -2184,17 +2218,17 @@ export function ATeamApp({
               focused={focusArea === "terminal" && state.permissionModal === null}
               height={terminalDrawerHeight}
               width={Math.max(20, columns - 2)}
-              onFocus={() => focusPanel("terminal")}
+              onFocus={focusTerminal}
               onBlur={blurPanel}
-              onClose={() => closePanel("terminal")}
+              onClose={closeTerminal}
             />
           ) : (
             <UnavailableDock
               title="Terminal"
               height={terminalDrawerHeight}
               registerClick={registerClick}
-              onFocus={() => focusPanel("terminal")}
-              onClose={() => closePanel("terminal")}
+              onFocus={focusTerminal}
+              onClose={closeTerminal}
             />
           )}
         </DockErrorBoundary>
@@ -2257,6 +2291,12 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
   }
 
   let instance: ReturnType<typeof render> | undefined;
+  const handleStdinError = (error: NodeJS.ErrnoException): void => {
+    if (error.code === "EIO" || error.code === "EBADF") {
+      instance?.unmount();
+    }
+  };
+  process.stdin.on("error", handleStdinError);
   try {
     instance = render(
       <ATeamApp
@@ -2276,6 +2316,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     );
     await instance.waitUntilExit();
   } finally {
+    process.stdin.off("error", handleStdinError);
     store.cancelActiveRun("TUI closed");
     terminalController?.stop();
     try {

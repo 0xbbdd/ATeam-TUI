@@ -54,6 +54,8 @@ export function TerminalPanel({
   const draftRef = useRef("");
   const focusCallbackRef = useRef(onFocus);
   focusCallbackRef.current = onFocus;
+  const closeCallbackRef = useRef(onClose);
+  closeCallbackRef.current = onClose;
 
   const updateDraft = (update: (current: string) => string): void => {
     const next = update(draftRef.current);
@@ -75,11 +77,11 @@ export function TerminalPanel({
       const value = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       for (const click of parseMouseClicks(value)) {
         if (isClickInside(closeRef.current, click)) {
-          onClose();
+          closeCallbackRef.current();
           return;
         }
         if (isClickInside(panelRef.current, click)) {
-          onFocus();
+          focusCallbackRef.current();
           return;
         }
       }
@@ -88,11 +90,17 @@ export function TerminalPanel({
     return () => {
       stdin.off("data", handleData);
     };
-  }, [onClose, onFocus, stdin]);
+  }, [stdin]);
 
   useInput(
     (input, key) => {
       if (input.startsWith("\u001B[<")) return;
+      if (key.ctrl) {
+        const lower = input.toLowerCase();
+        if (lower === "b" || lower === "o" || lower === "t") {
+          return;
+        }
+      }
       if (key.ctrl && input.toLowerCase() === "l") {
         controller.clear();
         setNotice("Terminal cleared");
@@ -290,7 +298,12 @@ function parseMouseClicks(input: string): TerminalMouseClick[] {
   const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
   for (const match of input.matchAll(pattern)) {
     const button = Number(match[1]);
-    if (match[4] === "M" && Number.isInteger(button) && (button & 3) === 0) {
+    if (
+      match[4] === "M" &&
+      Number.isInteger(button) &&
+      (button & 64) === 0 &&
+      (button & 3) === 0
+    ) {
       clicks.push({ x: Number(match[2]) - 1, y: Number(match[3]) - 1 });
     }
   }
@@ -299,11 +312,16 @@ function parseMouseClicks(input: string): TerminalMouseClick[] {
 
 function isClickInside(element: unknown, click: TerminalMouseClick): boolean {
   if (!element) return false;
-  const metrics = measureElement(element as never);
-  return (
-    click.x >= metrics.x &&
-    click.x < metrics.x + metrics.width &&
-    click.y >= metrics.y &&
-    click.y < metrics.y + metrics.height
-  );
+  try {
+    const metrics = measureElement(element as never);
+    if (metrics.width <= 0 || metrics.height <= 0) return false;
+    return (
+      click.x >= metrics.x &&
+      click.x < metrics.x + metrics.width &&
+      click.y >= metrics.y &&
+      click.y < metrics.y + metrics.height
+    );
+  } catch {
+    return false;
+  }
 }

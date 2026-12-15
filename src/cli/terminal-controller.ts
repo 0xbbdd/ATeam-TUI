@@ -19,10 +19,12 @@ export interface TuiTerminalSnapshot {
 }
 
 export interface TuiTerminalProcess {
+  readonly pid?: number | undefined;
   readonly stdin: Writable | null;
   readonly stdout: Readable | null;
   readonly stderr: Readable | null;
   kill(signal?: NodeJS.Signals): boolean;
+  unref?(): void;
   once(event: "error", listener: (error: Error) => void): this;
   once(
     event: "exit",
@@ -40,6 +42,7 @@ export interface TuiTerminalSpawnOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly stdio: readonly ["pipe", "pipe", "pipe"];
   readonly shell: false;
+  readonly detached?: boolean;
 }
 
 export type TuiTerminalSpawn = (
@@ -75,6 +78,10 @@ const DCS_ESCAPE_PATTERN =
 const CSI_ESCAPE_PATTERN = /(?:\u001B\[|\u009B)[0-?]*[ -/]*[@-~]/g;
 const SHORT_ESCAPE_PATTERN = /\u001B(?:[()][0-2A-Z]|[=>c78])/g;
 const UNSAFE_CONTROL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001A\u001C-\u001F\u007F]/g;
+const DETACHED_JOB_CONTROL_PATTERNS = [
+  /^bash: cannot set terminal process group \([^)]*\):[^\r\n]*(?:\r?\n)?/gm,
+  /^bash: no job control in this shell(?:\r?\n)?/gm
+] as const;
 
 /**
  * Remove terminal escape/control sequences while preserving printable text,
@@ -103,6 +110,7 @@ export class TuiTerminalController {
   readonly #maxOutputChars: number;
   #cwd: string;
   #process: TuiTerminalProcess | undefined;
+  #detachActiveProcess: (() => void) | undefined;
   #rawOutput = "";
   #snapshot: TuiTerminalSnapshot;
 
@@ -165,7 +173,8 @@ export class TuiTerminalController {
         cwd: this.#cwd,
         env: this.#env,
         stdio: ["pipe", "pipe", "pipe"],
-        shell: false
+        shell: false,
+        detached: process.platform !== "win32"
       });
     } catch (error: unknown) {
       this.#updateSnapshot({
@@ -176,14 +185,70 @@ export class TuiTerminalController {
       return;
     }
 
+    const onStdout = (chunk: Buffer | string): void => {
+      if (this.#process !== child) return;
+      this.#appendOutput(chunk.toString());
+    };
+    const onStderr = (chunk: Buffer | string): void => {
+      if (this.#process !== child) return;
+      this.#appendOutput(stripDetachedJobControlNoise(chunk.toString()));
+    };
+    const onStdinError = (error: Error): void => {
+      if (this.#process !== child) return;
+      this.#handleStreamError(error, true);
+    };
+    const onStdoutError = (error: Error): void => {
+      if (this.#process !== child) return;
+      this.#handleStreamError(error, false);
+    };
+    const onStderrError = (error: Error): void => {
+      if (this.#process !== child) return;
+      this.#handleStreamError(error, false);
+    };
+    const onError = (error: Error): void => {
+      if (this.#process !== child) return;
+      this.#detachActive();
+      this.#process = undefined;
+      this.#updateSnapshot({
+        ...this.#snapshot,
+        status: "error",
+        error: error.message
+      });
+    };
+    const onExit = (
+      code: number | null,
+      signal: NodeJS.Signals | null
+    ): void => {
+      if (this.#process !== child) return;
+      this.#detachActive();
+      this.#process = undefined;
+      this.#updateSnapshot({
+        ...this.#snapshot,
+        status: "exited",
+        exitCode: code,
+        exitSignal: signal,
+        error: null
+      });
+    };
+
     this.#process = child;
-    child.stdout?.on("data", this.#handleStdout);
-    child.stderr?.on("data", this.#handleStderr);
-    child.stdin?.on("error", this.#handleStdinError);
-    child.stdout?.on("error", this.#handleStdoutError);
-    child.stderr?.on("error", this.#handleStderrError);
-    child.once("error", this.#handleError);
-    child.once("exit", this.#handleExit);
+    this.#detachActiveProcess = () => {
+      child.stdout?.removeListener("data", onStdout);
+      child.stderr?.removeListener("data", onStderr);
+      child.removeListener("exit", onExit);
+      // Keep error listeners attached on both the child and its streams until
+      // GC: Node can emit async spawn errors or EPIPE after end()/kill(), and
+      // removing the last "error" listener would crash the host TUI. The
+      // handlers check `this.#process !== child` so stale errors are ignored.
+    };
+
+    child.stdout?.on("data", onStdout);
+    child.stderr?.on("data", onStderr);
+    child.stdin?.on("error", onStdinError);
+    child.stdout?.on("error", onStdoutError);
+    child.stderr?.on("error", onStderrError);
+    child.once("error", onError);
+    child.once("exit", onExit);
     this.#updateSnapshot({ ...this.#snapshot, status: "running" });
   }
 
@@ -215,17 +280,33 @@ export class TuiTerminalController {
 
     if (child !== undefined) {
       this.#process = undefined;
+      this.#detachActive();
       try {
         child.stdin?.end();
       } catch {
         // The stream may already be closed; killing the shell still matters.
+      }
+      if (
+        process.platform !== "win32" &&
+        typeof child.pid === "number" &&
+        child.pid > 0
+      ) {
+        try {
+          process.kill(-child.pid, "SIGTERM");
+        } catch {
+          // Ignore ESRCH/EPERM when the process group already exited.
+        }
       }
       try {
         child.kill("SIGTERM");
       } catch {
         // Ignore ESRCH and other races after a natural shell exit.
       }
-      this.#detachListeners(child);
+      try {
+        child.unref?.();
+      } catch {
+        // Ignore unref failures on mocked/exited child processes.
+      }
     }
 
     if (
@@ -259,26 +340,6 @@ export class TuiTerminalController {
     if (restart) this.start();
   }
 
-  readonly #handleStdout = (chunk: Buffer | string): void => {
-    this.#appendOutput(chunk.toString());
-  };
-
-  readonly #handleStderr = (chunk: Buffer | string): void => {
-    this.#appendOutput(chunk.toString());
-  };
-
-  readonly #handleStdinError = (error: Error): void => {
-    this.#handleStreamError(error, true);
-  };
-
-  readonly #handleStdoutError = (error: Error): void => {
-    this.#handleStreamError(error, false);
-  };
-
-  readonly #handleStderrError = (error: Error): void => {
-    this.#handleStreamError(error, false);
-  };
-
   readonly #handleStreamError = (
     error: Error,
     ignoreBrokenPipe: boolean
@@ -296,32 +357,8 @@ export class TuiTerminalController {
     });
   };
 
-  readonly #handleError = (error: Error): void => {
-    this.#detachListeners(this.#process);
-    this.#process = undefined;
-    this.#updateSnapshot({
-      ...this.#snapshot,
-      status: "error",
-      error: error.message
-    });
-  };
-
-  readonly #handleExit = (
-    code: number | null,
-    signal: NodeJS.Signals | null
-  ): void => {
-    this.#detachListeners(this.#process);
-    this.#process = undefined;
-    this.#updateSnapshot({
-      ...this.#snapshot,
-      status: "exited",
-      exitCode: code,
-      exitSignal: signal,
-      error: null
-    });
-  };
-
   #appendOutput(text: string): void {
+    if (text.length === 0) return;
     const maxRaw = this.#maxOutputChars + RAW_OUTPUT_HEADROOM;
     const raw = `${this.#rawOutput}${text}`;
     this.#rawOutput = raw.length > maxRaw ? raw.slice(-maxRaw) : raw;
@@ -337,15 +374,10 @@ export class TuiTerminalController {
     this.#updateSnapshot({ ...this.#snapshot, output });
   }
 
-  #detachListeners(child: TuiTerminalProcess | undefined): void {
-    if (child === undefined) return;
-    child.stdout?.removeListener("data", this.#handleStdout);
-    child.stderr?.removeListener("data", this.#handleStderr);
-    child.removeListener("error", this.#handleError);
-    child.removeListener("exit", this.#handleExit);
-    // Keep stream error listeners attached until the child is collected. Node
-    // streams can emit EPIPE asynchronously after end()/kill(); without this,
-    // an expected shutdown race would become an uncaught process error.
+  #detachActive(): void {
+    const detach = this.#detachActiveProcess;
+    this.#detachActiveProcess = undefined;
+    detach?.();
   }
 
   #updateSnapshot(snapshot: TuiTerminalSnapshot): void {
@@ -363,8 +395,17 @@ function defaultShell(): string {
 const defaultSpawn: TuiTerminalSpawn = (command, args, options) =>
   spawn(command, [...args], {
     ...options,
+    detached: options.detached ?? process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"]
   }) as unknown as TuiTerminalProcess;
+
+function stripDetachedJobControlNoise(text: string): string {
+  let cleaned = text;
+  for (const pattern of DETACHED_JOB_CONTROL_PATTERNS) {
+    cleaned = cleaned.replace(pattern, "");
+  }
+  return cleaned;
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

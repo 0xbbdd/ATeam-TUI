@@ -22,13 +22,18 @@ export function WorkbenchPaneHeader({
   return (
     <Box flexDirection="column" flexShrink={0}>
       <Box height={1} justifyContent="space-between">
-        <Box>
+        <Box flexShrink={1}>
           <Text bold color={focused ? "cyan" : "white"}>
             {title}
           </Text>
-          {meta ? <Text dimColor> {meta}</Text> : null}
+          {meta ? (
+            <Text dimColor wrap="truncate-middle">
+              {" "}
+              {meta}
+            </Text>
+          ) : null}
         </Box>
-        {actions ? <Box>{actions}</Box> : null}
+        {actions ? <Box flexShrink={0}>{actions}</Box> : null}
       </Box>
       {showRule ? (
         <Box

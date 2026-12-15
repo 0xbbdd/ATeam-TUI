@@ -61,7 +61,8 @@ describe("TuiTerminalController", () => {
       expect.objectContaining({
         cwd: "/work/ateam",
         stdio: ["pipe", "pipe", "pipe"],
-        shell: false
+        shell: false,
+        detached: process.platform !== "win32"
       })
     );
     expect(controller.getSnapshot()).toMatchObject({
@@ -163,5 +164,41 @@ describe("TuiTerminalController", () => {
         "\u001B[31mred\u001B[0m \u001B]8;;https://example.com\u0007link\u001B]8;;\u0007\u0007"
       )
     ).toBe("red link");
+  });
+
+  it("ignores late child error/exit events after stop and across restarts", () => {
+    const first = new FakeTerminalProcess();
+    const second = new FakeTerminalProcess();
+    let count = 0;
+    const spawn = vi.fn<TuiTerminalSpawn>(() =>
+      (count++ === 0 ? first : second).asProcess()
+    );
+    const controller = new TuiTerminalController({ spawn });
+
+    controller.start();
+    controller.stop();
+
+    // A late spawn error emitted after stop() must not crash Node as an
+    // unhandled 'error' event or overwrite the stopped state.
+    expect(() =>
+      first.emit("error", new Error("spawn ENOENT"))
+    ).not.toThrow();
+    expect(controller.getSnapshot().status).toBe("stopped");
+
+    // Restart with a fresh process; stale events from the first process must
+    // not corrupt the active second process.
+    controller.start();
+    expect(controller.getSnapshot().status).toBe("running");
+
+    expect(() => first.emit("exit", 1, null)).not.toThrow();
+    expect(() => first.stdout.emit("error", new Error("stale stdout"))).not.toThrow();
+    expect(controller.getSnapshot().status).toBe("running");
+
+    second.stderr.write(
+      "bash: cannot set terminal process group (-1): Inappropriate ioctl for device\n" +
+        "bash: no job control in this shell\n" +
+        "real stderr\n"
+    );
+    expect(controller.getSnapshot().output).toBe("real stderr\n");
   });
 });
