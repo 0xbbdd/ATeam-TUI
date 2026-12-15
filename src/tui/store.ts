@@ -8,6 +8,7 @@ import type {
   AcpPermissionRequest,
   PermissionDecision
 } from "../acp/permission.js";
+import { unwrapFinalAnswerText } from "../orchestrator/agents.js";
 import type {
   EventSink,
   OrchestratorEvent,
@@ -403,19 +404,11 @@ export class InkTuiStore implements TuiStore {
         const tasks = event.tasks.map(taskFromSpec);
         const now = this.#now().toISOString();
         const workers = event.tasks.map((task) => workerFromTask(task, now));
-        const entry = this.#makeEntry(
-          "system",
-          `Planner created ${tasks.length} task${tasks.length === 1 ? "" : "s"}.`
-        );
         this.#state = {
           ...this.#state,
           tasks,
           workers,
-          runStatus: "executing",
-          transcript: this.#limitTranscript([
-            ...this.#state.transcript,
-            entry
-          ])
+          runStatus: "executing"
         };
         this.#notify();
         return;
@@ -464,49 +457,31 @@ export class InkTuiStore implements TuiStore {
       }
       case "task.output": {
         const updatedAt = this.#now();
-        const workers = this.#state.workers.map((worker) =>
+        const cleaned = sanitizeWorkerProgress(event.text);
+        const withWorker = ensureWorker(
+          this.#state.workers,
+          event.taskId,
+          "worker",
+          "running",
+          updatedAt
+        );
+        const workers = withWorker.map((worker) =>
           worker.taskId === event.taskId
             ? {
                 ...worker,
                 status: worker.status === "queued" ? "running" : worker.status,
-                recentOutput: appendOutput(
-                  worker.recentOutput,
-                  event.text,
-                  this.#maxOutputChars
-                ),
+                recentOutput: cleaned
+                  ? appendOutput(
+                      worker.recentOutput,
+                      cleaned,
+                      this.#maxOutputChars
+                    )
+                  : worker.recentOutput,
                 updatedAt: updatedAt.toISOString()
               }
             : worker
         );
-        const ensured =
-          workers.length === this.#state.workers.length
-            ? ensureWorker(
-                workers,
-                event.taskId,
-                "worker",
-                "running",
-                updatedAt
-              )
-            : workers;
-        const transcriptId = `worker-output:${event.runId}:${event.taskId}`;
-        const existing = this.#state.transcript.find(
-          (entry) => entry.id === transcriptId
-        );
-        const text = existing
-          ? appendOutput(existing.text, event.text, this.#maxOutputChars)
-          : event.text;
-        const transcript = upsertEntry(
-          this.#state.transcript,
-          {
-            id: transcriptId,
-            kind: "worker",
-            taskId: event.taskId,
-            text,
-            createdAt: this.#timestamp()
-          },
-          this.#maxTranscriptEntries
-        );
-        this.#state = { ...this.#state, workers: ensured, transcript };
+        this.#state = { ...this.#state, workers };
         this.#notify();
         return;
       }
@@ -533,43 +508,22 @@ export class InkTuiStore implements TuiStore {
           worker.taskId === event.taskId
             ? {
                 ...worker,
-                recentOutput: appendOutput(
-                  worker.recentOutput,
-                  event.result.summary,
-                  this.#maxOutputChars
-                ),
+                recentOutput: event.result.summary
+                  ? appendOutput(
+                      worker.recentOutput,
+                      event.result.summary,
+                      this.#maxOutputChars
+                    )
+                  : worker.recentOutput,
                 updatedAt: updatedAt.toISOString()
               }
             : worker
         );
-        const transcriptId = `worker-output:${event.runId}:${event.taskId}`;
-        const existing = this.#state.transcript.find(
-          (entry) => entry.id === transcriptId
-        );
-        const finishedText = formatWorkerResult(event.result);
-        const text = existing
-          ? `${existing.text}${existing.text.length > 0 ? "\n\n" : ""}${finishedText}`
-          : finishedText;
-        const transcript = upsertEntry(
-          this.#state.transcript,
-          {
-            id: transcriptId,
-            kind: "worker",
-            taskId: event.taskId,
-            text: tail(text, this.#maxOutputChars),
-            createdAt: this.#timestamp()
-          },
-          this.#maxTranscriptEntries
-        );
-        this.#state = { ...this.#state, tasks, workers, transcript };
+        this.#state = { ...this.#state, tasks, workers };
         this.#notify();
         return;
       }
       case "review.finished": {
-        const verdict = event.approved ? "approved" : "requested changes";
-        this.addSystemMessage(
-          `Reviewer ${verdict} ${event.taskId}: ${event.summary}`
-        );
         return;
       }
       case "run.finished": {
@@ -610,11 +564,12 @@ export class InkTuiStore implements TuiStore {
     if (runId !== null) this.#finalizedRuns.add(runId);
 
     this.#cancelAllPermissions();
-    const trimmed = summary.trim();
-    const transcript = trimmed
+    const cleaned =
+      kind === "planner" ? unwrapFinalAnswerText(summary) : summary.trim();
+    const transcript = cleaned
       ? this.#limitTranscript([
           ...this.#state.transcript,
-          this.#makeEntry(kind, trimmed)
+          this.#makeEntry(kind, cleaned)
         ])
       : this.#state.transcript;
     const tasks =
@@ -827,20 +782,21 @@ function taskStatusFromResult(result: TaskResult): TaskStatus {
   }
 }
 
-function formatWorkerResult(result: TaskResult): string {
-  const status = taskStatusFromResult(result);
-  const summary = result.summary.trim();
-  const tests =
-    result.tests.length > 0
-      ? `\nTests: ${result.tests
-          .map((test) => `${test.command} (${test.status})`)
-          .join(", ")}`
-      : "";
-  const blockers =
-    result.blockers.length > 0
-      ? `\nBlockers: ${result.blockers.join("; ")}`
-      : "";
-  return `[${status}] ${summary}${tests}${blockers}`.trim();
+function sanitizeWorkerProgress(chunk: string): string {
+  // Strip fenced JSON protocol blocks so internal structured worker responses
+  // never appear as raw JSON in the progress strip.
+  const withoutJsonFence = chunk.replace(/```json[\s\S]*?(?:```|$)/gi, "");
+  const trimmed = withoutJsonFence.trim();
+  if (trimmed.length === 0) return "";
+  if (
+    trimmed.startsWith("{") &&
+    (trimmed.includes('"taskId"') ||
+      trimmed.includes('"changedFiles"') ||
+      trimmed.includes('"tasks"'))
+  ) {
+    return "";
+  }
+  return withoutJsonFence;
 }
 
 function appendOutput(
@@ -854,23 +810,6 @@ function appendOutput(
 function tail(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   return `…${text.slice(text.length - maxChars + 1)}`;
-}
-
-function upsertEntry(
-  entries: TranscriptEntry[],
-  next: TranscriptEntry,
-  maxEntries: number
-): TranscriptEntry[] {
-  const index = entries.findIndex((entry) => entry.id === next.id);
-  const updated =
-    index === -1
-      ? [...entries, next]
-      : entries.map((entry, entryIndex) =>
-          entryIndex === index ? next : entry
-        );
-  return updated.length > maxEntries
-    ? updated.slice(updated.length - maxEntries)
-    : updated;
 }
 
 function errorMessage(error: unknown): string {

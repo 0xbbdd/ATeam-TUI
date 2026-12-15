@@ -21,9 +21,11 @@ import {
   MIN_TUI_ROWS,
   TooSmallScreen,
   agentIconPresentation,
+  computeScrollbarGeometry,
   createTuiStore,
   isTuiViewportTooSmall,
   parseMouseClicks,
+  parseMouseEvents,
   type TuiManagementController,
   type TuiManagementSnapshot,
   type TuiRunGoal
@@ -1148,7 +1150,7 @@ describe("ATeam TUI management workbench", () => {
     }
   });
 
-  it("queues concurrent permission requests and isolates worker transcript entries per run", async () => {
+  it("queues concurrent permission requests and keeps worker outputs in background state without polluting transcript", async () => {
     const store = createTuiStore({ cwd: "/work/ateam" });
     const req1 = permissionRequest();
     const req2: AcpPermissionRequest = {
@@ -1183,27 +1185,49 @@ describe("ATeam TUI management workbench", () => {
 
     store.beginUserTurn("goal 1");
     store.events.emit({
+      type: "plan.created",
+      runId: "run-1",
+      tasks: [
+        {
+          id: "t1",
+          role: "coder",
+          title: "Task 1",
+          instruction: "Work",
+          dependsOn: [],
+          workspace: "shared",
+          acceptance: ["done"],
+          priority: "high"
+        }
+      ]
+    });
+    store.events.emit({
       type: "task.output",
       runId: "run-1",
       taskId: "t1",
       text: "run1-output"
     });
-    store.completeRun("done 1", "completed");
-
-    store.beginUserTurn("goal 2");
     store.events.emit({
       type: "task.output",
-      runId: "run-2",
+      runId: "run-1",
       taskId: "t1",
-      text: "run2-output"
+      text: '```json\n{"taskId":"t1","status":"done","summary":"ok"}\n```'
     });
+    store.events.emit({
+      type: "review.finished",
+      runId: "run-1",
+      taskId: "t1",
+      approved: true,
+      summary: "approved"
+    });
+    expect(store.getSnapshot().workers[0]?.recentOutput).toBe("run1-output");
+    store.completeRun("done 1", "completed");
 
-    const workerEntries = store
-      .getSnapshot()
-      .transcript.filter((entry) => entry.kind === "worker");
-    expect(workerEntries).toHaveLength(2);
-    expect(workerEntries[0]?.text).toBe("run1-output");
-    expect(workerEntries[1]?.text).toBe("run2-output");
+    // Transcript must contain only user prompt and planner final answer (no "Planner created", no raw JSON, no reviewer noise).
+    const entries = store.getSnapshot().transcript;
+    expect(entries.map((entry) => entry.kind)).toEqual(["user", "planner"]);
+    expect(entries.some((entry) => entry.text.includes("Planner created"))).toBe(false);
+    expect(entries.some((entry) => entry.text.includes("Reviewer"))).toBe(false);
+    expect(entries.some((entry) => entry.text.includes('"taskId"'))).toBe(false);
   });
 
   it("manages plugins in the Plugins tab with keyboard toggle and reload", async () => {
@@ -1630,6 +1654,71 @@ describe("ATeam TUI management workbench", () => {
     await waitFor(() =>
       expect(save).toHaveBeenCalledWith(expect.objectContaining({ theme: "light" }))
     );
+  });
+
+  it("renders user prompt without 'you' label, scrolls history with mouse wheel, and shows right scrollbar", async () => {
+    expect(parseMouseEvents("\u001B[<64;10;5M\u001B[<65;10;5M\u001B[<0;12;3M")).toEqual([
+      { kind: "wheel-up", x: 9, y: 4 },
+      { kind: "wheel-down", x: 9, y: 4 },
+      { kind: "click", x: 11, y: 2 }
+    ]);
+    // Wheel-up (button 64) must never be misclassified as a left click!
+    expect(parseMouseClicks("\u001B[<64;10;5M")).toEqual([]);
+    expect(computeScrollbarGeometry(40, 10, 0, 10)).toMatchObject({
+      scrollable: true,
+      thumbTop: 7
+    });
+    expect(computeScrollbarGeometry(40, 10, 30, 10)).toMatchObject({
+      scrollable: true,
+      thumbTop: 0
+    });
+
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    for (let i = 1; i <= 12; i += 1) {
+      store.beginUserTurn(`History question #${i}`);
+      store.completeRun(`History answer #${i}`, "completed");
+    }
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 100, rows: 24 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("History answer #12");
+      expect(output).not.toContain("History question #1\n");
+      expect(output).toContain("› History question #12");
+      // Must NOT render "you" role header above user messages
+      expect(output).not.toMatch(/^\s*you\s*$/m);
+      // Right-side scrollbar thumb & track rendered
+      expect(output).toContain("┃");
+      expect(output).toContain("│");
+    });
+
+    // Scroll up with mouse wheel (SGR button 64) to view the earliest message
+    for (let tick = 0; tick < 14; tick += 1) {
+      app.stdin.write("\u001B[<64;20;10M");
+    }
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("History question #1");
+      expect(output).not.toContain("History answer #12");
+    });
+
+    // Scroll back down with mouse wheel (SGR button 65) to view the latest message
+    for (let tick = 0; tick < 14; tick += 1) {
+      app.stdin.write("\u001B[<65;20;10M");
+    }
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("History answer #12");
+    });
   });
 
 });

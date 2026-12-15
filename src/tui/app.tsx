@@ -155,6 +155,20 @@ interface MouseClick {
   y: number;
 }
 
+export interface MouseEvent {
+  kind: "click" | "wheel-up" | "wheel-down";
+  x: number;
+  y: number;
+}
+
+interface TranscriptLine {
+  readonly key: string;
+  readonly kind: "spacer" | "user" | "planner" | "worker" | "system" | "error";
+  readonly text: string;
+  readonly firstLine?: boolean;
+  readonly taskId?: string;
+}
+
 const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
 const EMPTY_SAVE_STATE: SaveState = { status: "idle", message: "" };
 const EMPTY_REFRESH_STATE: RefreshState = { status: "idle", message: "" };
@@ -319,10 +333,80 @@ export function ATeamApp({
   const [composer, setComposer] = useState<ComposerState>(EMPTY_COMPOSER);
   const [scrollOffset, setScrollOffset] = useState(0);
   const composerRef = useRef(composer);
+  const maxScrollOffsetRef = useRef(0);
+  const permissionModalOpenRef = useRef(false);
   const submitRef = useRef<(raw: string) => void>(() => undefined);
   const quittingRef = useRef(false);
   const mountedRef = useRef(true);
   const previousBusyRef = useRef(state.busy);
+
+  permissionModalOpenRef.current = state.permissionModal !== null;
+
+  const leftPanelWidth = Math.max(22, Math.min(34, Math.floor(columns * 0.22)));
+  const rightPanelWidth = Math.max(26, Math.min(44, Math.floor(columns * 0.3)));
+  const pluginPanelWidth = Math.max(24, Math.min(34, Math.floor(columns * 0.25)));
+  const pluginLocation = activePluginPanel?.location ?? null;
+  const occupiedColumns =
+    (openPanels.sessions ? leftPanelWidth : 0) +
+    (openPanels.files ? rightPanelWidth : 0) +
+    (pluginLocation === "left" ? pluginPanelWidth : 0) +
+    (pluginLocation === "right" ? pluginPanelWidth : 0);
+  const centralWidth = Math.max(20, columns - occupiedColumns);
+  const wide = centralWidth >= 100;
+  const isChatView = activeTab === "chat";
+  const headerChrome = isChatView
+    ? pluginPanels.length > 0
+      ? 5
+      : 4
+    : pluginPanels.length > 0
+      ? 11
+      : 9;
+  const availableHeight = Math.max(10, rows - headerChrome);
+  const terminalDrawerHeight = openPanels.terminal
+    ? Math.max(7, Math.min(14, Math.floor(availableHeight * 0.32)))
+    : 0;
+  const bottomPluginHeight =
+    pluginLocation === "bottom"
+      ? Math.max(6, Math.min(12, Math.floor(availableHeight * 0.28)))
+      : 0;
+  const workbenchHeight = Math.max(
+    6,
+    availableHeight - terminalDrawerHeight - bottomPluginHeight
+  );
+  const hasExecution =
+    (state.tasks.length > 0 || state.workers.length > 0) &&
+    state.runStatus !== "completed";
+  const executionReserve = hasExecution ? (wide ? 6 : 10) : 0;
+  const composerReserve = 4;
+  const transcriptViewportLines = Math.max(
+    3,
+    workbenchHeight - composerReserve - executionReserve - 1
+  );
+  // Reserve 2 columns for padding and 2 columns for the right-side scrollbar.
+  const transcriptWrapWidth = Math.max(16, centralWidth - 6);
+  const transcriptLines = useMemo(
+    () => buildTranscriptLines(state.transcript, transcriptWrapWidth),
+    [state.transcript, transcriptWrapWidth]
+  );
+  const maxScrollOffset = Math.max(
+    0,
+    transcriptLines.length - transcriptViewportLines
+  );
+  maxScrollOffsetRef.current = maxScrollOffset;
+  const clampedScrollOffset = Math.min(scrollOffset, maxScrollOffset);
+  const visibleTranscriptLines = useMemo(
+    () =>
+      getVisibleLines(
+        transcriptLines,
+        transcriptViewportLines,
+        clampedScrollOffset
+      ),
+    [transcriptLines, transcriptViewportLines, clampedScrollOffset]
+  );
+  const hiddenOlder =
+    transcriptLines.length > visibleTranscriptLines.length + clampedScrollOffset;
+  const hiddenNewer = clampedScrollOffset > 0;
+  const pageScrollStep = Math.max(1, transcriptViewportLines - 2);
 
   const registerClick = useCallback<RegisterClick>(
     (id, ref, onClick) => {
@@ -337,16 +421,29 @@ export function ATeamApp({
   useEffect(() => {
     const handleData = (chunk: Buffer | string): void => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (const click of parseMouseClicks(text)) {
+      for (const event of parseMouseEvents(text)) {
+        if (event.kind === "wheel-up" || event.kind === "wheel-down") {
+          if (
+            activeTabRef.current === "chat" &&
+            focusAreaRef.current === "main" &&
+            !permissionModalOpenRef.current
+          ) {
+            const delta = event.kind === "wheel-up" ? 3 : -3;
+            setScrollOffset((offset) =>
+              Math.max(0, Math.min(maxScrollOffsetRef.current, offset + delta))
+            );
+          }
+          continue;
+        }
         for (const registration of clickRegistrations.current.values()) {
           const element = registration.ref.current;
           if (!element) continue;
           const metrics = measureElement(element as never);
           if (
-            click.x >= metrics.x &&
-            click.x < metrics.x + metrics.width &&
-            click.y >= metrics.y &&
-            click.y < metrics.y + metrics.height
+            event.x >= metrics.x &&
+            event.x < metrics.x + metrics.width &&
+            event.y >= metrics.y &&
+            event.y < metrics.y + metrics.height
           ) {
             registration.onClick();
             break;
@@ -359,15 +456,6 @@ export function ATeamApp({
       stdin.off("data", handleData);
     };
   }, [stdin]);
-
-  const transcriptLimit = Math.max(6, Math.min(24, rows - 10));
-  const visibleTranscript = useMemo(
-    () => getVisibleTranscript(state.transcript, transcriptLimit, scrollOffset),
-    [state.transcript, transcriptLimit, scrollOffset]
-  );
-  const hiddenOlder =
-    state.transcript.length > visibleTranscript.length + scrollOffset;
-  const hiddenNewer = scrollOffset > 0;
 
   useEffect(
     () => () => {
@@ -605,6 +693,7 @@ export function ATeamApp({
       const goal = raw.trim();
       updateComposer(() => EMPTY_COMPOSER);
       if (goal.length === 0) return;
+      setScrollOffset(0);
 
       if (goal.startsWith("/")) {
         void executeSlashCommand(
@@ -1724,15 +1813,12 @@ export function ATeamApp({
 
     if (key.pageUp) {
       setScrollOffset((offset) =>
-        Math.min(
-          Math.max(0, state.transcript.length - transcriptLimit),
-          offset + transcriptLimit
-        )
+        Math.min(maxScrollOffsetRef.current, offset + pageScrollStep)
       );
       return;
     }
     if (key.pageDown) {
-      setScrollOffset((offset) => Math.max(0, offset - transcriptLimit));
+      setScrollOffset((offset) => Math.max(0, offset - pageScrollStep));
       return;
     }
 
@@ -1849,37 +1935,6 @@ export function ATeamApp({
     );
   }
 
-  const leftPanelWidth = Math.max(22, Math.min(34, Math.floor(columns * 0.22)));
-  const rightPanelWidth = Math.max(26, Math.min(44, Math.floor(columns * 0.3)));
-  const pluginPanelWidth = Math.max(24, Math.min(34, Math.floor(columns * 0.25)));
-  const pluginLocation = activePluginPanel?.location ?? null;
-  const occupiedColumns =
-    (openPanels.sessions ? leftPanelWidth : 0) +
-    (openPanels.files ? rightPanelWidth : 0) +
-    (pluginLocation === "left" ? pluginPanelWidth : 0) +
-    (pluginLocation === "right" ? pluginPanelWidth : 0);
-  const centralWidth = Math.max(20, columns - occupiedColumns);
-  const wide = centralWidth >= 100;
-  const isChatView = activeTab === "chat";
-  const headerChrome = isChatView
-    ? pluginPanels.length > 0
-      ? 5
-      : 4
-    : pluginPanels.length > 0
-      ? 11
-      : 9;
-  const availableHeight = Math.max(10, rows - headerChrome);
-  const terminalDrawerHeight = openPanels.terminal
-    ? Math.max(7, Math.min(14, Math.floor(availableHeight * 0.32)))
-    : 0;
-  const bottomPluginHeight =
-    pluginLocation === "bottom"
-      ? Math.max(6, Math.min(12, Math.floor(availableHeight * 0.28)))
-      : 0;
-  const workbenchHeight = Math.max(
-    6,
-    availableHeight - terminalDrawerHeight - bottomPluginHeight
-  );
   const statusColor = runStatusColor(state.runStatus);
   const busyLabel = state.busy ? "working" : "ready";
 
@@ -2003,9 +2058,13 @@ export function ATeamApp({
               snapshot={management}
               cwd={displayCwd}
               composer={composer}
-              visibleTranscript={visibleTranscript}
+              visibleLines={visibleTranscriptLines}
+              totalLines={transcriptLines.length}
+              viewportLines={transcriptViewportLines}
+              scrollOffset={clampedScrollOffset}
               hiddenOlder={hiddenOlder}
               hiddenNewer={hiddenNewer}
+              hasExecution={hasExecution}
               palette={palette}
               wide={wide}
             />
@@ -2661,9 +2720,13 @@ function ChatPage({
   snapshot,
   cwd,
   composer,
-  visibleTranscript,
+  visibleLines,
+  totalLines,
+  viewportLines,
+  scrollOffset,
   hiddenOlder,
   hiddenNewer,
+  hasExecution,
   palette,
   wide
 }: {
@@ -2671,13 +2734,17 @@ function ChatPage({
   snapshot: TuiManagementSnapshot;
   cwd: string;
   composer: ComposerState;
-  visibleTranscript: TuiState["transcript"];
+  visibleLines: readonly TranscriptLine[];
+  totalLines: number;
+  viewportLines: number;
+  scrollOffset: number;
   hiddenOlder: boolean;
   hiddenNewer: boolean;
+  hasExecution: boolean;
   palette: TuiThemePalette;
   wide: boolean;
 }): React.JSX.Element {
-  const hasExecution = state.tasks.length > 0 || state.workers.length > 0;
+  const showScrollbar = totalLines > 0;
   return (
     <Box
       flexDirection="column"
@@ -2686,46 +2753,56 @@ function ChatPage({
       overflow="hidden"
     >
       <Box
-        flexDirection="column"
+        flexDirection="row"
         flexGrow={1}
-        paddingX={1}
+        paddingLeft={1}
         paddingTop={1}
         overflow="hidden"
       >
-        {hiddenOlder || hiddenNewer ? (
-          <Box justifyContent="flex-end">
-            <Text dimColor>
-              {hiddenOlder ? "↑ PgUp older" : "latest"}
-              {hiddenNewer ? " · ↓ PgDn newer" : ""}
-            </Text>
-          </Box>
-        ) : null}
-        {visibleTranscript.length === 0 ? (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold color={palette.accent}>
-              ◆ ATeam
-              <Text dimColor bold={false}>
-                {" "}
-                · planner {snapshot.plannerHarness} · worker {snapshot.workerHarness}
-              </Text>
-            </Text>
-            <Text dimColor wrap="truncate-middle">
-              Workspace: {cwd}
-            </Text>
-            <Box marginTop={1} flexDirection="column">
-              <Text>
-                Ask the planner to plan, build, or debug.
-              </Text>
+        <Box flexDirection="column" flexGrow={1} overflow="hidden">
+          {hiddenOlder || hiddenNewer ? (
+            <Box justifyContent="flex-end">
               <Text dimColor>
-                Type /help for commands · /settings or ⚙ Settings to configure · Ctrl+B/O/T docks.
+                {hiddenOlder ? "↑ wheel / PgUp older" : "top"}
+                {hiddenNewer ? " · ↓ wheel / PgDn newer" : ""}
               </Text>
             </Box>
-          </Box>
-        ) : (
-          visibleTranscript.map((entry) => (
-            <TranscriptRow key={entry.id} entry={entry} palette={palette} />
-          ))
-        )}
+          ) : null}
+          {visibleLines.length === 0 ? (
+            <Box flexDirection="column" marginTop={1}>
+              <Text bold color={palette.accent}>
+                ◆ ATeam
+                <Text dimColor bold={false}>
+                  {" "}
+                  · planner {snapshot.plannerHarness} · worker {snapshot.workerHarness}
+                </Text>
+              </Text>
+              <Text dimColor wrap="truncate-middle">
+                Workspace: {cwd}
+              </Text>
+              <Box marginTop={1} flexDirection="column">
+                <Text>
+                  Ask the planner to plan, build, or debug.
+                </Text>
+                <Text dimColor>
+                  Type /help for commands · /settings or ⚙ Settings to configure · Ctrl+B/O/T docks.
+                </Text>
+              </Box>
+            </Box>
+          ) : (
+            visibleLines.map((line) => (
+              <TranscriptLineRow key={line.key} line={line} palette={palette} />
+            ))
+          )}
+        </Box>
+        {showScrollbar ? (
+          <TranscriptScrollbar
+            totalLines={totalLines}
+            viewportLines={viewportLines}
+            scrollOffset={scrollOffset}
+            palette={palette}
+          />
+        ) : null}
       </Box>
 
       <Box flexDirection="column" flexShrink={0}>
@@ -3819,21 +3896,96 @@ function RunRow({
   );
 }
 
-function TranscriptRow({
-  entry,
+function TranscriptLineRow({
+  line,
   palette = DARK_THEME
 }: {
-  entry: TuiState["transcript"][number];
+  line: TranscriptLine;
   palette?: TuiThemePalette;
 }): React.JSX.Element {
-  const presentation = transcriptPresentation(entry.kind, palette);
+  if (line.kind === "spacer") {
+    return <Text> </Text>;
+  }
+
+  if (line.kind === "user") {
+    return (
+      <Box
+        width="100%"
+        paddingX={1}
+        backgroundColor={palette.userMessageBg}
+      >
+        <Text color={palette.accent} bold>
+          {line.firstLine ? "› " : "  "}
+        </Text>
+        <Text color={palette.userMessageFg} wrap="truncate-end">
+          {line.text}
+        </Text>
+      </Box>
+    );
+  }
+
+  const marker =
+    line.kind === "planner"
+      ? { icon: "◆ ", color: palette.plannerRole }
+      : line.kind === "worker"
+        ? { icon: "▸ ", color: palette.workerRole }
+        : line.kind === "error"
+          ? { icon: "✗ ", color: palette.errorRole }
+          : { icon: "· ", color: palette.systemRole };
+
   return (
-    <Box flexDirection="column" marginTop={1}>
-      <Text color={presentation.color} bold>
-        {presentation.label}
-        {entry.taskId ? ` · ${entry.taskId}` : ""}
+    <Box width="100%">
+      <Text color={marker.color} bold={line.firstLine === true}>
+        {line.firstLine ? marker.icon : "  "}
       </Text>
-      <Text wrap="wrap">{entry.text}</Text>
+      <Text
+        {...(line.kind === "error"
+          ? { color: palette.errorRole }
+          : line.kind === "system"
+            ? { dimColor: true }
+            : {})}
+        wrap="truncate-end"
+      >
+        {line.text}
+      </Text>
+    </Box>
+  );
+}
+
+function TranscriptScrollbar({
+  totalLines,
+  viewportLines,
+  scrollOffset,
+  palette
+}: {
+  totalLines: number;
+  viewportLines: number;
+  scrollOffset: number;
+  palette: TuiThemePalette;
+}): React.JSX.Element {
+  const trackHeight = Math.max(1, viewportLines);
+  const { thumbTop, thumbSize, scrollable } = computeScrollbarGeometry(
+    totalLines,
+    viewportLines,
+    scrollOffset,
+    trackHeight
+  );
+  return (
+    <Box flexDirection="column" width={1} flexShrink={0} marginLeft={1}>
+      {Array.from({ length: trackHeight }, (_, row) => {
+        const inThumb =
+          scrollable && row >= thumbTop && row < thumbTop + thumbSize;
+        return (
+          <Text
+            key={row}
+            color={inThumb ? palette.accent : palette.muted}
+            bold={inThumb}
+            dimColor={!inThumb}
+          >
+            {inThumb ? "┃" : "│"}
+          </Text>
+        );
+      })}
     </Box>
   );
 }
@@ -4216,35 +4368,117 @@ function helpText(pluginRegistry?: PluginRegistry): string {
   ].join("\n");
 }
 
-function getVisibleTranscript(
+function buildTranscriptLines(
   transcript: TuiState["transcript"],
-  limit: number,
-  offset: number
-): TuiState["transcript"] {
-  const end = Math.max(0, transcript.length - offset);
-  const start = Math.max(0, end - limit);
-  return transcript.slice(start, end);
+  wrapWidth: number
+): TranscriptLine[] {
+  const lines: TranscriptLine[] = [];
+  const userWidth = Math.max(12, wrapWidth - 4);
+  const bodyWidth = Math.max(12, wrapWidth - 2);
+
+  transcript.forEach((entry, entryIndex) => {
+    if (entryIndex > 0) {
+      lines.push({
+        key: `${entry.id}:spacer`,
+        kind: "spacer",
+        text: ""
+      });
+    }
+    const targetWidth = entry.kind === "user" ? userWidth : bodyWidth;
+    const wrapped = wrapTextLines(entry.text, targetWidth);
+    wrapped.forEach((segment, lineIndex) => {
+      lines.push({
+        key: `${entry.id}:${lineIndex}`,
+        kind: entry.kind,
+        text: segment,
+        firstLine: lineIndex === 0,
+        ...(entry.taskId ? { taskId: entry.taskId } : {})
+      });
+    });
+  });
+
+  return lines;
 }
 
-function transcriptPresentation(
-  kind: TuiState["transcript"][number]["kind"],
-  palette: TuiThemePalette = DARK_THEME
-): {
-  label: string;
-  color: string;
-} {
-  switch (kind) {
-    case "user":
-      return { label: "you", color: palette.userRole };
-    case "planner":
-      return { label: "planner", color: palette.plannerRole };
-    case "worker":
-      return { label: "worker", color: palette.workerRole };
-    case "system":
-      return { label: "system", color: palette.systemRole };
-    case "error":
-      return { label: "error", color: palette.errorRole };
+function getVisibleLines(
+  lines: readonly TranscriptLine[],
+  viewportLines: number,
+  scrollOffset: number
+): readonly TranscriptLine[] {
+  if (lines.length <= viewportLines) return lines;
+  const end = Math.max(0, lines.length - scrollOffset);
+  const start = Math.max(0, end - viewportLines);
+  return lines.slice(start, end);
+}
+
+export function computeScrollbarGeometry(
+  totalLines: number,
+  viewportLines: number,
+  scrollOffset: number,
+  trackHeight: number
+): { thumbTop: number; thumbSize: number; scrollable: boolean } {
+  const safeTrack = Math.max(1, trackHeight);
+  if (totalLines <= viewportLines || totalLines <= 0) {
+    return { thumbTop: 0, thumbSize: safeTrack, scrollable: false };
   }
+  const maxScroll = totalLines - viewportLines;
+  const clamped = Math.max(0, Math.min(maxScroll, scrollOffset));
+  const thumbSize = Math.max(
+    1,
+    Math.min(safeTrack, Math.round((viewportLines / totalLines) * safeTrack))
+  );
+  const maxThumbTop = Math.max(0, safeTrack - thumbSize);
+  const ratioFromTop = (maxScroll - clamped) / maxScroll;
+  const thumbTop = Math.round(ratioFromTop * maxThumbTop);
+  return { thumbTop, thumbSize, scrollable: true };
+}
+
+function wrapTextLines(text: string, maxCols: number): string[] {
+  const limit = Math.max(8, maxCols);
+  const rawLines = text.split("\n");
+  const out: string[] = [];
+
+  for (const raw of rawLines) {
+    if (raw.length === 0) {
+      out.push("");
+      continue;
+    }
+    let current = "";
+    let width = 0;
+    for (const char of raw) {
+      const charWidth = charDisplayWidth(char);
+      if (width + charWidth > limit && current.length > 0) {
+        out.push(current);
+        current = char;
+        width = charWidth;
+      } else {
+        current += char;
+        width += charWidth;
+      }
+    }
+    if (current.length > 0) {
+      out.push(current);
+    }
+  }
+
+  return out.length > 0 ? out : [""];
+}
+
+function charDisplayWidth(char: string): number {
+  const code = char.codePointAt(0) ?? 0;
+  if (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe10 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    code >= 0x1f300
+  ) {
+    return 2;
+  }
+  return 1;
 }
 
 function taskStatusPresentation(status: TuiTask["status"]): {
@@ -4580,19 +4814,54 @@ function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-export function parseMouseClicks(input: string): MouseClick[] {
-  const clicks: MouseClick[] = [];
-  const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
-  for (const match of input.matchAll(pattern)) {
+export function parseMouseEvents(input: string): MouseEvent[] {
+  const events: MouseEvent[] = [];
+  const sgrPattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
+  for (const match of input.matchAll(sgrPattern)) {
     const button = Number(match[1]);
     const column = Number(match[2]);
     const row = Number(match[3]);
     const eventType = match[4];
-    if (eventType === "M" && Number.isInteger(button) && (button & 3) === 0) {
-      clicks.push({ x: column - 1, y: row - 1 });
+    if (eventType !== "M" || !Number.isInteger(button)) continue;
+    const x = column - 1;
+    const y = row - 1;
+    if ((button & 64) !== 0) {
+      events.push({
+        kind: (button & 1) === 0 ? "wheel-up" : "wheel-down",
+        x,
+        y
+      });
+    } else if ((button & 3) === 0) {
+      events.push({ kind: "click", x, y });
     }
   }
-  return clicks;
+
+  // Legacy X10 mouse wheel / button sequences: ESC [ M <cb> <cx> <cy>
+  const x10Pattern = /\u001B\[M([\s\S]{3})/g;
+  for (const match of input.matchAll(x10Pattern)) {
+    const seq = match[1];
+    if (!seq || seq.length < 3) continue;
+    const cb = seq.charCodeAt(0) - 32;
+    const x = seq.charCodeAt(1) - 33;
+    const y = seq.charCodeAt(2) - 33;
+    if ((cb & 64) !== 0) {
+      events.push({
+        kind: (cb & 1) === 0 ? "wheel-up" : "wheel-down",
+        x,
+        y
+      });
+    } else if ((cb & 3) === 0) {
+      events.push({ kind: "click", x, y });
+    }
+  }
+
+  return events;
+}
+
+export function parseMouseClicks(input: string): MouseClick[] {
+  return parseMouseEvents(input)
+    .filter((event) => event.kind === "click")
+    .map(({ x, y }) => ({ x, y }));
 }
 
 function parseRememberArgs(

@@ -24,6 +24,8 @@ export interface TuiThemePalette {
   readonly primaryButtonFg: string;
   readonly dangerButtonBg: string;
   readonly dangerButtonFg: string;
+  readonly userMessageBg: string;
+  readonly userMessageFg: string;
   readonly userRole: string;
   readonly plannerRole: string;
   readonly workerRole: string;
@@ -56,6 +58,8 @@ export const DARK_THEME: TuiThemePalette = Object.freeze({
   primaryButtonFg: "black",
   dangerButtonBg: "red",
   dangerButtonFg: "black",
+  userMessageBg: "#262c36",
+  userMessageFg: "white",
   userRole: "white",
   plannerRole: "cyan",
   workerRole: "magenta",
@@ -80,6 +84,8 @@ export const LIGHT_THEME: TuiThemePalette = Object.freeze({
   primaryButtonFg: "white",
   dangerButtonBg: "red",
   dangerButtonFg: "white",
+  userMessageBg: "#e2e8f0",
+  userMessageFg: "black",
   userRole: "black",
   plannerRole: "blue",
   workerRole: "magenta",
