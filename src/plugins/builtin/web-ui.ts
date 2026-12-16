@@ -200,6 +200,24 @@ async function handleRequest(
     sendHtml(response, webUiHtml(token));
     return;
   }
+  if (request.method === "GET" && url.pathname.startsWith("/apps/")) {
+    if (!authorize(url, request, token)) {
+      sendJson(response, 401, { error: "Unauthorized" });
+      return;
+    }
+    const appSlug = decodeURIComponent(url.pathname.slice("/apps/".length)).replace(/\/+$/, "");
+    const views = bridge.pluginRegistry?.list("webview") ?? [];
+    const matched = views.find(
+      (view) => view.id === appSlug || (view.route && view.route.replace(/^\/+/, "") === appSlug)
+    );
+    if (!matched) {
+      sendJson(response, 404, { error: `Mini App "${appSlug}" not found` });
+      return;
+    }
+    const html = await matched.renderHtml({ token });
+    sendHtml(response, html);
+    return;
+  }
   if (!url.pathname.startsWith("/api/")) {
     sendJson(response, 404, { error: "Not found" });
     return;
@@ -210,6 +228,42 @@ async function handleRequest(
   }
 
   try {
+    if (request.method === "GET" && url.pathname === "/api/apps") {
+      const views = bridge.pluginRegistry?.list("webview") ?? [];
+      sendJson(response, 200, {
+        apps: views.map((view) => ({
+          id: view.id,
+          title: view.title,
+          url: `/apps/${encodeURIComponent(view.route?.replace(/^\/+/, "") ?? view.id)}`
+        }))
+      });
+      return;
+    }
+    if (url.pathname.startsWith("/api/apps/")) {
+      const rest = url.pathname.slice("/api/apps/".length);
+      const slashIdx = rest.indexOf("/");
+      const appSlug = decodeURIComponent(slashIdx >= 0 ? rest.slice(0, slashIdx) : rest);
+      const subpath = slashIdx >= 0 ? rest.slice(slashIdx) : "/";
+      const views = bridge.pluginRegistry?.list("webview") ?? [];
+      const matched = views.find(
+        (view) => view.id === appSlug || (view.route && view.route.replace(/^\/+/, "") === appSlug)
+      );
+      if (!matched || !matched.handleApi) {
+        sendJson(response, 404, { error: `Mini App API "${appSlug}" not found` });
+        return;
+      }
+      const body =
+        request.method === "GET" || request.method === "HEAD"
+          ? null
+          : await readJson(request).catch(() => null);
+      const result = await matched.handleApi({
+        method: request.method ?? "GET",
+        subpath,
+        body
+      });
+      sendJson(response, result.status, result.body);
+      return;
+    }
     if (request.method === "GET" && url.pathname === "/api/events") {
       streamEvents(response, bridge, activeSse);
       return;

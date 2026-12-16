@@ -45,7 +45,9 @@ export type PluginContributionKind =
   | "hook"
   | "harness"
   | "theme"
-  | "renderer";
+  | "renderer"
+  | "skill"
+  | "webview";
 
 /** A UI panel placement in the ATeam workbench. */
 export type PanelLocation = "left" | "right" | "bottom";
@@ -156,6 +158,27 @@ export interface RendererContribution extends ContributionBase<"renderer"> {
   render(entry: TranscriptRenderInput): string | null;
 }
 
+/** A reusable SKILL.md-compatible workflow skill contributed by a plugin. */
+export interface SkillContribution extends ContributionBase<"skill"> {
+  readonly name: string;
+  readonly description: string;
+  readonly instructions: string;
+  readonly tags?: readonly string[];
+  readonly sourcePath?: string;
+}
+
+/** A dual-surface Mini App web view + optional JSON API contributed by a plugin. */
+export interface WebViewContribution extends ContributionBase<"webview"> {
+  readonly title: string;
+  readonly route?: string;
+  renderHtml(context: { readonly token: string }): MaybePromise<string>;
+  handleApi?(request: {
+    readonly method: string;
+    readonly subpath: string;
+    readonly body: unknown;
+  }): MaybePromise<{ readonly status: number; readonly body: unknown }>;
+}
+
 /** Typed lookup map used by registration and query overloads. */
 export interface PluginContributionMap {
   readonly panel: PanelContribution;
@@ -165,6 +188,8 @@ export interface PluginContributionMap {
   readonly harness: HarnessContribution;
   readonly theme: ThemeContribution;
   readonly renderer: RendererContribution;
+  readonly skill: SkillContribution;
+  readonly webview: WebViewContribution;
 }
 
 /** Union of every contribution accepted by the P0 registry. */

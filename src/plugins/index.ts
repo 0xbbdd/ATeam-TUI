@@ -5,4 +5,8 @@ export * from "./loader.js";
 export * from "./updater.js";
 export * from "./host.js";
 export * from "./web-bridge.js";
+export * from "./tool-search.js";
+export * from "./skill-catalog.js";
+export * from "./ptc.js";
+export * from "./validator.js";
 export * from "./builtin/index.js";

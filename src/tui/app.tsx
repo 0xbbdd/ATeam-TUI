@@ -1503,6 +1503,7 @@ export function ATeamApp({
   const webBridge = useMemo<TuiWebBridge>(
     () => ({
       store,
+      ...(pluginRegistry ? { pluginRegistry } : {}),
       ...(managementController ? { managementController } : {}),
       ...(fileController ? { fileController } : {}),
       ...(terminalController ? { terminalController } : {}),
@@ -1572,6 +1573,7 @@ export function ATeamApp({
       fileController,
       managementController,
       pluginPanels,
+      pluginRegistry,
       returnToPlanner,
       runBtwObserver,
       selectWorkerSession,
@@ -2745,6 +2747,7 @@ export function ATeamApp({
           status: worker.status,
           kind: worker.kind,
           messageCount: worker.messages.length,
+          ...(worker.stalled ? { stalled: true } : {}),
           ...(durationMs !== null ? { durationLabel: formatElapsed(durationMs) } : {})
         };
       }),
@@ -5937,9 +5940,9 @@ function buildBtwSessionSnapshot(
     for (const worker of state.workers) {
       const snippet = oneLine(worker.recentOutput).slice(0, 220);
       lines.push(
-        `- ${worker.taskId} [${worker.status}] (${worker.role}): ${worker.title}${
-          snippet ? ` | recent: ${snippet}` : ""
-        }`
+        `- ${worker.taskId} [${worker.status}${worker.stalled ? " · STALLED" : ""}] (${worker.role}): ${worker.title}${
+          worker.stallReason ? ` | stall: ${worker.stallReason}` : ""
+        }${snippet ? ` | recent: ${snippet}` : ""}`
       );
     }
   }

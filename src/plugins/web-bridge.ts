@@ -5,6 +5,7 @@ import type {
   TuiTab
 } from "../tui/management.js";
 import type { TuiState, TuiStore } from "../tui/store.js";
+import type { PluginRegistry } from "./registry.js";
 
 export type WebPanel = "sessions" | "files" | "terminal";
 
@@ -21,6 +22,7 @@ export interface WebUiSnapshot {
 
 export interface TuiWebBridge {
   readonly store: TuiStore;
+  readonly pluginRegistry?: PluginRegistry;
   readonly managementController?: TuiManagementController;
   readonly fileController?: TuiFileController;
   readonly terminalController?: TuiTerminalController;

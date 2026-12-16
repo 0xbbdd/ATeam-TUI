@@ -27,6 +27,7 @@ import type {
   TaskPostExecuteHook
 } from "./orchestrator/contracts.js";
 import {
+  ToolSearchEngine,
   type PluginRegistry,
   type ToolContribution,
   type ToolExecutionContext
@@ -59,6 +60,7 @@ export interface ATeamRuntime {
   workspaces: WorkspaceManager;
   harnesses: readonly HarnessDescriptor[];
   pluginTools: readonly ToolContribution[];
+  toolSearch: ToolSearchEngine;
   executePluginTool(
     name: string,
     args: unknown,
@@ -194,6 +196,8 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   const pluginTools = Object.freeze(
     options.pluginRegistry?.list("tool") ?? []
   );
+  const toolSearch = new ToolSearchEngine();
+  toolSearch.syncTools(pluginTools);
 
   return {
     orchestrator,
@@ -203,6 +207,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     workspaces,
     harnesses,
     pluginTools,
+    toolSearch,
     async executePluginTool(
       name: string,
       args: unknown,
@@ -212,7 +217,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
       if (!tool) {
         throw new Error(`Unknown plugin tool: ${name}`);
       }
-      return tool.execute(args, context);
+      return toolSearch.invoke(name, args, context);
     },
     async summarizeContext(input: ContextSummarizerInput): Promise<string> {
       return planner.summarizeContext(input);
