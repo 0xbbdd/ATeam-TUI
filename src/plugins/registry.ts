@@ -96,7 +96,9 @@ const KINDS: readonly PluginContributionKind[] = [
   "tool",
   "command",
   "hook",
-  "harness"
+  "harness",
+  "theme",
+  "renderer"
 ];
 
 function assertManifest(manifest: PluginManifest): PluginManifest {

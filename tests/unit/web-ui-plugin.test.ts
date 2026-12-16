@@ -428,6 +428,125 @@ describe("built-in Web UI plugin", () => {
     expect(delMemRes.status).toBe(200);
     expect(deleteMemory).toHaveBeenCalledWith("mem-1");
 
+    // Verify new Queue, Steer, Worker Chat, BTW, and Session Compaction API endpoints.
+    const steerMock = vi.fn(() => true);
+    const queueMock = vi.fn(() => true);
+    const clearQueueMock = vi.fn(() => 2);
+    const selectWorkerMock = vi.fn(() => true);
+    const sendWorkerMessageMock = vi.fn(() => true);
+    const observeBtwMock = vi.fn(() => true);
+    const dismissBtwMock = vi.fn();
+    const compactSessionMock = vi.fn(async () => ({
+      sessionId: "sess-1",
+      strategy: "llm" as const,
+      compactedCount: 3,
+      retainedCount: 2,
+      tokensBefore: 1000,
+      tokensAfter: 250,
+      savedTokens: 750,
+      summary: "Compact summary",
+      snapshot
+    }));
+    bridge.steer = steerMock;
+    bridge.queue = queueMock;
+    bridge.clearQueue = clearQueueMock;
+    bridge.selectWorker = selectWorkerMock;
+    bridge.sendWorkerMessage = sendWorkerMessageMock;
+    bridge.observeBtw = observeBtwMock;
+    bridge.dismissBtw = dismissBtwMock;
+    bridge.managementController!.compactSession = compactSessionMock;
+
+    const jsonHeaders = {
+      Authorization: "Bearer test-token",
+      "Content-Type": "application/json"
+    };
+
+    expect(
+      (
+        await fetch(`${origin}/api/chat/steer`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ text: "Switch to JWT" })
+        })
+      ).status
+    ).toBe(202);
+    expect(steerMock).toHaveBeenCalledWith("Switch to JWT");
+
+    expect(
+      (
+        await fetch(`${origin}/api/chat/queue`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ text: "Run tests next" })
+        })
+      ).status
+    ).toBe(202);
+    expect(queueMock).toHaveBeenCalledWith("Run tests next");
+
+    expect(
+      (
+        await fetch(`${origin}/api/chat/queue`, {
+          method: "DELETE",
+          headers: { Authorization: "Bearer test-token" }
+        })
+      ).status
+    ).toBe(200);
+    expect(clearQueueMock).toHaveBeenCalledTimes(1);
+
+    expect(
+      (
+        await fetch(`${origin}/api/workers/select`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ taskId: "t1" })
+        })
+      ).status
+    ).toBe(200);
+    expect(selectWorkerMock).toHaveBeenCalledWith("t1");
+
+    expect(
+      (
+        await fetch(`${origin}/api/workers/message`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ taskId: "t1", message: "Status?" })
+        })
+      ).status
+    ).toBe(202);
+    expect(sendWorkerMessageMock).toHaveBeenCalledWith("t1", "Status?");
+
+    expect(
+      (
+        await fetch(`${origin}/api/btw`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ question: "Progress?" })
+        })
+      ).status
+    ).toBe(202);
+    expect(observeBtwMock).toHaveBeenCalledWith("Progress?");
+
+    expect(
+      (
+        await fetch(`${origin}/api/btw`, {
+          method: "DELETE",
+          headers: { Authorization: "Bearer test-token" }
+        })
+      ).status
+    ).toBe(200);
+    expect(dismissBtwMock).toHaveBeenCalledTimes(1);
+
+    const compactRes = await fetch(`${origin}/api/sessions/compact`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ sessionId: "sess-1", focus: "auth" })
+    });
+    expect(compactRes.status).toBe(200);
+    expect(compactSessionMock).toHaveBeenCalledWith({
+      sessionId: "sess-1",
+      focus: "auth"
+    });
+
     // Open an SSE stream and verify dispose() completes without hanging.
     const sseAbort = new AbortController();
     const sse = await fetch(`${origin}/api/events?token=test-token`, {

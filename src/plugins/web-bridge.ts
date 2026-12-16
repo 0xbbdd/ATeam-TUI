@@ -25,6 +25,14 @@ export interface TuiWebBridge {
   readonly fileController?: TuiFileController;
   readonly terminalController?: TuiTerminalController;
   submitGoal(goal: string): boolean;
+  steer?(text: string): boolean;
+  queue?(text: string): boolean;
+  clearQueue?(): number;
+  selectWorker?(taskId: string): boolean;
+  returnToPlanner?(): void;
+  sendWorkerMessage?(taskId: string, message: string): boolean;
+  observeBtw?(question?: string): boolean;
+  dismissBtw?(): void;
   navigate(tab: TuiTab): void;
   setPanel(panel: WebPanel, open: boolean): void;
   snapshot(): WebUiSnapshot;

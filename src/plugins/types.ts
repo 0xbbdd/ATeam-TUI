@@ -1,4 +1,5 @@
 import type { HarnessDescriptor } from "../adapters/types.js";
+import type { TuiThemePalette } from "../tui/theme.js";
 
 /** Version of the in-process plugin contract implemented by this repository. */
 export const PLUGIN_API_VERSION = 1 as const;
@@ -36,13 +37,15 @@ export interface Plugin {
   activate(context: PluginContext): MaybePromise<PluginActivationResult>;
 }
 
-/** Built-in contribution kinds understood by the P0 host. */
+/** Built-in contribution kinds understood by the plugin host. */
 export type PluginContributionKind =
   | "panel"
   | "tool"
   | "command"
   | "hook"
-  | "harness";
+  | "harness"
+  | "theme"
+  | "renderer";
 
 /** A UI panel placement in the ATeam workbench. */
 export type PanelLocation = "left" | "right" | "bottom";
@@ -127,6 +130,32 @@ export interface HarnessContribution extends ContributionBase<"harness"> {
   readonly descriptor: HarnessDescriptor;
 }
 
+/** A custom TUI/Web color theme palette contributed by a plugin. */
+export interface ThemeContribution extends ContributionBase<"theme"> {
+  /** Short theme name usable via `/theme <name>` (e.g. "nord", "dracula"). */
+  readonly name: string;
+  readonly label?: string;
+  /** Base built-in palette to extend ("dark" by default). */
+  readonly base?: "dark" | "light";
+  readonly palette: Partial<TuiThemePalette>;
+}
+
+/** Input passed to custom transcript block renderers. */
+export interface TranscriptRenderInput {
+  readonly kind: string;
+  readonly text: string;
+  readonly taskId?: string;
+}
+
+/** A hot-pluggable transcript message/block renderer contribution. */
+export interface RendererContribution extends ContributionBase<"renderer"> {
+  /** Lower values run first; ties fall back to registration order. */
+  readonly priority?: number;
+  match(entry: TranscriptRenderInput): boolean;
+  /** Return transformed Markdown/plain text, or null to fall through. */
+  render(entry: TranscriptRenderInput): string | null;
+}
+
 /** Typed lookup map used by registration and query overloads. */
 export interface PluginContributionMap {
   readonly panel: PanelContribution;
@@ -134,6 +163,8 @@ export interface PluginContributionMap {
   readonly command: CommandContribution;
   readonly hook: HookContribution;
   readonly harness: HarnessContribution;
+  readonly theme: ThemeContribution;
+  readonly renderer: RendererContribution;
 }
 
 /** Union of every contribution accepted by the P0 registry. */

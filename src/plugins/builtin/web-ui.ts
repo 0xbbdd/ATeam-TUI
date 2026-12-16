@@ -264,6 +264,107 @@ async function handleRequest(
       sendJson(response, accepted ? 202 : 409, { accepted });
       return;
     }
+    if (request.method === "POST" && url.pathname === "/api/chat/steer") {
+      const body = await readJson(request);
+      const text = requiredString(body, "text");
+      const accepted = bridge.steer
+        ? bridge.steer(text)
+        : bridge.submitGoal(text);
+      sendJson(response, accepted ? 202 : 400, { accepted });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/chat/queue") {
+      const body = await readJson(request);
+      const text = requiredString(body, "text");
+      const accepted = bridge.queue
+        ? bridge.queue(text)
+        : bridge.submitGoal(text);
+      sendJson(response, accepted ? 202 : 400, {
+        accepted,
+        queuedCount: bridge.state().queuedPrompts.length
+      });
+      return;
+    }
+    if (request.method === "DELETE" && url.pathname === "/api/chat/queue") {
+      const cleared = bridge.clearQueue
+        ? bridge.clearQueue()
+        : bridge.store.clearQueuedPrompts();
+      sendJson(response, 200, { cleared });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/workers/select") {
+      const body = await readJson(request);
+      const taskId = requiredString(body, "taskId");
+      const selected = bridge.selectWorker
+        ? bridge.selectWorker(taskId)
+        : false;
+      sendJson(response, selected ? 200 : 404, { selected, taskId });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/workers/planner") {
+      if (bridge.returnToPlanner) {
+        bridge.returnToPlanner();
+      } else {
+        bridge.store.setActiveTarget({ kind: "planner" });
+      }
+      sendJson(response, 200, { target: bridge.state().activeTarget });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/workers/message") {
+      const body = await readJson(request);
+      const taskId = requiredString(body, "taskId");
+      const message = requiredString(body, "message");
+      const accepted = bridge.sendWorkerMessage
+        ? bridge.sendWorkerMessage(taskId, message)
+        : false;
+      sendJson(response, accepted ? 202 : 404, { accepted, taskId });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/btw") {
+      const body = await readJson(request);
+      const question = typeof body.question === "string" ? body.question : "";
+      const accepted = bridge.observeBtw ? bridge.observeBtw(question) : false;
+      sendJson(response, accepted ? 202 : 501, {
+        accepted,
+        observer: bridge.state().btwObserver
+      });
+      return;
+    }
+    if (request.method === "DELETE" && url.pathname === "/api/btw") {
+      if (bridge.dismissBtw) {
+        bridge.dismissBtw();
+      } else {
+        bridge.store.dismissBtwObserver();
+      }
+      sendJson(response, 200, { dismissed: true });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/sessions/compact") {
+      const management = requireManagement(bridge);
+      if (!management.compactSession) {
+        sendJson(response, 501, { error: "Session compaction is not available." });
+        return;
+      }
+      const body = await readJson(request);
+      const sessionId =
+        typeof body.sessionId === "string" && body.sessionId.trim().length > 0
+          ? body.sessionId.trim()
+          : bridge.state().sessionId;
+      if (!sessionId) {
+        sendJson(response, 400, { error: "No active session to compact." });
+        return;
+      }
+      const focus =
+        typeof body.focus === "string" && body.focus.trim().length > 0
+          ? body.focus.trim()
+          : undefined;
+      const result = await management.compactSession({
+        sessionId,
+        ...(focus ? { focus } : {})
+      });
+      sendJson(response, 200, result);
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/api/navigate") {
       const body = await readJson(request);
       bridge.navigate(requiredTab(body));
