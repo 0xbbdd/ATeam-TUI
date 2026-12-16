@@ -1,5 +1,94 @@
-import { Box, Text } from "ink";
+import { Box, Text, measureElement } from "ink";
 import type { ReactNode } from "react";
+
+export interface WorkbenchMousePoint {
+  x: number;
+  y: number;
+}
+
+export interface WorkbenchMouseEvent extends WorkbenchMousePoint {
+  kind: "click" | "wheel-up" | "wheel-down";
+}
+
+export interface ElementBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Parse SGR (`ESC [ < btn ; col ; row M/m`) and legacy X10 (`ESC [ M cb cx cy`)
+ * mouse sequences into zero-based terminal coordinates, distinguishing left
+ * clicks from scroll-wheel events.
+ */
+export function parseWorkbenchMouseEvents(input: string): WorkbenchMouseEvent[] {
+  const events: WorkbenchMouseEvent[] = [];
+  const sgrPattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
+  for (const match of input.matchAll(sgrPattern)) {
+    const button = Number(match[1]);
+    const column = Number(match[2]);
+    const row = Number(match[3]);
+    const eventType = match[4];
+    if (eventType !== "M" || !Number.isInteger(button)) continue;
+    const x = column - 1;
+    const y = row - 1;
+    if ((button & 64) !== 0) {
+      events.push({
+        kind: (button & 1) === 0 ? "wheel-up" : "wheel-down",
+        x,
+        y
+      });
+    } else if ((button & 3) === 0) {
+      events.push({ kind: "click", x, y });
+    }
+  }
+
+  const x10Pattern = /\u001B\[M([\s\S]{3})/g;
+  for (const match of input.matchAll(x10Pattern)) {
+    const seq = match[1];
+    if (!seq || seq.length < 3) continue;
+    const cb = seq.charCodeAt(0) - 32;
+    const x = seq.charCodeAt(1) - 33;
+    const y = seq.charCodeAt(2) - 33;
+    if ((cb & 64) !== 0) {
+      events.push({
+        kind: (cb & 1) === 0 ? "wheel-up" : "wheel-down",
+        x,
+        y
+      });
+    } else if ((cb & 3) === 0) {
+      events.push({ kind: "click", x, y });
+    }
+  }
+
+  return events;
+}
+
+export function getElementBounds(element: unknown): ElementBounds | null {
+  if (!element) return null;
+  try {
+    const metrics = measureElement(element as never);
+    if (metrics.width <= 0 || metrics.height <= 0) return null;
+    return metrics;
+  } catch {
+    return null;
+  }
+}
+
+export function isPointInside(
+  element: unknown,
+  point: WorkbenchMousePoint
+): boolean {
+  const bounds = getElementBounds(element);
+  if (!bounds) return false;
+  return (
+    point.x >= bounds.x &&
+    point.x < bounds.x + bounds.width &&
+    point.y >= bounds.y &&
+    point.y < bounds.y + bounds.height
+  );
+}
 
 export interface WorkbenchPaneHeaderProps {
   title: string;

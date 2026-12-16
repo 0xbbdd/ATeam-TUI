@@ -50,6 +50,7 @@ import type { TuiState, TuiStore, TuiTask, TuiWorker } from "./store.js";
 import { SessionBrowser } from "./session-browser.js";
 import { FileViewer } from "./file-viewer.js";
 import { TerminalPanel } from "./terminal-panel.js";
+import { isPointInside } from "./workbench-chrome.js";
 import type { TuiFileController } from "../cli/file-controller.js";
 import type { TuiTerminalController } from "../cli/terminal-controller.js";
 import type {
@@ -253,6 +254,7 @@ export function ATeamApp({
   const rows = viewport?.rows ?? windowSize.rows;
   const viewportTooSmall = isTuiViewportTooSmall(columns, rows);
   const clickRegistrations = useRef(new Map<string, ClickRegistration>());
+  const mainAreaRef = useRef<unknown>(null);
   const displayCwd = cwd ?? state.cwd;
   const [activeTab, setActiveTab] = useState<TuiTab>("chat");
   const activeTabRef = useRef<TuiTab>("chat");
@@ -426,8 +428,8 @@ export function ATeamApp({
         if (event.kind === "wheel-up" || event.kind === "wheel-down") {
           if (
             activeTabRef.current === "chat" &&
-            focusAreaRef.current === "main" &&
-            !permissionModalOpenRef.current
+            !permissionModalOpenRef.current &&
+            isPointInside(mainAreaRef.current, event)
           ) {
             const delta = event.kind === "wheel-up" ? 3 : -3;
             setScrollOffset((offset) =>
@@ -436,6 +438,7 @@ export function ATeamApp({
           }
           continue;
         }
+        let matched = false;
         for (const registration of clickRegistrations.current.values()) {
           const element = registration.ref.current;
           if (!element) continue;
@@ -453,8 +456,16 @@ export function ATeamApp({
             event.y < metrics.y + metrics.height
           ) {
             registration.onClick();
+            matched = true;
             break;
           }
+        }
+        if (
+          !matched &&
+          focusAreaRef.current !== "main" &&
+          isPointInside(mainAreaRef.current, event)
+        ) {
+          updateFocusArea("main");
         }
       }
     };
@@ -462,7 +473,7 @@ export function ATeamApp({
     return () => {
       stdin.off("data", handleData);
     };
-  }, [stdin]);
+  }, [stdin, updateFocusArea]);
 
   useEffect(
     () => () => {
@@ -2071,6 +2082,7 @@ export function ATeamApp({
         ) : null}
 
         <Box
+          ref={mainAreaRef as React.Ref<never>}
           flexDirection="column"
           flexGrow={1}
           height={workbenchHeight}

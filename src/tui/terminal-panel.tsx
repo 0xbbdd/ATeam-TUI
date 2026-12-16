@@ -1,4 +1,4 @@
-import { Box, Text, measureElement, useInput, useStdin } from "ink";
+import { Box, Text, useInput, useStdin } from "ink";
 import {
   useEffect,
   useLayoutEffect,
@@ -14,6 +14,8 @@ import type {
 import {
   WorkbenchPaneFooter,
   WorkbenchPaneHeader,
+  isPointInside,
+  parseWorkbenchMouseEvents,
   truncateHead,
   truncateTail
 } from "./workbench-chrome.js";
@@ -55,18 +57,76 @@ export function TerminalPanel({
   const { stdin } = useStdin();
   const panelRef = useRef<unknown>(null);
   const closeRef = useRef<unknown>(null);
+  const clearRef = useRef<unknown>(null);
+  const restartRef = useRef<unknown>(null);
+  const scrollBottomRef = useRef<unknown>(null);
+  const runRef = useRef<unknown>(null);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [scrollOffset, setScrollOffset] = useState(0);
   const draftRef = useRef("");
   const focusCallbackRef = useRef(onFocus);
   focusCallbackRef.current = onFocus;
   const closeCallbackRef = useRef(onClose);
   closeCallbackRef.current = onClose;
 
+  const panelHeight = Math.max(5, Math.floor(height));
+  const panelWidth =
+    typeof width === "number" ? Math.max(12, Math.floor(width)) : 80;
+  const innerWidth = Math.max(8, panelWidth - 2);
+  const outputRows = Math.max(1, panelHeight - INPUT_AND_STATUS_ROWS);
+  const allOutputLines = splitOutputLines(snapshot.output);
+  const maxScrollOffset = Math.max(0, allOutputLines.length - outputRows);
+  const clampedScrollOffset = Math.min(scrollOffset, maxScrollOffset);
+  const outputLines = visibleOutputLines(
+    allOutputLines,
+    outputRows,
+    clampedScrollOffset,
+    innerWidth
+  );
+  const maxScrollOffsetRef = useRef(maxScrollOffset);
+  maxScrollOffsetRef.current = maxScrollOffset;
+
   const updateDraft = (update: (current: string) => string): void => {
     const next = update(draftRef.current);
     draftRef.current = next;
     setDraft(next);
+  };
+
+  const submitCommand = (): void => {
+    const command = draftRef.current;
+    updateDraft(() => "");
+    setScrollOffset(0);
+    if (command.trim().length === 0) {
+      setNotice(null);
+      return;
+    }
+    const accepted = controller.write(`${command}\n`);
+    setNotice(accepted ? `sent: ${command}` : "Shell is not running");
+  };
+
+  const clearTerminal = (): void => {
+    controller.clear();
+    setScrollOffset(0);
+    setNotice("Terminal cleared");
+  };
+
+  const restartTerminal = (): void => {
+    controller.stop();
+    controller.start();
+    setScrollOffset(0);
+    setNotice("Shell restarted");
+  };
+
+  const actionsRef = useRef({
+    submitCommand,
+    clearTerminal,
+    restartTerminal
+  });
+  actionsRef.current = {
+    submitCommand,
+    clearTerminal,
+    restartTerminal
   };
 
   useLayoutEffect(() => {
@@ -85,12 +145,41 @@ export function TerminalPanel({
   useEffect(() => {
     const handleData = (chunk: Buffer | string): void => {
       const value = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (const click of parseMouseClicks(value)) {
-        if (isClickInside(closeRef.current, click)) {
+      for (const event of parseWorkbenchMouseEvents(value)) {
+        if (event.kind === "wheel-up" || event.kind === "wheel-down") {
+          if (isPointInside(panelRef.current, event)) {
+            const delta = event.kind === "wheel-up" ? 3 : -3;
+            setScrollOffset((current) =>
+              Math.max(0, Math.min(maxScrollOffsetRef.current, current + delta))
+            );
+          }
+          continue;
+        }
+        if (isPointInside(closeRef.current, event)) {
           closeCallbackRef.current();
           return;
         }
-        if (isClickInside(panelRef.current, click)) {
+        if (isPointInside(clearRef.current, event)) {
+          focusCallbackRef.current();
+          actionsRef.current.clearTerminal();
+          return;
+        }
+        if (isPointInside(restartRef.current, event)) {
+          focusCallbackRef.current();
+          actionsRef.current.restartTerminal();
+          return;
+        }
+        if (isPointInside(scrollBottomRef.current, event)) {
+          focusCallbackRef.current();
+          setScrollOffset(0);
+          return;
+        }
+        if (isPointInside(runRef.current, event)) {
+          focusCallbackRef.current();
+          actionsRef.current.submitCommand();
+          return;
+        }
+        if (isPointInside(panelRef.current, event)) {
           focusCallbackRef.current();
           return;
         }
@@ -112,8 +201,7 @@ export function TerminalPanel({
         }
       }
       if (key.ctrl && input.toLowerCase() === "l") {
-        controller.clear();
-        setNotice("Terminal cleared");
+        clearTerminal();
         return;
       }
 
@@ -128,14 +216,7 @@ export function TerminalPanel({
       }
 
       if (key.return) {
-        const command = draftRef.current;
-        updateDraft(() => "");
-        if (command.trim().length === 0) {
-          setNotice(null);
-          return;
-        }
-        const accepted = controller.write(`${command}\n`);
-        setNotice(accepted ? `sent: ${command}` : "Shell is not running");
+        submitCommand();
         return;
       }
 
@@ -156,16 +237,6 @@ export function TerminalPanel({
     { isActive: focused }
   );
 
-  const panelHeight = Math.max(5, Math.floor(height));
-  const panelWidth =
-    typeof width === "number" ? Math.max(12, Math.floor(width)) : 80;
-  const innerWidth = Math.max(8, panelWidth - 2);
-  const outputRows = Math.max(1, panelHeight - INPUT_AND_STATUS_ROWS);
-  const outputLines = visibleOutputLines(
-    snapshot.output,
-    outputRows,
-    innerWidth
-  );
   const status = terminalStatus(snapshot);
   const statusMeta = `${status.icon} ${status.label} · ${snapshot.cwd}`;
 
@@ -184,11 +255,25 @@ export function TerminalPanel({
         focused={focused}
         width={innerWidth}
         actions={
-          <Box ref={closeRef as React.Ref<never>}>
-            <Text color={focused ? "cyan" : "gray"} bold>
-              {" × "}
-            </Text>
-            <Text dimColor>Ctrl+W</Text>
+          <Box>
+            {clampedScrollOffset > 0 ? (
+              <Box ref={scrollBottomRef as React.Ref<never>}>
+                <Text color="yellow" bold>
+                  {` ↑${clampedScrollOffset} ↓ `}
+                </Text>
+              </Box>
+            ) : null}
+            <Box ref={clearRef as React.Ref<never>}>
+              <Text dimColor>{"Clear "}</Text>
+            </Box>
+            <Box ref={restartRef as React.Ref<never>}>
+              <Text dimColor>{"↻ "}</Text>
+            </Box>
+            <Box ref={closeRef as React.Ref<never>}>
+              <Text color={focused ? "cyan" : "gray"} bold>
+                {" × "}
+              </Text>
+            </Box>
           </Box>
         }
       />
@@ -205,20 +290,33 @@ export function TerminalPanel({
         )}
       </Box>
 
-      <Box>
-        <Text color={focused ? "cyan" : "gray"} bold>
-          {"❯ "}
-        </Text>
-        <Text>{truncateTail(draft, Math.max(4, innerWidth - 2))}</Text>
-        <Text inverse> </Text>
+      <Box justifyContent="space-between">
+        <Box flexShrink={1}>
+          <Text color={focused ? "cyan" : "gray"} bold>
+            {"❯ "}
+          </Text>
+          <Text>{truncateTail(draft, Math.max(4, innerWidth - 9))}</Text>
+          <Text inverse> </Text>
+        </Box>
+        <Box ref={runRef as React.Ref<never>} flexShrink={0}>
+          <Text
+            {...(draft.trim().length > 0
+              ? { color: "cyan" as const, bold: true }
+              : { dimColor: true as const })}
+          >
+            {" ⏎ Run"}
+          </Text>
+        </Box>
       </Box>
 
       <WorkbenchPaneFooter
-        {...(notice?.startsWith("Shell") ? { color: "red" } : {})}
+        {...(notice?.startsWith("Shell") && !notice.includes("restarted")
+          ? { color: "red" }
+          : {})}
       >
         {truncateHead(
           notice ??
-            `${status.detail} · Enter run · Ctrl+L clear · Esc blur · Ctrl+W close`,
+            `${status.detail} · Enter run · wheel scroll · Ctrl+L clear · Esc blur · Ctrl+W close`,
           innerWidth
         )}
       </WorkbenchPaneFooter>
@@ -226,15 +324,23 @@ export function TerminalPanel({
   );
 }
 
-function visibleOutputLines(
-  output: string,
-  limit: number,
-  maxWidth: number
-): string[] {
+function splitOutputLines(output: string): string[] {
   if (output.length === 0) return [];
   const lines = output.split("\n");
   if (lines.at(-1) === "") lines.pop();
-  return lines.slice(-limit).map((line) => truncateTail(line, maxWidth));
+  return lines;
+}
+
+function visibleOutputLines(
+  lines: readonly string[],
+  limit: number,
+  scrollOffset: number,
+  maxWidth: number
+): string[] {
+  if (lines.length === 0) return [];
+  const end = Math.max(0, lines.length - scrollOffset);
+  const start = Math.max(0, end - limit);
+  return lines.slice(start, end).map((line) => truncateTail(line, maxWidth));
 }
 
 function terminalStatus(snapshot: TuiTerminalSnapshot): {
@@ -296,42 +402,4 @@ function exitDescription(snapshot: TuiTerminalSnapshot): string {
   if (snapshot.exitCode !== null) return `code ${snapshot.exitCode}`;
   if (snapshot.exitSignal !== null) return `signal ${snapshot.exitSignal}`;
   return "without a status";
-}
-
-interface TerminalMouseClick {
-  x: number;
-  y: number;
-}
-
-function parseMouseClicks(input: string): TerminalMouseClick[] {
-  const clicks: TerminalMouseClick[] = [];
-  const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
-  for (const match of input.matchAll(pattern)) {
-    const button = Number(match[1]);
-    if (
-      match[4] === "M" &&
-      Number.isInteger(button) &&
-      (button & 64) === 0 &&
-      (button & 3) === 0
-    ) {
-      clicks.push({ x: Number(match[2]) - 1, y: Number(match[3]) - 1 });
-    }
-  }
-  return clicks;
-}
-
-function isClickInside(element: unknown, click: TerminalMouseClick): boolean {
-  if (!element) return false;
-  try {
-    const metrics = measureElement(element as never);
-    if (metrics.width <= 0 || metrics.height <= 0) return false;
-    return (
-      click.x >= metrics.x &&
-      click.x < metrics.x + metrics.width &&
-      click.y >= metrics.y &&
-      click.y < metrics.y + metrics.height
-    );
-  } catch {
-    return false;
-  }
 }

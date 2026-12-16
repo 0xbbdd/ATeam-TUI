@@ -1,9 +1,12 @@
-import { Box, Text, measureElement, useInput, useStdin } from "ink";
+import { Box, Text, useInput, useStdin } from "ink";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TuiRunSummary } from "./management.js";
 import {
   WorkbenchPaneFooter,
   WorkbenchPaneHeader,
+  getElementBounds,
+  isPointInside,
+  parseWorkbenchMouseEvents,
   truncateHead
 } from "./workbench-chrome.js";
 
@@ -116,6 +119,9 @@ export function SessionBrowser({
   const { stdin } = useStdin();
   const panelRef = useRef<unknown>(null);
   const closeRef = useRef<unknown>(null);
+  const newSessionRef = useRef<unknown>(null);
+  const refreshRef = useRef<unknown>(null);
+  const listRef = useRef<unknown>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const previousFocusedRef = useRef(false);
   const activeIndex = useMemo(
@@ -134,10 +140,42 @@ export function SessionBrowser({
     });
   }, [activeIndex, runs.length]);
 
+  const safeHeight = Math.max(3, height);
+  const safeWidth = Math.max(12, width);
+  const innerWidth = Math.max(6, safeWidth - 3);
+  const rowHeight = 2;
+  const visibleCount = Math.max(1, Math.floor((safeHeight - 4) / rowHeight));
+  const visibleStart = Math.max(
+    0,
+    Math.min(
+      Math.max(0, selectedIndex - Math.floor((visibleCount - 1) / 2)),
+      Math.max(0, runs.length - visibleCount)
+    )
+  );
+  const visibleRuns = runs.slice(visibleStart, visibleStart + visibleCount);
+
   const onFocusRef = useRef(onFocus);
   onFocusRef.current = onFocus;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onOpenRunRef = useRef(onOpenRun);
+  onOpenRunRef.current = onOpenRun;
+  const onNewSessionRef = useRef(onNewSession);
+  onNewSessionRef.current = onNewSession;
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const mouseStateRef = useRef({
+    runs,
+    visibleRuns,
+    visibleStart,
+    rowHeight
+  });
+  mouseStateRef.current = {
+    runs,
+    visibleRuns,
+    visibleStart,
+    rowHeight
+  };
 
   useLayoutEffect(() => {
     if (focused && !previousFocusedRef.current) onFocusRef.current();
@@ -147,12 +185,52 @@ export function SessionBrowser({
   useEffect(() => {
     const handleData = (chunk: Buffer | string): void => {
       const value = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (const click of parseMouseClicks(value)) {
-        if (isClickInside(closeRef.current, click)) {
+      for (const event of parseWorkbenchMouseEvents(value)) {
+        if (event.kind === "wheel-up" || event.kind === "wheel-down") {
+          if (isPointInside(panelRef.current, event)) {
+            const total = mouseStateRef.current.runs.length;
+            if (total > 0) {
+              const delta = event.kind === "wheel-up" ? -1 : 1;
+              setSelectedIndex((current) =>
+                Math.max(0, Math.min(total - 1, current + delta))
+              );
+            }
+          }
+          continue;
+        }
+        if (isPointInside(closeRef.current, event)) {
           onCloseRef.current();
           return;
         }
-        if (isClickInside(panelRef.current, click)) {
+        if (onNewSessionRef.current && isPointInside(newSessionRef.current, event)) {
+          onNewSessionRef.current();
+          return;
+        }
+        if (onRefreshRef.current && isPointInside(refreshRef.current, event)) {
+          onFocusRef.current();
+          onRefreshRef.current();
+          return;
+        }
+        const listBounds = getElementBounds(listRef.current);
+        if (
+          listBounds &&
+          event.x >= listBounds.x &&
+          event.x < listBounds.x + listBounds.width &&
+          event.y >= listBounds.y &&
+          event.y < listBounds.y + listBounds.height
+        ) {
+          const { visibleRuns: currentVisible, visibleStart: start, rowHeight: step } =
+            mouseStateRef.current;
+          const rowOffset = Math.floor((event.y - listBounds.y) / step);
+          const clickedRun = currentVisible[rowOffset];
+          onFocusRef.current();
+          if (clickedRun) {
+            setSelectedIndex(start + rowOffset);
+            onOpenRunRef.current(clickedRun);
+          }
+          return;
+        }
+        if (isPointInside(panelRef.current, event)) {
           onFocusRef.current();
           return;
         }
@@ -210,19 +288,6 @@ export function SessionBrowser({
     { isActive: focused }
   );
 
-  const safeHeight = Math.max(3, height);
-  const safeWidth = Math.max(12, width);
-  const innerWidth = Math.max(6, safeWidth - 3);
-  const rowHeight = 2;
-  const visibleCount = Math.max(1, Math.floor((safeHeight - 4) / rowHeight));
-  const visibleStart = Math.max(
-    0,
-    Math.min(
-      Math.max(0, selectedIndex - Math.floor((visibleCount - 1) / 2)),
-      Math.max(0, runs.length - visibleCount)
-    )
-  );
-  const visibleRuns = runs.slice(visibleStart, visibleStart + visibleCount);
   const controls = [
     "↑/↓",
     "Enter",
@@ -254,10 +319,24 @@ export function SessionBrowser({
         focused={focused}
         width={innerWidth}
         actions={
-          <Box ref={closeRef as React.Ref<never>}>
-            <Text color={focused ? "cyan" : "gray"} bold>
-              {" × "}
-            </Text>
+          <Box>
+            {onNewSession ? (
+              <Box ref={newSessionRef as React.Ref<never>}>
+                <Text color={focused ? "cyan" : "gray"} bold>
+                  {" + "}
+                </Text>
+              </Box>
+            ) : null}
+            {onRefresh ? (
+              <Box ref={refreshRef as React.Ref<never>}>
+                <Text dimColor>{"↻ "}</Text>
+              </Box>
+            ) : null}
+            <Box ref={closeRef as React.Ref<never>}>
+              <Text color={focused ? "cyan" : "gray"} bold>
+                {" × "}
+              </Text>
+            </Box>
           </Box>
         }
       />
@@ -268,54 +347,56 @@ export function SessionBrowser({
           <Text dimColor>Start a run from Chat.</Text>
         </Box>
       ) : (
-        visibleRuns.map((run, offset) => {
-          const index = visibleStart + offset;
-          const selected = index === selectedIndex;
-          const active = run.id === activeRunId;
-          const presentation = runStatusPresentation(run.status);
-          const marker = selected ? "›" : active ? "●" : " ";
-          const goal = truncateHead(
-            run.goal.trim() || "(untitled session)",
-            Math.max(4, innerWidth - 3)
-          );
-          const meta = truncateHead(
-            `${presentation.label} · ${formatRunTime(run.createdAt)} · ${run.id}`,
-            Math.max(4, innerWidth - 2)
-          );
-          return (
-            <Box
-              key={run.id}
-              flexDirection="column"
-              height={rowHeight}
-              width="100%"
-              {...(selected
-                ? { backgroundColor: focused ? "blue" as const : "gray" as const }
-                : {})}
-            >
-              <Text
-                wrap="truncate-end"
-                bold={selected || active}
+        <Box ref={listRef as React.Ref<never>} flexDirection="column">
+          {visibleRuns.map((run, offset) => {
+            const index = visibleStart + offset;
+            const selected = index === selectedIndex;
+            const active = run.id === activeRunId;
+            const presentation = runStatusPresentation(run.status);
+            const marker = selected ? "›" : active ? "●" : " ";
+            const goal = truncateHead(
+              run.goal.trim() || "(untitled session)",
+              Math.max(4, innerWidth - 3)
+            );
+            const meta = truncateHead(
+              `${presentation.label} · ${formatRunTime(run.createdAt)} · ${run.id}`,
+              Math.max(4, innerWidth - 2)
+            );
+            return (
+              <Box
+                key={run.id}
+                flexDirection="column"
+                height={rowHeight}
+                width="100%"
                 {...(selected
-                  ? { color: "black" as const }
-                  : active
-                    ? { color: "cyan" as const }
-                    : {})}
+                  ? { backgroundColor: focused ? "blue" as const : "gray" as const }
+                  : {})}
               >
-                {marker} <Text {...(selected ? { color: "black" } : { color: presentation.color })}>{presentation.icon}</Text>{" "}
-                {goal}
-              </Text>
-              <Text
-                wrap="truncate-end"
-                {...(selected
-                  ? { color: "black" as const }
-                  : { dimColor: true as const })}
-              >
-                {"   "}
-                {meta}
-              </Text>
-            </Box>
-          );
-        })
+                <Text
+                  wrap="truncate-end"
+                  bold={selected || active}
+                  {...(selected
+                    ? { color: "black" as const }
+                    : active
+                      ? { color: "cyan" as const }
+                      : {})}
+                >
+                  {marker} <Text {...(selected ? { color: "black" } : { color: presentation.color })}>{presentation.icon}</Text>{" "}
+                  {goal}
+                </Text>
+                <Text
+                  wrap="truncate-end"
+                  {...(selected
+                    ? { color: "black" as const }
+                    : { dimColor: true as const })}
+                >
+                  {"   "}
+                  {meta}
+                </Text>
+              </Box>
+            );
+          })}
+        </Box>
       )}
 
       <Box flexGrow={1} />
@@ -323,45 +404,4 @@ export function SessionBrowser({
     </Box>
   );
 
-}
-
-interface BrowserMouseClick {
-  x: number;
-  y: number;
-}
-
-function parseMouseClicks(input: string): BrowserMouseClick[] {
-  const clicks: BrowserMouseClick[] = [];
-  const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
-  for (const match of input.matchAll(pattern)) {
-    const button = Number(match[1]);
-    if (
-      match[4] === "M" &&
-      Number.isInteger(button) &&
-      (button & 64) === 0 &&
-      (button & 3) === 0
-    ) {
-      clicks.push({ x: Number(match[2]) - 1, y: Number(match[3]) - 1 });
-    }
-  }
-  return clicks;
-}
-
-function isClickInside(
-  element: unknown,
-  click: BrowserMouseClick
-): boolean {
-  if (!element) return false;
-  try {
-    const metrics = measureElement(element as never);
-    if (metrics.width <= 0 || metrics.height <= 0) return false;
-    return (
-      click.x >= metrics.x &&
-      click.x < metrics.x + metrics.width &&
-      click.y >= metrics.y &&
-      click.y < metrics.y + metrics.height
-    );
-  } catch {
-    return false;
-  }
 }

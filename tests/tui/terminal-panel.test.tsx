@@ -187,4 +187,90 @@ describe("TerminalPanel", () => {
     expect(process.stdout.listenerCount("data")).toBe(0);
     expect(process.stderr.listenerCount("data")).toBe(0);
   });
+
+  it("supports mouse Run, wheel scrollback, jump-to-bottom, Clear, Restart, and Close", async () => {
+    const first = new FakeTerminalProcess();
+    const second = new FakeTerminalProcess();
+    let spawns = 0;
+    const spawn = vi.fn<TuiTerminalSpawn>(() =>
+      (spawns++ === 0 ? first : second).asProcess()
+    );
+    const controller = new TuiTerminalController({
+      cwd: "/work/ateam",
+      maxOutputChars: 4_000,
+      spawn
+    });
+    const onClose = vi.fn();
+    const app = render(
+      <TerminalPanel
+        focused
+        height={9}
+        width={72}
+        controller={controller}
+        onFocus={() => {}}
+        onClose={onClose}
+      />
+    );
+
+    const clickMatch = (needle: string): void => {
+      const lines = frame(app).split("\n");
+      const rowIndex = lines.findIndex((line) => line.includes(needle));
+      const colIndex = lines[rowIndex]?.indexOf(needle) ?? -1;
+      expect(rowIndex).toBeGreaterThanOrEqual(0);
+      expect(colIndex).toBeGreaterThanOrEqual(0);
+      const col = colIndex + 1;
+      const row = rowIndex + 1;
+      app.stdin.write(`\u001B[<0;${col};${row}M\u001B[<0;${col};${row}m`);
+    };
+
+    await waitFor(() => expect(frame(app)).toContain("running"));
+
+    // Type a command and click the Run button to execute it.
+    app.stdin.write("pwd");
+    await waitFor(() => expect(frame(app)).toContain("pwd"));
+    clickMatch("Run");
+    await waitFor(() => expect(frame(app)).toContain("sent: pwd"));
+    expect(first.stdin.read()?.toString()).toBe("pwd\n");
+
+    // Emit 15 lines and scroll up with mouse wheel to see earlier output.
+    const lines = Array.from({ length: 15 }, (_, i) => `out-line-${i + 1}`).join("\n");
+    first.stdout.write(`${lines}\n`);
+    await waitFor(() => {
+      expect(frame(app)).toContain("out-line-15");
+      expect(frame(app)).not.toContain("out-line-1\n");
+    });
+
+    for (let i = 0; i < 5; i += 1) {
+      app.stdin.write("\u001B[<64;10;4M");
+    }
+    await waitFor(() => {
+      expect(frame(app)).toContain("out-line-1");
+      expect(frame(app)).toContain("↓");
+    });
+
+    // Click the scroll indicator to jump back to latest output.
+    clickMatch("↓");
+    await waitFor(() => {
+      expect(frame(app)).toContain("out-line-15");
+      expect(frame(app)).not.toContain("↓");
+    });
+
+    // Click Clear button.
+    clickMatch("Clear");
+    await waitFor(() => {
+      expect(frame(app)).toContain("Terminal cleared");
+      expect(frame(app)).not.toContain("out-line-15");
+    });
+
+    // Click Restart button (↻).
+    clickMatch("↻");
+    await waitFor(() => {
+      expect(spawn).toHaveBeenCalledTimes(2);
+      expect(frame(app)).toContain("Shell restarted");
+    });
+
+    // Click Close button (×).
+    clickMatch("×");
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
 });

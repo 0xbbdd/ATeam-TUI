@@ -1,4 +1,4 @@
-import { Box, Text, measureElement, useInput, useStdin } from "ink";
+import { Box, Text, useInput, useStdin } from "ink";
 import {
   useCallback,
   useEffect,
@@ -14,6 +14,9 @@ import type {
 import {
   WorkbenchPaneFooter,
   WorkbenchPaneHeader,
+  getElementBounds,
+  isPointInside,
+  parseWorkbenchMouseEvents,
   truncateHead
 } from "./workbench-chrome.js";
 
@@ -46,6 +49,15 @@ export function FileViewer({
   const { stdin } = useStdin();
   const panelRef = useRef<unknown>(null);
   const closeRef = useRef<unknown>(null);
+  const backRef = useRef<unknown>(null);
+  const parentRef = useRef<unknown>(null);
+  const editRef = useRef<unknown>(null);
+  const saveRef = useRef<unknown>(null);
+  const cancelRef = useRef<unknown>(null);
+  const hiddenRef = useRef<unknown>(null);
+  const refreshRef = useRef<unknown>(null);
+  const breadcrumbRef = useRef<unknown>(null);
+  const bodyRef = useRef<unknown>(null);
   const mountedRef = useRef(true);
   const directoryRequestRef = useRef(0);
   const fileRequestRef = useRef(0);
@@ -182,20 +194,27 @@ export function FileViewer({
 
   const selectedEntry = entries[selectedIndex];
 
+  const activateEntry = useCallback(
+    (entry: TuiFileEntry | undefined): void => {
+      if (!entry) return;
+      if (entry.type === "directory") {
+        fileRequestRef.current += 1;
+        setDirectory(entry.path);
+        setSelectedIndex(0);
+        setOpenFile(null);
+        setEditing(false);
+        setScrollOffset(0);
+        setMessage(EMPTY_MESSAGE);
+        return;
+      }
+      void openFileByPath(entry.path);
+    },
+    [openFileByPath]
+  );
+
   const activateSelected = useCallback((): void => {
-    if (!selectedEntry) return;
-    if (selectedEntry.type === "directory") {
-      fileRequestRef.current += 1;
-      setDirectory(selectedEntry.path);
-      setSelectedIndex(0);
-      setOpenFile(null);
-      setEditing(false);
-      setScrollOffset(0);
-      setMessage(EMPTY_MESSAGE);
-      return;
-    }
-    void openFileByPath(selectedEntry.path);
-  }, [openFileByPath, selectedEntry]);
+    activateEntry(selectedEntry);
+  }, [activateEntry, selectedEntry]);
 
   const beginEditing = useCallback((): void => {
     if (openFile) {
@@ -278,6 +297,13 @@ export function FileViewer({
     setMessage(EMPTY_MESSAGE);
   }, [directory]);
 
+  const closeOpenFile = useCallback((): void => {
+    setOpenFile(null);
+    setEditing(false);
+    setScrollOffset(0);
+    setMessage(EMPTY_MESSAGE);
+  }, []);
+
   const closeViewer = useCallback((): void => {
     onClose?.();
   }, [onClose]);
@@ -285,6 +311,21 @@ export function FileViewer({
   const editorCursor = useMemo(
     () => cursorLineColumn(draft, cursor),
     [cursor, draft]
+  );
+
+  const content = editing ? draft : (openFile?.content ?? "");
+  const contentLines = content.split("\n");
+  const maxLineNumberWidth = Math.max(3, String(contentLines.length).length);
+  const maxScrollOffset = Math.max(0, contentLines.length - bodyRows);
+  const effectiveScrollOffset = Math.min(scrollOffset, maxScrollOffset);
+  const visibleLines = contentLines.slice(
+    effectiveScrollOffset,
+    effectiveScrollOffset + bodyRows
+  );
+  const listWindowStart = Math.max(0, selectedIndex - bodyRows + 1);
+  const visibleEntries = entries.slice(
+    listWindowStart,
+    listWindowStart + bodyRows
   );
 
   useEffect(() => {
@@ -302,16 +343,172 @@ export function FileViewer({
   onFocusRef.current = onFocus;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const mouseStateRef = useRef({
+    openFile,
+    editing,
+    directory,
+    entries,
+    visibleEntries,
+    listWindowStart,
+    draft,
+    contentLines,
+    maxLineNumberWidth,
+    maxScrollOffset,
+    effectiveScrollOffset,
+    activateEntry,
+    beginEditing,
+    cancelEditing,
+    saveFile,
+    refresh,
+    goToParent,
+    closeOpenFile
+  });
+  mouseStateRef.current = {
+    openFile,
+    editing,
+    directory,
+    entries,
+    visibleEntries,
+    listWindowStart,
+    draft,
+    contentLines,
+    maxLineNumberWidth,
+    maxScrollOffset,
+    effectiveScrollOffset,
+    activateEntry,
+    beginEditing,
+    cancelEditing,
+    saveFile,
+    refresh,
+    goToParent,
+    closeOpenFile
+  };
 
   useEffect(() => {
     const handleData = (chunk: Buffer | string): void => {
       const input = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (const click of parseMouseClicks(input)) {
-        if (isClickInside(closeRef.current, click)) {
+      for (const event of parseWorkbenchMouseEvents(input)) {
+        if (event.kind === "wheel-up" || event.kind === "wheel-down") {
+          if (isPointInside(panelRef.current, event)) {
+            const currentState = mouseStateRef.current;
+            if (currentState.openFile) {
+              const delta = event.kind === "wheel-up" ? -3 : 3;
+              setScrollOffset((offset) =>
+                Math.max(
+                  0,
+                  Math.min(currentState.maxScrollOffset, offset + delta)
+                )
+              );
+            } else if (currentState.entries.length > 0) {
+              const delta = event.kind === "wheel-up" ? -1 : 1;
+              setSelectedIndex((index) =>
+                Math.max(
+                  0,
+                  Math.min(currentState.entries.length - 1, index + delta)
+                )
+              );
+            }
+          }
+          continue;
+        }
+        if (isPointInside(closeRef.current, event)) {
           onCloseRef.current?.();
           return;
         }
-        if (isClickInside(panelRef.current, click)) {
+        const currentState = mouseStateRef.current;
+        if (currentState.openFile && currentState.editing) {
+          if (isPointInside(saveRef.current, event)) {
+            onFocusRef.current?.();
+            void currentState.saveFile();
+            return;
+          }
+          if (isPointInside(cancelRef.current, event)) {
+            onFocusRef.current?.();
+            currentState.cancelEditing();
+            return;
+          }
+        } else if (currentState.openFile) {
+          if (isPointInside(backRef.current, event)) {
+            onFocusRef.current?.();
+            currentState.closeOpenFile();
+            return;
+          }
+          if (
+            !currentState.openFile.binary &&
+            !currentState.openFile.truncated &&
+            isPointInside(editRef.current, event)
+          ) {
+            onFocusRef.current?.();
+            currentState.beginEditing();
+            return;
+          }
+          if (isPointInside(refreshRef.current, event)) {
+            onFocusRef.current?.();
+            currentState.refresh();
+            return;
+          }
+        } else {
+          if (
+            currentState.directory !== "." &&
+            isPointInside(parentRef.current, event)
+          ) {
+            onFocusRef.current?.();
+            currentState.goToParent();
+            return;
+          }
+          if (isPointInside(hiddenRef.current, event)) {
+            onFocusRef.current?.();
+            setShowHidden((value) => !value);
+            return;
+          }
+          if (isPointInside(refreshRef.current, event)) {
+            onFocusRef.current?.();
+            currentState.refresh();
+            return;
+          }
+        }
+        if (isPointInside(breadcrumbRef.current, event)) {
+          onFocusRef.current?.();
+          if (currentState.openFile && !currentState.editing) {
+            currentState.closeOpenFile();
+          } else if (!currentState.openFile && currentState.directory !== ".") {
+            currentState.goToParent();
+          }
+          return;
+        }
+        const bodyBounds = getElementBounds(bodyRef.current);
+        if (
+          bodyBounds &&
+          event.x >= bodyBounds.x &&
+          event.x < bodyBounds.x + bodyBounds.width &&
+          event.y >= bodyBounds.y &&
+          event.y < bodyBounds.y + bodyBounds.height
+        ) {
+          onFocusRef.current?.();
+          const rowOffset = event.y - bodyBounds.y;
+          if (!currentState.openFile) {
+            const entry = currentState.visibleEntries[rowOffset];
+            if (entry) {
+              setSelectedIndex(currentState.listWindowStart + rowOffset);
+              currentState.activateEntry(entry);
+            }
+          } else if (currentState.editing) {
+            const targetLine = Math.max(
+              0,
+              Math.min(
+                currentState.contentLines.length - 1,
+                currentState.effectiveScrollOffset + rowOffset
+              )
+            );
+            const prefixWidth = currentState.maxLineNumberWidth + 3;
+            const targetColumn = Math.max(0, event.x - bodyBounds.x - prefixWidth);
+            setCursor(
+              offsetFromLineColumn(currentState.draft, targetLine, targetColumn)
+            );
+          }
+          return;
+        }
+        if (isPointInside(panelRef.current, event)) {
           onFocusRef.current?.();
           return;
         }
@@ -455,21 +652,6 @@ export function FileViewer({
     { isActive: focused }
   );
 
-  const content = editing ? draft : (openFile?.content ?? "");
-  const contentLines = content.split("\n");
-  const maxLineNumberWidth = Math.max(3, String(contentLines.length).length);
-  const maxScrollOffset = Math.max(0, contentLines.length - bodyRows);
-  const effectiveScrollOffset = Math.min(scrollOffset, maxScrollOffset);
-  const visibleLines = contentLines.slice(
-    effectiveScrollOffset,
-    effectiveScrollOffset + bodyRows
-  );
-  const listWindowStart = Math.max(0, selectedIndex - bodyRows + 1);
-  const visibleEntries = entries.slice(
-    listWindowStart,
-    listWindowStart + bodyRows
-  );
-
   let defaultHint: string;
   if (!controller) {
     defaultHint = "File controller is not connected.";
@@ -511,20 +693,74 @@ export function FileViewer({
         focused={focused}
         width={innerWidth}
         actions={
-          <Box ref={closeRef as React.Ref<never>}>
-            <Text color={focused ? "cyan" : "gray"} bold>
-              {" × "}
-            </Text>
-            <Text dimColor>Ctrl+W</Text>
+          <Box>
+            {openFile && editing ? (
+              <>
+                <Box ref={saveRef as React.Ref<never>}>
+                  <Text color="green" bold>
+                    {" Save "}
+                  </Text>
+                </Box>
+                <Box ref={cancelRef as React.Ref<never>}>
+                  <Text dimColor>{"Cancel "}</Text>
+                </Box>
+              </>
+            ) : openFile ? (
+              <>
+                <Box ref={backRef as React.Ref<never>}>
+                  <Text color={focused ? "cyan" : "gray"} bold>
+                    {" ← "}
+                  </Text>
+                </Box>
+                {!openFile.binary && !openFile.truncated ? (
+                  <Box ref={editRef as React.Ref<never>}>
+                    <Text color="cyan">{"Edit "}</Text>
+                  </Box>
+                ) : null}
+                <Box ref={refreshRef as React.Ref<never>}>
+                  <Text dimColor>{"↻ "}</Text>
+                </Box>
+              </>
+            ) : (
+              <>
+                {directory !== "." ? (
+                  <Box ref={parentRef as React.Ref<never>}>
+                    <Text color={focused ? "cyan" : "gray"} bold>
+                      {" .. "}
+                    </Text>
+                  </Box>
+                ) : null}
+                <Box ref={hiddenRef as React.Ref<never>}>
+                  <Text {...(showHidden ? { color: "cyan" as const, bold: true } : { dimColor: true as const })}>
+                    {".* "}
+                  </Text>
+                </Box>
+                <Box ref={refreshRef as React.Ref<never>}>
+                  <Text dimColor>{"↻ "}</Text>
+                </Box>
+              </>
+            )}
+            <Box ref={closeRef as React.Ref<never>}>
+              <Text color={focused ? "cyan" : "gray"} bold>
+                {" × "}
+              </Text>
+            </Box>
           </Box>
         }
       />
 
-      <Text dimColor wrap="truncate-middle">
-        {rootLabel} / {location}
-      </Text>
+      <Box ref={breadcrumbRef as React.Ref<never>}>
+        <Text dimColor wrap="truncate-middle">
+          {rootLabel} / {location}
+        </Text>
+      </Box>
 
-      <Box flexDirection="column" flexGrow={1} overflow="hidden">
+      <Box
+        ref={bodyRef as React.Ref<never>}
+        flexDirection="column"
+        flexGrow={1}
+        overflow="hidden"
+      >
         {!controller ? (
           <Text color="red" wrap="truncate-end">
             File controller is not connected.
@@ -687,43 +923,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-interface MouseClick {
-  x: number;
-  y: number;
-}
-
-function parseMouseClicks(input: string): MouseClick[] {
-  const clicks: MouseClick[] = [];
-  const pattern = /\u001B\[<(\d+);(\d+);(\d+)([Mm])/g;
-  for (const match of input.matchAll(pattern)) {
-    const button = Number(match[1]);
-    const column = Number(match[2]);
-    const row = Number(match[3]);
-    const eventType = match[4];
-    if (
-      eventType === "M" &&
-      Number.isInteger(button) &&
-      (button & 64) === 0 &&
-      (button & 3) === 0
-    ) {
-      clicks.push({ x: column - 1, y: row - 1 });
-    }
+function offsetFromLineColumn(
+  content: string,
+  targetLine: number,
+  targetColumn: number
+): number {
+  const lines = content.split("\n");
+  const lineIndex = Math.max(0, Math.min(lines.length - 1, targetLine));
+  let offset = 0;
+  for (let i = 0; i < lineIndex; i += 1) {
+    offset += (lines[i]?.length ?? 0) + 1;
   }
-  return clicks;
-}
-
-function isClickInside(element: unknown, click: MouseClick): boolean {
-  if (!element) return false;
-  try {
-    const metrics = measureElement(element as never);
-    if (metrics.width <= 0 || metrics.height <= 0) return false;
-    return (
-      click.x >= metrics.x &&
-      click.x < metrics.x + metrics.width &&
-      click.y >= metrics.y &&
-      click.y < metrics.y + metrics.height
-    );
-  } catch {
-    return false;
-  }
+  const lineLength = lines[lineIndex]?.length ?? 0;
+  return offset + Math.max(0, Math.min(lineLength, targetColumn));
 }

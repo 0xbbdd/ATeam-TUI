@@ -169,4 +169,81 @@ describe("FileViewer", () => {
       expect(frame(app)).toContain("Files");
     });
   });
+
+  it("supports mouse navigation, hidden toggle, wheel scrolling, and Edit/Save/Back buttons", async () => {
+    const root = await makeRoot();
+    await mkdir(join(root, "src"));
+    await writeFile(join(root, ".secret"), "hidden-data\n");
+    const longContent = Array.from({ length: 20 }, (_, i) => `line-${i + 1}`).join("\n");
+    await writeFile(join(root, "src", "notes.txt"), longContent);
+    const onFocus = vi.fn();
+    const app = render(
+      <FileViewer
+        controller={createFileController(root)}
+        root={root}
+        focused
+        height={12}
+        width={60}
+        onFocus={onFocus}
+      />
+    );
+
+    const clickMatch = (needle: string): void => {
+      const lines = frame(app).split("\n");
+      const rowIndex = lines.findIndex((line) => line.includes(needle));
+      const colIndex = lines[rowIndex]?.indexOf(needle) ?? -1;
+      expect(rowIndex).toBeGreaterThanOrEqual(0);
+      expect(colIndex).toBeGreaterThanOrEqual(0);
+      const col = colIndex + 1;
+      const row = rowIndex + 1;
+      app.stdin.write(`\u001B[<0;${col};${row}M\u001B[<0;${col};${row}m`);
+    };
+
+    await waitFor(() => expect(frame(app)).toContain("src/"));
+    expect(frame(app)).not.toContain(".secret");
+
+    // Click .* to show hidden files.
+    clickMatch(".*");
+    await waitFor(() => expect(frame(app)).toContain(".secret"));
+
+    // Click src/ directory row to enter it.
+    clickMatch("src/");
+    await waitFor(() => expect(frame(app)).toContain("notes.txt"));
+
+    // Click notes.txt row to open file preview.
+    clickMatch("notes.txt");
+    await waitFor(() => {
+      expect(frame(app)).toContain("line-1");
+      expect(frame(app)).not.toContain("line-15");
+    });
+
+    // Wheel down over file preview scrolls down to later lines.
+    for (let i = 0; i < 6; i += 1) {
+      app.stdin.write("\u001B[<65;10;6M");
+    }
+    await waitFor(() => expect(frame(app)).toContain("line-15"));
+
+    // Click Edit button, type text, click Save button.
+    clickMatch("Edit");
+    await waitFor(() => expect(frame(app)).toContain("Save"));
+    app.stdin.write("!");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    clickMatch("Save");
+    await waitFor(async () => {
+      expect(await readFile(join(root, "src", "notes.txt"), "utf8")).toBe(
+        `${longContent}!`
+      );
+      expect(frame(app)).toContain("Saved");
+      expect(frame(app)).toContain("←");
+    });
+
+    // Click ← button to return to src/ directory, then click .. to return to root.
+    clickMatch("←");
+    await waitFor(() => {
+      expect(frame(app)).toContain("notes.txt");
+      expect(frame(app)).toContain("..");
+    });
+    clickMatch("..");
+    await waitFor(() => expect(frame(app)).toContain("src/"));
+  });
 });

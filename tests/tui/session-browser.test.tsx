@@ -207,4 +207,67 @@ describe("SessionBrowser", () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(onFocus).not.toHaveBeenCalled();
   });
+
+  it("supports clicking rows, header actions (+, refresh, close), and wheel scrolling", async () => {
+    const onOpenRun = vi.fn();
+    const onRefresh = vi.fn();
+    const onNewSession = vi.fn();
+    const onClose = vi.fn();
+    const onFocus = vi.fn();
+    const app = render(
+      <SessionBrowser
+        runs={runs}
+        activeRunId="run-complete"
+        focused={false}
+        height={12}
+        width={54}
+        onOpenRun={onOpenRun}
+        onFocus={onFocus}
+        onClose={onClose}
+        onRefresh={onRefresh}
+        onNewSession={onNewSession}
+      />
+    );
+
+    const clickMatch = (needle: string): void => {
+      const lines = frame(app).split("\n");
+      const rowIndex = lines.findIndex((line) => line.includes(needle));
+      const colIndex = lines[rowIndex]?.indexOf(needle) ?? -1;
+      expect(rowIndex).toBeGreaterThanOrEqual(0);
+      expect(colIndex).toBeGreaterThanOrEqual(0);
+      const col = colIndex + 1;
+      const row = rowIndex + 1;
+      app.stdin.write(`\u001B[<0;${col};${row}M\u001B[<0;${col};${row}m`);
+    };
+
+    await waitFor(() => expect(frame(app)).toContain("Implement the session"));
+
+    // Click second session row directly -> focuses and opens that session.
+    clickMatch("Implement the session");
+    await waitFor(() => {
+      expect(onFocus).toHaveBeenCalled();
+      expect(onOpenRun).toHaveBeenCalledWith(runs[1]);
+    });
+
+    // Wheel down over the panel moves selection to the third session.
+    app.stdin.write("\u001B[<65;5;5M");
+    await waitFor(() =>
+      expect(lineContaining(frame(app), "Investigate a very")).toContain("›")
+    );
+    // Wheel up moves selection back to the second session.
+    app.stdin.write("\u001B[<64;5;5M");
+    await waitFor(() =>
+      expect(lineContaining(frame(app), "Implement the session")).toContain("›")
+    );
+
+    // Click header action buttons: +, ↻, ×.
+    clickMatch("+");
+    await waitFor(() => expect(onNewSession).toHaveBeenCalledTimes(1));
+
+    clickMatch("↻");
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+
+    clickMatch("×");
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
 });

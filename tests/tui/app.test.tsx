@@ -1126,6 +1126,10 @@ describe("ATeam TUI management workbench", () => {
     app.stdin.write("echo ok");
     app.stdin.write("\r");
     await waitFor(() => expect(frame(app)).toContain("sent: echo ok"));
+
+    // Clicking inside the central Chat area returns focus to main Chat.
+    clickText(app, "Ask the planner");
+    await waitFor(() => expect(frame(app)).not.toContain("Terminal focused"));
   });
 
   it("does not quit when the terminal is opened and Escape or q arrives immediately", async () => {
