@@ -29,16 +29,19 @@ Chat with a Planner, orchestrate isolated Workers & Reviewers, browse files, run
 
 ## ✨ Why ATeam-TUI?
 
-Most coding agents lock you into a single CLI loop or dump raw orchestration JSON into your terminal. **ATeam-TUI** gives you a crisp, Codex-inspired terminal workbench where you only ever talk to the **Planner**, while deterministic orchestration handles task graphs, git worktree isolation, reviews, and permissions behind the scenes.
+Most coding agents lock you into a single CLI loop or dump raw orchestration JSON into your terminal. **ATeam-TUI** gives you a crisp, Codex-inspired terminal workbench where you talk to the **Planner** by default, while deterministic orchestration handles task graphs, git worktree isolation, reviews, and permissions behind the scenes — plus direct access to any **Worker** inside a Task Group whenever you want to jump in.
 
 | Capability | What You Get |
 |---|---|
 | 💬 **Chat-First Workbench** | Opens directly into a clean conversation screen; click **`⚙ Settings`** (or `/settings`) for `Dashboard`, `Config`, `Agents`, `Runs`, `Plugins`, and `Memory`. |
 | ⚡ **Smart Routing & Token Streaming** | Conversational questions get direct, token-by-token streamed answers from the Planner (`▍`); repository tasks automatically delegate to parallel Workers. |
+| 🔀 **Mid-Turn Steer (`Enter`) & Queue (`Tab`)** | Never wait idly while a run is busy: press **`Enter`** to **steer** (interrupts & redirects right after the active tool call finishes), or press **`Tab`** to **queue** follow-ups to auto-run once the current turn completes. |
+| 👥 **Task Groups & Direct Worker Chat** | Each session acts as a **Task Group** in **`Sessions`** (`Ctrl+B`): spawned Workers & `/btw` observers nest automatically under the active group — click any worker (or `/worker <id>`) to chat directly, and `/planner` to return. |
+| 🔭 **`/btw` Concurrent Observer** | Ask `/btw [question]` at any time while agents are working to dispatch a read-only observer worker that reports live progress & state without interrupting the active run. |
 | ⏳ **Live Actor & Elapsed Indicator** | Animated Braille spinner + real-time elapsed timer clearly showing whether **`Planner`**, **`Worker (<role>)`**, or **`Reviewer`** is currently active. |
-| 🖱️ **Full Mouse & Drag-to-Copy** | Clickable headers, lists, file tree, and terminal controls; independent wheel scrolling per pane; **click-and-drag conversation text to auto-copy** (OSC 52 + native clipboard). |
+| 🖱️ **Full Mouse & Drag-to-Copy** | Clickable headers, Task Group trees, file browser, and terminal controls; independent wheel scrolling per pane; **click-and-drag conversation text to auto-copy** (OSC 52 + native clipboard). |
 | 🗂️ **Chat-Scoped Workbench Docks** | Toggle **`Sessions`** (left), **`Files`** browser/editor (right), and a detached **`Terminal`** drawer (bottom) right inside Chat. |
-| 🧠 **Persistent Sessions & Memory** | SQLite-backed multi-turn sessions with history compaction plus scoped agent memories (`global`, `project`, `session`, `role`) via `/remember` & `/forget`. |
+| 🧠 **LLM Context Compaction & Memory** | SQLite-backed multi-turn sessions with **LLM semantic summarization**, token-level budget tracking (`ctx`), historical tool/code compression, manual `/compact [focus]`, and scoped memories (`global`, `project`, `session`, `role`). |
 | 🎨 **Theme Interface** | First-class **`system`**, **`dark`**, and **`light`** themes via `/theme` or the `Config` tab. |
 | 🧩 **Versioned Plugins & Web UI** | Local plugin ecosystem with semver versioning, update checks, rollback, pinning, auto-update policies, and a bundled local Web UI (`@ateam/builtin-web-ui`). |
 
@@ -105,7 +108,8 @@ flowchart TD
     TUI -.-> Plugins["Plugin Host & Built-in Web UI"]
 ```
 
-- **Single User Touchpoint**: Only the Planner communicates with you; worker chatter and raw JSON protocol payloads stay neatly managed in background task state.
+- **Task-Group Centered UX**: The Planner stays your primary touchpoint (raw orchestration JSON stays in background state), while every spawned Worker and `/btw` observer automatically registers under the active Task Group so you can inspect or chat directly on demand.
+- **Tool-Call-Aware Steering & Context Compaction**: Tool lifecycle updates (`tool.started` / `tool.finished`) let `Enter` steer cleanly at tool-call boundaries; LLM semantic compaction + historical tool/code trimming keeps long sessions within token budgets.
 - **Process-Isolated Terminal**: The integrated Terminal drawer spawns in its own POSIX session so subshells never interfere with the parent TUI's controlling TTY.
 - **Dual ACP Support**: Speaks ACP v1 and ACP v2 downstream to agent harnesses, while retaining an embeddable upstream ACP v1/v2 router for library consumers.
 
@@ -136,8 +140,8 @@ Inspect health, install missing harnesses, or update existing ones directly from
 
 | Surface | Mouse Operations |
 |---|---|
-| **Chat Transcript** | Wheel scroll history · **Click + drag** to highlight & auto-copy to clipboard · Click empty area to refocus Chat |
-| **Sessions Dock** | Click session row to open · Click `+` (new), `↻` (refresh), `×` (close) · Wheel scroll list |
+| **Chat Transcript** | Wheel scroll history · **Click + drag** to highlight & auto-copy to clipboard · Click `← Planner`, `[×]` (dismiss BTW card), `[Clear]` (empty queue) · Click empty area to refocus Chat |
+| **Sessions Dock (Task Groups)** | Click Task Group root for Planner chat · Click nested Worker / `◎` BTW child row to chat directly · Click `+` (new), `↻` (refresh), `×` (close) · Wheel scroll tree |
 | **Files Dock** | Click folder/file to navigate & preview · Click `..`, `←`, `.*` (hidden), `Edit`, `Save`, `Cancel`, `↻`, `×` · Click line in editor to move cursor · Wheel scroll |
 | **Terminal Dock** | Click `⏎ Run` to execute draft · Click `Clear`, `↻` (restart), `×` (close) · Wheel scroll output history & click `↑N ↓` to jump to live bottom |
 | **Top Bar & Settings** | Click `Sessions` / `Files` / `Terminal` toggles (Chat only) · Click `⚙ Settings` / `← Chat` · Click Settings tabs & action buttons |
@@ -146,7 +150,9 @@ Inspect health, install missing harnesses, or update existing ones directly from
 
 | Context | Shortcut | Action |
 |---|---|---|
-| **Chat Composer** | `Enter` / `Ctrl+J` | Send prompt / Insert newline |
+| **Chat Composer (Idle)** | `Enter` / `Ctrl+J` | Send prompt / Insert newline |
+| **Chat Composer (Busy)** | `Enter` | **Steer** — interrupts & injects right after the current tool call finishes (immediately if no tool call is running) |
+| **Chat Composer (Busy)** | `Tab` | **Queue** — queues the prompt and auto-sends once the current turn completes |
 | **Chat Composer** | `Ctrl+A` / `Ctrl+E` | Move to line start / line end |
 | **Chat Composer** | `Ctrl+U` / `Ctrl+K` | Kill to line start / line end |
 | **Chat Composer** | `Ctrl+W` / `Alt+B` / `Alt+F` | Delete previous word / Jump word left & right |
@@ -161,7 +167,13 @@ Inspect health, install missing harnesses, or update existing ones directly from
 | Command | Description |
 |---|---|
 | `/help` | Show available commands and shortcuts |
-| `/new` | Start a fresh conversation |
+| `/new` | Start a fresh Task Group / conversation |
+| `/compact [focus]` | Manually compact session context via LLM semantic summary (with optional focus hint) |
+| `/steer <text>` (`/s <text>`) | Steer the active turn (interrupts right after current tool call completes) |
+| `/queue [text \| clear]` | Queue a prompt for after the current turn, inspect the queue, or clear it |
+| `/btw [question]` | Dispatch a concurrent read-only observer worker to inspect live session status without interrupting |
+| `/worker [taskId]` | List Task Group workers or jump into direct chat with a specific worker |
+| `/planner` | Return from direct Worker Chat back to the Planner conversation |
 | `/settings`, `/dashboard`, `/config`, `/agents`, `/runs`, `/plugins`, `/memory` | Jump directly to Settings views |
 | `/sessions`, `/files`, `/terminal` | Toggle Chat workbench docks |
 | `/theme [system \| dark \| light]` | Inspect or switch color theme |
@@ -277,7 +289,7 @@ pnpm check       # Run typecheck + test + build
 ## ⚠️ Current Limitations
 
 - ACP v2 is a Preview protocol and the SDK version is pinned.
-- One active prompt turn per session.
+- One active Planner prompt turn per session at a time (follow-up prompts can be queued with `Tab`, steered right after the active tool call with `Enter`, or inspected concurrently via `/btw` and direct Worker chat).
 - Worker-to-worker direct communication is not supported.
 - `runBudgetUSD` is reserved in config and not yet enforced.
 - Automatic git worktree merge is not yet implemented.
