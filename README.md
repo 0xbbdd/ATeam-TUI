@@ -275,43 +275,28 @@ ATEAM_WEB_TOKEN=change-me
 
 ---
 
-## 📊 Benchmarks & Mainstream Agent Comparison
+## 📊 Agent Capabilities & Benchmark Readiness
 
-ATeam-TUI includes a non-interactive headless runner (`ateam run`) with incremental JSONL trajectory recording (`--trace`), ephemeral per-task isolation, forced shared workspace mode (`--workspace shared`), unified `git diff` capture (`--diff-out`), and ready-to-use adapters for **Terminal-Bench** and **SWE-bench** (see [`benchmarks/README.md`](benchmarks/README.md)).
+ATeam-TUI is a multi-agent orchestration workbench built on ACP v1/v2. Rather than replacing your favorite coding agent, it orchestrates heterogeneous harnesses (`agy`, `codex`, `claude`, `opencode`, or custom ACP agents) into a deterministic `Planner → Worker(s) → Reviewer` team, with a full non-interactive benchmark CLI (`ateam run`, incremental JSONL trajectory export, and ready-to-use adapters in [`benchmarks/README.md`](benchmarks/README.md)).
 
-<p align="center">
-  <img src="./assets/benchmark-results.png" alt="ATeam-TUI Headless Benchmark Evaluation (SWE-bench Verified & Terminal-Bench Core)" width="100%" />
-</p>
+### Mainstream Agent Capabilities Comparison
 
-<p align="center">
-  <img src="./assets/agent-comparison.png" alt="ATeam-TUI vs. Mainstream CLI & Coding Agents — Benchmarks & Capabilities" width="100%" />
-</p>
+| Capability | **ATeam-TUI** | **Claude Code** | **Codex CLI** | **MiniMax Code** | **OpenCode** | **GitHub Copilot** | **Antigravity (AGY)** |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Planner → Worker(s) → Reviewer DAG** | ✅ Native | ◐ Subagents | ◐ Subagents | ◐ Multi-step | ◐ Subagents | ◐ Agent Mode | ✅ Native |
+| **Multi-Harness ACP v1/v2 Mixing** | ✅ Native | ❌ Single | ❌ Single | ❌ Single | ◐ Multi-LLM | ◐ Multi-LLM | ◐ ACP / MCP |
+| **Live Steer (`Enter`) / Queue (`Tab`) / `/btw`** | ✅ Native | ◐ Steer/Queue | ◐ Queue | ◐ Mid-turn | ◐ Queue | ◐ Chat | ✅ Native |
+| **Task Group & Direct Worker Chat** | ✅ Native | ◐ Subagent | ❌ | ❌ | ◐ Sessions | ❌ | ✅ Native |
+| **Integrated TUI Docks (Sessions / Files / Terminal)** | ✅ Native | ◐ TUI | ◐ TUI | ◐ TUI | ✅ TUI | ✅ IDE / CLI | ✅ IDE / CLI |
+| **Hot-Pluggable Plugins + Built-in Web UI** | ✅ Native | ◐ Plugins/MCP | ◐ MCP | ◐ MCP | ✅ Plugins | ✅ Extensions | ✅ Plugins/MCP |
+| **Cross-Session Memory & Semantic `/compact`** | ✅ Native | ✅ Native | ◐ Compact | ✅ Native | ◐ Compact | ◐ Memory | ✅ Native |
+| **Headless Benchmark CLI + JSONL Trace** | ✅ `ateam run` | ✅ `-p` | ✅ `exec` | ✅ Headless | ✅ Headless | ✅ CLI | ✅ Headless |
 
-### Terminal-Bench Core (`terminal-bench-core==0.1.1`)
+> Legend: `✅` Native full support · `◐` Partial / single-harness / IDE-only · `❌` Not built-in.
 
-Evaluated across 5 official tasks spanning Easy, Medium, and Hard difficulties (`agy` Planner → `codex` Worker & Reviewer, `ateam run --workspace shared --permission allow`, scored by each task's official `tests/test_outputs.py` via `pytest` in isolated per-task sandboxes):
+### Benchmark Evaluation (Full-Suite Comparison)
 
-| Task ID | Difficulty | Category | Official `pytest` | Plan Tasks | Unique Tool Calls | Latency |
-|---|---|---|---:|---:|---:|---:|
-| `hello-world` | Easy | `file-operations` | **PASS** | 1 | 4 | 41.9s |
-| `csv-to-parquet` | Easy | `data-science` | **PASS** | 1 | 9 | 69.8s |
-| `heterogeneous-dates` | Medium | `file-operations` | **PASS** | 1 | 11 | 88.2s |
-| `sqlite-db-truncate` | Medium | `debugging` | **PASS** | 1 | 14 | 150.6s |
-| `organization-json-generator` | Hard | `file-operations` | **PASS** | 1 | 15 | 142.5s |
-| **Total (5 tasks)** | — | — | **5 / 5 (100.0%)** | **1.0 avg** | **10.6 avg** | **98.6s avg** |
-
-### SWE-bench Verified (`SWE-bench/SWE-bench_Verified`, 3-Instance Pilot)
-
-Pilot run on the first 3 instances (`agy` Planner → `codex` Worker & Reviewer, `ateam run --workspace shared --permission allow --timeout 600`):
-
-| Instance ID | Status | Plan Tasks | Unique Tool Calls | Patch Size | Latency | Core Diff vs. Official Gold Patch |
-|---|---|---:|---:|---:|---:|---|
-| `astropy__astropy-12907` | **Completed** | 1 | 37 | 3,287 B | 410.5s | Exact match (`separable.py`) + regression tests |
-| `astropy__astropy-13033` | **Completed** | 1 | 57 | 4,390 B | 367.3s | Exact match (`core.py`) + regression tests |
-| `astropy__astropy-13236` | **Completed** | 1 | 57 | 6,283 B | 363.4s | Exact match (`table.py`) + regression tests |
-| **Total (3 tasks)** | **3 / 3 (100%)** | **1.0 avg** | **50.3 avg** | **3 / 3 patches** | **380.4s avg** | **3 / 3 core patches match official Gold Patch**\* |
-
-> \*Note: All 3 SWE-bench patches were generated end-to-end by `ateam run` and verified line-by-line against the official Gold Patches; full container-based `swebench.harness.run_evaluation` scoring requires Docker daemon connectivity to `registry-1.docker.io`. See [`benchmarks/README.md`](benchmarks/README.md) to reproduce both suites or run larger batches.
+> Full-suite evaluation of **ATeam-TUI** (`planner + worker + reviewer = codex / deepseek-v4.1-flash`) on **SWE-bench Verified (500 tasks)** and **Terminal-Bench Core (80 tasks)** will be published here upon completion alongside published public leaderboard baselines for Codex, Claude Code, MiniMax Code, OpenCode, GitHub Copilot, and Antigravity. See [`benchmarks/README.md`](benchmarks/README.md) for the exact runners and JSONL trajectory format.
 
 ---
 

@@ -33,6 +33,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import shlex
@@ -40,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -166,16 +168,30 @@ def build_ateam_command(
     return cmd
 
 
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _repo_lock(repo: str) -> threading.Lock:
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(repo)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[repo] = lock
+        return lock
+
+
 def ensure_repo_cache(repo: str, repo_cache: Path) -> Path:
     repo_cache.mkdir(parents=True, exist_ok=True)
     safe_name = repo.replace("/", "__") + ".git"
     bare_dir = repo_cache / safe_name
-    if not bare_dir.exists():
-        url = f"https://github.com/{repo}.git"
-        subprocess.run(
-            ["git", "clone", "--bare", url, str(bare_dir)],
-            check=True,
-        )
+    with _repo_lock(repo):
+        if not bare_dir.exists():
+            url = f"https://github.com/{repo}.git"
+            subprocess.run(
+                ["git", "clone", "--bare", url, str(bare_dir)],
+                check=True,
+            )
     return bare_dir
 
 
@@ -194,12 +210,13 @@ def run_instance_local(
 
     work_dir = Path(tempfile.mkdtemp(prefix=f"swebench-{instance['instance_id']}-"))
     try:
-        subprocess.run(
-            ["git", "--git-dir", str(bare_repo), "worktree", "add", "--detach", str(work_dir), base_commit],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        with _repo_lock(repo):
+            subprocess.run(
+                ["git", "--git-dir", str(bare_repo), "worktree", "add", "--detach", str(work_dir), base_commit],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
         cmd = build_ateam_command(
             ateam_bin=args.ateam_bin,
             prompt_file=prompt_file,
@@ -212,11 +229,12 @@ def run_instance_local(
         patch = diff_file.read_text(encoding="utf-8") if diff_file.exists() else ""
         return proc.returncode, proc.stdout, proc.stderr, patch
     finally:
-        subprocess.run(
-            ["git", "--git-dir", str(bare_repo), "worktree", "remove", "--force", str(work_dir)],
-            capture_output=True,
-            text=True,
-        )
+        with _repo_lock(repo):
+            subprocess.run(
+                ["git", "--git-dir", str(bare_repo), "worktree", "remove", "--force", str(work_dir)],
+                capture_output=True,
+                text=True,
+            )
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
@@ -342,6 +360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-concurrency", type=int, default=None, help="Override worker concurrency")
     parser.add_argument("--max-retries", type=int, default=None, help="Override task max retries")
     parser.add_argument("--timeout", type=int, default=1200, help="Per-instance timeout in seconds")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel SWE-bench instance workers")
     parser.add_argument("--limit", type=int, default=None, help="Max number of instances to run")
     parser.add_argument("--instance-ids", nargs="*", default=None, help="Filter to specific instance IDs")
     parser.add_argument("--resume", action="store_true", help="Skip instances already in predictions.jsonl")
@@ -363,13 +382,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     repo_cache = Path(args.repo_cache).expanduser().resolve()
     results_summary: list[dict[str, Any]] = []
+    write_lock = threading.Lock()
+    total_instances = len(instances)
 
+    def flush_summary() -> None:
+        aggregate = {
+            "dataset": args.dataset,
+            "mode": args.mode,
+            "model_name": args.model_name,
+            "dry_run": args.dry_run,
+            "workers": max(1, int(args.workers)),
+            "total_processed": len(results_summary),
+            "non_empty_patches": sum(1 for r in results_summary if r.get("non_empty_patch")),
+            "completed_runs": sum(1 for r in results_summary if r.get("status") == "completed"),
+            "predictions_path": str(predictions_path),
+            "instances": results_summary,
+        }
+        (out_dir / "summary.json").write_text(
+            json.dumps(aggregate, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    pending: list[tuple[int, dict[str, Any]]] = []
     for idx, instance in enumerate(instances, start=1):
         instance_id = str(instance["instance_id"])
         if instance_id in completed_ids:
-            print(f"[{idx}/{len(instances)}] {instance_id}: skipped (already in predictions.jsonl)")
+            print(f"[{idx}/{total_instances}] {instance_id}: skipped (already in predictions.jsonl)")
             continue
+        pending.append((idx, instance))
 
+    def process_one(idx: int, instance: dict[str, Any]) -> None:
+        instance_id = str(instance["instance_id"])
         prompt_file = prompts_dir / f"{instance_id}.txt"
         trace_file = traces_dir / f"{instance_id}.jsonl"
         diff_file = patches_dir / f"{instance_id}.patch"
@@ -384,19 +427,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 diff_file=diff_file,
                 args=args,
             )
-            results_summary.append(
-                {
-                    "instance_id": instance_id,
-                    "mode": args.mode,
-                    "prompt_file": str(prompt_file),
-                    "command": preview_cmd,
-                }
-            )
-            print(f"[{idx}/{len(instances)}] {instance_id}: dry-run ready -> {' '.join(shlex.quote(c) for c in preview_cmd)}")
-            continue
+            with write_lock:
+                results_summary.append(
+                    {
+                        "instance_id": instance_id,
+                        "mode": args.mode,
+                        "prompt_file": str(prompt_file),
+                        "command": preview_cmd,
+                    }
+                )
+                print(
+                    f"[{idx}/{total_instances}] {instance_id}: dry-run ready -> "
+                    f"{' '.join(shlex.quote(c) for c in preview_cmd)}",
+                    flush=True,
+                )
+            return
 
         started = time.monotonic()
-        print(f"[{idx}/{len(instances)}] {instance_id}: running ({args.mode})...", flush=True)
+        print(f"[{idx}/{total_instances}] {instance_id}: running ({args.mode})...", flush=True)
         if args.mode == "local":
             exit_code, stdout_text, stderr_text, patch = run_instance_local(
                 instance,
@@ -425,9 +473,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "model_name_or_path": args.model_name,
             "model_patch": patch,
         }
-        with predictions_path.open("a", encoding="utf-8") as fp:
-            fp.write(json.dumps(prediction_row, ensure_ascii=False) + "\n")
-
         metrics = run_meta.get("metrics") or {}
         row_summary = {
             "instance_id": instance_id,
@@ -442,28 +487,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             "trace_path": str(trace_file),
             "patch_path": str(diff_file),
         }
-        results_summary.append(row_summary)
-        print(
-            f"[{idx}/{len(instances)}] {instance_id}: status={row_summary['status']} "
-            f"patch={row_summary['patch_bytes']}B elapsed={elapsed_s}s",
-            flush=True,
-        )
+        with write_lock:
+            with predictions_path.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps(prediction_row, ensure_ascii=False) + "\n")
+            results_summary.append(row_summary)
+            flush_summary()
+            print(
+                f"[{idx}/{total_instances}] {instance_id}: status={row_summary['status']} "
+                f"patch={row_summary['patch_bytes']}B elapsed={elapsed_s}s",
+                flush=True,
+            )
 
-    aggregate = {
-        "dataset": args.dataset,
-        "mode": args.mode,
-        "model_name": args.model_name,
-        "dry_run": args.dry_run,
-        "total_processed": len(results_summary),
-        "non_empty_patches": sum(1 for r in results_summary if r.get("non_empty_patch")),
-        "completed_runs": sum(1 for r in results_summary if r.get("status") == "completed"),
-        "predictions_path": str(predictions_path),
-        "instances": results_summary,
-    }
-    (out_dir / "summary.json").write_text(
-        json.dumps(aggregate, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    worker_count = max(1, int(args.workers))
+    if worker_count == 1 or args.dry_run:
+        for idx, instance in pending:
+            process_one(idx, instance)
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(process_one, idx, inst) for idx, inst in pending]
+            for fut in as_completed(futures):
+                fut.result()
+
+    flush_summary()
 
     if not args.dry_run:
         print(

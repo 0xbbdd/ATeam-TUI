@@ -275,43 +275,28 @@ ATEAM_WEB_TOKEN=change-me
 
 ---
 
-## 📊 Benchmark 评测与主流 Agent 能力对比
+## 📊 主流 Agent 能力对比与 Benchmark 评测
 
-ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSONL 轨迹录制（`--trace`）、按题独立隔离（`ephemeral`）、强制共享工作区写入（`--workspace shared`）、完整 `git diff` 补丁捕获（`--diff-out`），并提供 **Terminal-Bench** 与 **SWE-bench** 接入脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
+ATeam-TUI 是基于 ACP v1/v2 的多 Agent 编排工作台，可将异构 Harness（`agy`、`codex`、`claude`、`opencode` 或自定义 ACP Agent）编排为确定性的 `Planner → Worker(s) → Reviewer` 协作团队，并内置非交互无头运行模式（`ateam run`）、增量 JSONL 轨迹导出与完整评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
 
-<p align="center">
-  <img src="./assets/benchmark-results.png" alt="ATeam-TUI 无头 Benchmark 评测结果（SWE-bench Verified & Terminal-Bench Core）" width="100%" />
-</p>
+### 主流 Agent 核心能力对比
 
-<p align="center">
-  <img src="./assets/agent-comparison.png" alt="ATeam-TUI 与主流 CLI / Coding Agent 的基准与能力对比" width="100%" />
-</p>
+| 能力维度 | **ATeam-TUI** | **Claude Code** | **Codex CLI** | **MiniMax Code** | **OpenCode** | **GitHub Copilot** | **Antigravity (AGY)** |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Planner → Worker(s) → Reviewer DAG 编排** | ✅ 原生 | ◐ 子代理 | ◐ 子代理 | ◐ 多步执行 | ◐ 子代理 | ◐ Agent 模式 | ✅ 原生 |
+| **多 Harness ACP v1/v2 异构混排** | ✅ 原生 | ❌ 单一 | ❌ 单一 | ❌ 单一 | ◐ 多模型 | ◐ 多模型 | ◐ ACP / MCP |
+| **运行中 Steer（`Enter`）/ Queue（`Tab`）/ `/btw`** | ✅ 原生 | ◐ 插话/排队 | ◐ 排队 | ◐ 中途干预 | ◐ 排队 | ◐ 对话 | ✅ 原生 |
+| **任务组与 Worker 直连频道** | ✅ 原生 | ◐ 子代理 | ❌ | ❌ | ◐ 多会话 | ❌ | ✅ 原生 |
+| **内置 TUI Docks（Sessions / Files / Terminal）** | ✅ 原生 | ◐ 终端 UI | ◐ 终端 UI | ◐ 终端 UI | ✅ TUI | ✅ IDE / CLI | ✅ IDE / CLI |
+| **热插拔插件系统 + 内置 Web UI** | ✅ 原生 | ◐ 插件/MCP | ◐ MCP | ◐ MCP | ✅ 插件 | ✅ 扩展生态 | ✅ 插件/MCP |
+| **跨会话记忆与语义压缩 `/compact`** | ✅ 原生 | ✅ 原生 | ◐ 压缩 | ✅ 原生 | ◐ 压缩 | ◐ 记忆 | ✅ 原生 |
+| **无头评测 CLI + JSONL 轨迹导出** | ✅ `ateam run` | ✅ `-p` | ✅ `exec` | ✅ 无头模式 | ✅ 无头模式 | ✅ CLI | ✅ 无头模式 |
 
-### Terminal-Bench Core（`terminal-bench-core==0.1.1`）
+> 图例：`✅` 原生完整支持 · `◐` 部分支持 / 单一框架 / 依赖 IDE · `❌` 未内置。
 
-选取 5 道涵盖 Easy / Medium / Hard 难度的官方任务进行实测（`agy` Planner → `codex` Worker & Reviewer，`ateam run --workspace shared --permission allow`，每题均在独立沙箱中由官方 `tests/test_outputs.py` 通过 `pytest` 自动判定）：
+### Benchmark 全量评测
 
-| 任务 ID | 难度 | 类别 | 官方 `pytest` | 规划子任务数 | 去重工具调用 | 耗时 |
-|---|---|---|---:|---:|---:|---:|
-| `hello-world` | Easy | `file-operations` | **PASS** | 1 | 4 | 41.9s |
-| `csv-to-parquet` | Easy | `data-science` | **PASS** | 1 | 9 | 69.8s |
-| `heterogeneous-dates` | Medium | `file-operations` | **PASS** | 1 | 11 | 88.2s |
-| `sqlite-db-truncate` | Medium | `debugging` | **PASS** | 1 | 14 | 150.6s |
-| `organization-json-generator` | Hard | `file-operations` | **PASS** | 1 | 15 | 142.5s |
-| **合计（5 题）** | — | — | **5 / 5（100.0%）** | **均值 1.0** | **均值 10.6** | **均值 98.6s** |
-
-### SWE-bench Verified（`SWE-bench/SWE-bench_Verified`，前 3 题实测）
-
-在 `SWE-bench_Verified` 前 3 道真实仓库 Issue 上实测（`agy` Planner → `codex` Worker & Reviewer，`ateam run --workspace shared --permission allow --timeout 600`）：
-
-| 题目 ID | 状态 | 规划子任务数 | 去重工具调用 | 补丁大小 | 耗时 | 核心补丁与官方 Gold Patch 对比 |
-|---|---|---:|---:|---:|---:|---|
-| `astropy__astropy-12907` | **完成** | 1 | 37 | 3,287 B | 410.5s | 与官方 Gold Patch 完全一致（`separable.py`）+ 回归单测 |
-| `astropy__astropy-13033` | **完成** | 1 | 57 | 4,390 B | 367.3s | 与官方 Gold Patch 完全一致（`core.py`）+ 回归单测 |
-| `astropy__astropy-13236` | **完成** | 1 | 57 | 6,283 B | 363.4s | 与官方 Gold Patch 完全一致（`table.py`）+ 回归单测 |
-| **合计（3 题）** | **3 / 3（100%）** | **均值 1.0** | **均值 50.3** | **3 / 3 补丁** | **均值 380.4s** | **3 / 3 核心补丁与官方 Gold Patch 精确一致**\* |
-
-> \*说明：以上 3 题补丁均由 `ateam run` 端到端自动生成并与官方 Gold Patch 逐行核对一致；如需通过官方 `swebench.harness.run_evaluation` 执行 Docker 容器单测评分，需确保宿主机 Docker Daemon 可访问 `registry-1.docker.io`。完整复现与大批量评测命令见 [`benchmarks/README.md`](benchmarks/README.md)。
+> **ATeam-TUI**（`planner + worker + reviewer` 全量配置为 `codex` + `deepseek-v4.1-flash`）在 **SWE-bench Verified（500 题）** 与 **Terminal-Bench Core（80 题）** 的全量实测结果，将在全量跑完后与 Codex、Claude Code、MiniMax Code、OpenCode、GitHub Copilot、Antigravity 的公开榜单数据一并展示。完整评测脚本与 JSONL 轨迹格式见 [`benchmarks/README.md`](benchmarks/README.md)。
 
 ---
 
