@@ -4,6 +4,7 @@ import {
   measureElement,
   render,
   useApp,
+  useCursor,
   useInput,
   usePaste,
   useStdin,
@@ -23,6 +24,7 @@ import {
 } from "react";
 import {
   DARK_THEME,
+  LIGHT_THEME,
   THEME_MODES,
   createThemeState,
   formatThemeLabel,
@@ -46,17 +48,35 @@ import type {
   TuiRunSummary,
   TuiTab
 } from "./management.js";
-import type { TuiState, TuiStore, TuiTask, TuiWorker } from "./store.js";
-import { SessionBrowser } from "./session-browser.js";
+import type {
+  TuiState,
+  TuiStore,
+  TuiTask,
+  TuiWorker,
+  WorkerSession
+} from "./store.js";
+import {
+  SessionBrowser,
+  type SessionBrowserWorker
+} from "./session-browser.js";
+import type { AgentRole } from "../protocol/team.js";
 import { FileViewer } from "./file-viewer.js";
 import { TerminalPanel } from "./terminal-panel.js";
 import { copyTextToClipboard } from "./clipboard.js";
+import {
+  renderMarkdownLines,
+  stringDisplayWidth,
+  type MarkdownLineVariant,
+  type MarkdownSpan
+} from "./markdown.js";
 import { getElementBounds, isPointInside } from "./workbench-chrome.js";
 import type { TuiFileController } from "../cli/file-controller.js";
 import type { TuiTerminalController } from "../cli/terminal-controller.js";
 import type {
   PanelContribution,
   PluginRegistry,
+  RendererContribution,
+  ThemeContribution,
   TuiWebBridge
 } from "../plugins/index.js";
 import {
@@ -79,6 +99,23 @@ export type TuiRunGoal = (
   sessionId?: string
 ) => Promise<TuiRunResult>;
 
+export type TuiWorkerMessageHandler = (input: {
+  taskId: string;
+  role: AgentRole;
+  title: string;
+  message: string;
+  history: ReadonlyArray<{ kind: string; text: string }>;
+  signal: AbortSignal;
+  onText: (chunk: string) => void;
+}) => Promise<string>;
+
+export type TuiBtwObserveHandler = (input: {
+  question: string;
+  sessionSummary: string;
+  signal: AbortSignal;
+  onText: (chunk: string) => void;
+}) => Promise<string>;
+
 export type TuiWorkbenchPanel = "sessions" | "files" | "terminal";
 export type TuiWorkbenchFocus = "main" | TuiWorkbenchPanel | "plugin";
 
@@ -94,6 +131,8 @@ export interface ATeamAppProps {
   runGoal: TuiRunGoal;
   cwd?: string;
   onExit?: () => void;
+  onWorkerMessage?: TuiWorkerMessageHandler;
+  onBtwObserve?: TuiBtwObserveHandler;
   managementController?: TuiManagementController;
   fileController?: TuiFileController;
   terminalController?: TuiTerminalController;
@@ -108,6 +147,8 @@ export interface RunTuiOptions {
   store: TuiStore;
   cwd: string;
   runGoal: TuiRunGoal;
+  onWorkerMessage?: TuiWorkerMessageHandler;
+  onBtwObserve?: TuiBtwObserveHandler;
   close?: () => void | Promise<void>;
   managementController?: TuiManagementController;
   fileController?: TuiFileController;
@@ -207,11 +248,14 @@ interface TranscriptLine {
   readonly key: string;
   readonly kind: "spacer" | "user" | "planner" | "worker" | "system" | "error";
   readonly text: string;
+  readonly spans?: readonly MarkdownSpan[];
+  readonly variant?: MarkdownLineVariant;
   readonly firstLine?: boolean;
   readonly lastLine?: boolean;
   readonly softWrappedFromPrev?: boolean;
   readonly streaming?: boolean;
   readonly taskId?: string;
+  readonly durationMs?: number;
 }
 
 const EMPTY_COMPOSER: ComposerState = { draft: "", cursor: 0 };
@@ -278,6 +322,8 @@ export function ATeamApp({
   runGoal,
   cwd,
   onExit,
+  onWorkerMessage,
+  onBtwObserve,
   managementController,
   fileController,
   terminalController,
@@ -293,6 +339,7 @@ export function ATeamApp({
     store.getSnapshot
   );
   const { exit } = useApp();
+  const { setCursorPosition } = useCursor();
   const { stdin } = useStdin();
   const windowSize = useWindowSize();
   const columns = viewport?.columns ?? windowSize.columns;
@@ -301,6 +348,8 @@ export function ATeamApp({
   const clickRegistrations = useRef(new Map<string, ClickRegistration>());
   const mainAreaRef = useRef<unknown>(null);
   const transcriptLinesRef = useRef<unknown>(null);
+  const composerInputRef = useRef<unknown>(null);
+  const [expandLongOutputs, setExpandLongOutputs] = useState(false);
   const [selection, setSelection] = useState<TranscriptSelection | null>(null);
   const selectionRef = useRef<TranscriptSelection | null>(null);
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
@@ -329,10 +378,36 @@ export function ATeamApp({
   const [management, setManagement] = useState<TuiManagementSnapshot>(() =>
     fallbackManagementSnapshot(store.getSnapshot())
   );
-  const themeState = useMemo(
-    () => createThemeState(management.theme ?? "system", detectSystemTheme),
-    [detectSystemTheme, management.theme]
+  const [activePluginThemeName, setActivePluginThemeName] = useState<string | null>(
+    null
   );
+  const pluginThemes = useMemo<readonly ThemeContribution[]>(
+    () => pluginRegistry?.list("theme") ?? [],
+    [pluginRegistry, management.plugins]
+  );
+  const pluginRenderers = useMemo<readonly RendererContribution[]>(
+    () =>
+      [...(pluginRegistry?.list("renderer") ?? [])].sort(
+        (a, b) => (a.priority ?? 0) - (b.priority ?? 0)
+      ),
+    [pluginRegistry, management.plugins]
+  );
+  const themeState = useMemo(() => {
+    const baseState = createThemeState(management.theme ?? "system", detectSystemTheme);
+    if (!activePluginThemeName) return baseState;
+    const custom = pluginThemes.find(
+      (item) =>
+        item.name.toLowerCase() === activePluginThemeName.toLowerCase() ||
+        item.id.toLowerCase() === activePluginThemeName.toLowerCase()
+    );
+    if (!custom) return baseState;
+    const basePalette = custom.base === "light" ? LIGHT_THEME : DARK_THEME;
+    return {
+      ...baseState,
+      resolved: custom.base ?? "dark",
+      palette: { ...basePalette, ...custom.palette }
+    };
+  }, [activePluginThemeName, detectSystemTheme, management.theme, pluginThemes]);
   const palette = themeState.palette;
   const pluginPanels = useMemo(
     () => pluginRegistry?.list("panel") ?? [],
@@ -398,6 +473,7 @@ export function ATeamApp({
   const quittingRef = useRef(false);
   const mountedRef = useRef(true);
   const previousBusyRef = useRef(state.busy);
+  const manualCancelRef = useRef(false);
 
   permissionModalOpenRef.current = state.permissionModal !== null;
 
@@ -433,21 +509,47 @@ export function ATeamApp({
     6,
     availableHeight - terminalDrawerHeight - bottomPluginHeight
   );
+  const activeWorkerSession = useMemo<WorkerSession | null>(() => {
+    const target = state.activeTarget;
+    if (target.kind !== "worker") return null;
+    return (
+      state.workerSessions.find((worker) => worker.taskId === target.taskId) ??
+      null
+    );
+  }, [state.activeTarget, state.workerSessions]);
+  const displayedTranscript = activeWorkerSession
+    ? activeWorkerSession.messages
+    : state.transcript;
   const hasExecution =
+    !activeWorkerSession &&
     (state.tasks.length > 0 || state.workers.length > 0) &&
     state.runStatus !== "completed";
   const executionReserve = hasExecution ? (wide ? 6 : 10) : 0;
-  const thinkingReserve = state.busy ? 2 : 0;
+  const thinkingReserve = state.busy || activeWorkerSession?.busy ? 2 : 0;
+  const workerBannerReserve = activeWorkerSession ? 2 : 0;
+  const btwReserve = state.btwObserver ? 5 : 0;
+  const queueReserve = state.queuedPrompts.length > 0 ? 2 : 0;
   const composerReserve = 4;
   const transcriptViewportLines = Math.max(
     3,
-    workbenchHeight - composerReserve - executionReserve - thinkingReserve - 1
+    workbenchHeight -
+      composerReserve -
+      executionReserve -
+      thinkingReserve -
+      workerBannerReserve -
+      btwReserve -
+      queueReserve -
+      1
   );
   // Reserve 2 columns for padding and 2 columns for the right-side scrollbar.
   const transcriptWrapWidth = Math.max(16, centralWidth - 6);
   const transcriptLines = useMemo(
-    () => buildTranscriptLines(state.transcript, transcriptWrapWidth),
-    [state.transcript, transcriptWrapWidth]
+    () =>
+      buildTranscriptLines(displayedTranscript, transcriptWrapWidth, {
+        foldLongOutput: !expandLongOutputs,
+        renderers: pluginRenderers
+      }),
+    [displayedTranscript, expandLongOutputs, pluginRenderers, transcriptWrapWidth]
   );
   const maxScrollOffset = Math.max(
     0,
@@ -487,8 +589,15 @@ export function ATeamApp({
   const hiddenNewer = clampedScrollOffset > 0;
   const pageScrollStep = Math.max(1, transcriptViewportLines - 2);
 
+  const anyBackgroundActivity =
+    state.busy ||
+    state.btwObserver?.status === "running" ||
+    state.workerSessions.some(
+      (worker) => worker.busy || worker.startedAt !== null
+    );
+
   useEffect(() => {
-    if (!state.busy) {
+    if (!anyBackgroundActivity) {
       setSpinnerFrame(0);
       return;
     }
@@ -496,11 +605,51 @@ export function ATeamApp({
     const timer = setInterval(() => {
       setSpinnerFrame((frameIndex) => (frameIndex + 1) % SPINNER_FRAMES.length);
       setNowMs(Date.now());
-    }, 120);
+    }, 200);
     return () => {
       clearInterval(timer);
     };
-  }, [state.busy]);
+  }, [anyBackgroundActivity]);
+
+  // Synchronize the real terminal hardware cursor to the Chat composer caret so
+  // OS IME (Chinese/Japanese/Korean input methods) anchor their pre-edit popup
+  // directly inside the input box rather than at the bottom of the screen.
+  const chatComposerFocused =
+    !viewportTooSmall &&
+    activeTab === "chat" &&
+    focusArea === "main" &&
+    state.permissionModal === null;
+
+  useLayoutEffect(() => {
+    if (!chatComposerFocused) {
+      setCursorPosition(undefined);
+      return;
+    }
+    const bounds = getElementBounds(composerInputRef.current);
+    if (!bounds || bounds.width <= 0) {
+      setCursorPosition(undefined);
+      return;
+    }
+    const prefixBeforeCursor = composer.draft.slice(0, composer.cursor);
+    const { colOffset, rowOffset } = computeComposerCaretOffset(
+      prefixBeforeCursor,
+      Math.max(4, bounds.width)
+    );
+    setCursorPosition({
+      x: bounds.x + Math.min(Math.max(0, bounds.width - 1), colOffset),
+      y: bounds.y + rowOffset
+    });
+  }, [
+    chatComposerFocused,
+    columns,
+    composer.cursor,
+    composer.draft,
+    rows,
+    setCursorPosition,
+    state.btwObserver,
+    state.queuedPrompts.length,
+    state.activeTarget
+  ]);
 
   useEffect(
     () => () => {
@@ -709,13 +858,6 @@ export function ATeamApp({
     void refreshManagement();
   }, [refreshManagement]);
 
-  useEffect(() => {
-    if (previousBusyRef.current && !state.busy) {
-      void refreshManagement();
-    }
-    previousBusyRef.current = state.busy;
-  }, [refreshManagement, state.busy]);
-
   const switchTab = useCallback((tab: TuiTab): void => {
     if (tab !== "chat") {
       lastSettingsTabRef.current = tab;
@@ -833,6 +975,17 @@ export function ATeamApp({
 
   const openSession = useCallback(
     async (run: TuiRunSummary): Promise<void> => {
+      const currentSnapshot = store.getSnapshot();
+      const currentGroupId =
+        currentSnapshot.sessionId ??
+        currentSnapshot.runId ??
+        (currentSnapshot.workerSessions.length > 0 ? "active-group" : null);
+      if (currentGroupId && run.id === currentGroupId) {
+        store.setActiveTarget({ kind: "planner" });
+        setScrollOffset(0);
+        switchTab("chat");
+        return;
+      }
       if (managementController?.loadSession) {
         try {
           const detail = await managementController.loadSession(run.id);
@@ -932,46 +1085,39 @@ export function ATeamApp({
   const quit = useCallback((): void => {
     if (quittingRef.current) return;
     quittingRef.current = true;
+    manualCancelRef.current = true;
     store.cancelActiveRun("Exiting ATeam");
     onExit?.();
     exit();
   }, [exit, onExit, store]);
 
-  const submit = useCallback(
-    (raw: string): void => {
-      const goal = raw.trim();
-      updateComposer(() => EMPTY_COMPOSER);
-      if (goal.length === 0) return;
+  const selectWorkerSession = useCallback(
+    (taskId: string): void => {
+      const exists = store
+        .getSnapshot()
+        .workerSessions.some((worker) => worker.taskId === taskId);
+      if (!exists) {
+        store.addSystemMessage(`Worker "${taskId}" not found in the active task group.`);
+        return;
+      }
+      store.setActiveTarget({ kind: "worker", taskId });
       setScrollOffset(0);
+      switchTab("chat");
+    },
+    [store, switchTab]
+  );
 
-      if (goal.startsWith("/")) {
-        void executeSlashCommand(
-          goal,
-          state,
-          store,
-          displayCwd,
-          quit,
-          switchTab,
-          openSettings,
-          togglePanel,
-          themeState,
-          applyTheme,
-          managementController,
-          setManagement,
-          pluginRegistry
-        );
-        return;
-      }
-      if (state.busy) {
-        store.addSystemMessage(
-          "Planner is busy. Press Ctrl+C to cancel the current run."
-        );
-        return;
-      }
+  const returnToPlanner = useCallback((): void => {
+    store.setActiveTarget({ kind: "planner" });
+    setScrollOffset(0);
+  }, [store]);
 
+  const startPlannerTurn = useCallback(
+    (displayGoal: string, promptToSend?: string): void => {
       const activeSessionId = store.getSnapshot().sessionId ?? undefined;
-      const controller = store.beginUserTurn(goal);
-      void applyPluginGoalHooks(goal, displayCwd, pluginRegistry)
+      const controller = store.beginUserTurn(displayGoal);
+      const effectiveGoal = promptToSend ?? displayGoal;
+      void applyPluginGoalHooks(effectiveGoal, displayCwd, pluginRegistry)
         .then((preparedGoal) =>
           activeSessionId !== undefined
             ? runGoal(preparedGoal, controller.signal, activeSessionId)
@@ -995,24 +1141,352 @@ export function ATeamApp({
           store.failRun(error);
         });
     },
+    [displayCwd, pluginRegistry, runGoal, store]
+  );
+
+  const triggerSteer = useCallback(
+    (rawText: string): void => {
+      const text = rawText.trim();
+      if (text.length === 0) {
+        store.addSystemMessage(
+          "Usage: /steer <instruction> (or press Enter while busy to steer after the current tool call)."
+        );
+        return;
+      }
+      const snapshot = store.getSnapshot();
+      if (snapshot.activeTarget.kind === "worker") {
+        store.setActiveTarget({ kind: "planner" });
+      }
+      const dispatch = (effectiveText: string): void => {
+        if (!store.getSnapshot().busy) {
+          startPlannerTurn(effectiveText);
+          return;
+        }
+        manualCancelRef.current = false;
+        store.requestSteer(effectiveText);
+      };
+      if (!pluginRegistry) {
+        dispatch(text);
+        return;
+      }
+      void pluginRegistry
+        .runHooks<{ text: string; cwd: string }>("tui/steer.requested", {
+          text,
+          cwd: displayCwd
+        })
+        .then((payload) => {
+          const nextText =
+            typeof payload?.text === "string" && payload.text.trim().length > 0
+              ? payload.text.trim()
+              : text;
+          dispatch(nextText);
+        })
+        .catch(() => {
+          dispatch(text);
+        });
+    },
+    [displayCwd, pluginRegistry, startPlannerTurn, store]
+  );
+
+  const sendDirectWorkerMessage = useCallback(
+    (worker: WorkerSession, message: string): void => {
+      const snap = store.getSnapshot();
+      const activeTools = snap.activeToolCalls
+        .filter((call) => !call.taskId || call.taskId === worker.taskId)
+        .map((call) => call.title ?? call.id);
+      const liveStatusEntry = {
+        kind: "system",
+        text: `Live worker state: status=${worker.status}, busy=${worker.busy}${
+          activeTools.length > 0 ? `, activeToolCalls=[${activeTools.join(", ")}]` : ""
+        }`
+      };
+      const history = [
+        liveStatusEntry,
+        ...worker.messages.map((entry) => ({
+          kind: entry.kind,
+          text: entry.text
+        }))
+      ];
+      const controller = store.beginWorkerMessage(worker.taskId, message);
+      if (!onWorkerMessage) {
+        const latestWorker = store
+          .getSnapshot()
+          .workers.find((item) => item.taskId === worker.taskId);
+        const reply = [
+          `[${worker.role} · ${worker.taskId}] Status: ${worker.status} (${worker.title})`,
+          ...(latestWorker?.recentOutput
+            ? [`Recent output: ${oneLine(latestWorker.recentOutput).slice(0, 240)}`]
+            : []),
+          `Noted your message: "${message}".`
+        ].join("\n");
+        store.completeWorkerMessage(worker.taskId, reply, "completed");
+        return;
+      }
+
+      const runHook = pluginRegistry
+        ? pluginRegistry
+            .runHooks<{
+              taskId: string;
+              role: AgentRole;
+              title: string;
+              message: string;
+              cwd: string;
+            }>("tui/worker.message", {
+              taskId: worker.taskId,
+              role: worker.role,
+              title: worker.title,
+              message,
+              cwd: displayCwd
+            })
+            .then((payload) =>
+              typeof payload?.message === "string" && payload.message.trim().length > 0
+                ? payload.message.trim()
+                : message
+            )
+            .catch(() => message)
+        : Promise.resolve(message);
+
+      void runHook
+        .then((effectiveMessage) =>
+          onWorkerMessage({
+            taskId: worker.taskId,
+            role: worker.role,
+            title: worker.title,
+            message: effectiveMessage,
+            history,
+            signal: controller.signal,
+            onText: (chunk) => {
+              store.appendWorkerStreamChunk(worker.taskId, chunk);
+            }
+          })
+        )
+        .then((reply) => {
+          store.completeWorkerMessage(worker.taskId, reply, "completed");
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) {
+            store.completeWorkerMessage(worker.taskId, "Worker request cancelled.", "failed");
+            return;
+          }
+          store.completeWorkerMessage(
+            worker.taskId,
+            `Worker reply failed: ${errorMessage(error)}`,
+            "failed"
+          );
+        });
+    },
+    [onWorkerMessage, store]
+  );
+
+  const queueFromComposer = useCallback(
+    (rawText: string): void => {
+      const text = rawText.trim();
+      if (text.length === 0) return;
+      updateComposer(() => EMPTY_COMPOSER);
+      setScrollOffset(0);
+      if (text.startsWith("/")) {
+        submitRef.current(text);
+        return;
+      }
+      if (activeWorkerSession) {
+        sendDirectWorkerMessage(activeWorkerSession, text);
+        return;
+      }
+      if (store.getSnapshot().busy) {
+        if (!pluginRegistry) {
+          store.enqueuePrompt(text, "queue");
+          return;
+        }
+        void pluginRegistry
+          .runHooks<{ text: string; cwd: string }>("tui/queue.enqueued", {
+            text,
+            cwd: displayCwd
+          })
+          .then((payload) => {
+            const nextText =
+              typeof payload?.text === "string" && payload.text.trim().length > 0
+                ? payload.text.trim()
+                : text;
+            store.enqueuePrompt(nextText, "queue");
+          })
+          .catch(() => {
+            store.enqueuePrompt(text, "queue");
+          });
+        return;
+      }
+      startPlannerTurn(text);
+    },
     [
+      activeWorkerSession,
+      displayCwd,
+      pluginRegistry,
+      sendDirectWorkerMessage,
+      startPlannerTurn,
+      store,
+      updateComposer
+    ]
+  );
+
+  const runBtwObserver = useCallback(
+    (rawQuestion: string): void => {
+      const question = rawQuestion.trim() || "What is the current session status and progress?";
+      const current = store.getSnapshot();
+      const actor = describeActiveActor(current);
+      const elapsed = formatElapsed(
+        current.busy && current.runStartedAt !== null
+          ? Math.max(0, Date.now() - current.runStartedAt)
+          : 0
+      );
+      const sessionSummary = buildBtwSessionSnapshot(current, actor, elapsed);
+      const { id, controller } = store.startBtwObserver(question);
+
+      if (!onBtwObserve) {
+        const fallbackAnswer = buildLocalBtwFallback(question, current, actor, elapsed);
+        store.finishBtwObserver(id, fallbackAnswer, "completed");
+        return;
+      }
+
+      const runHook = pluginRegistry
+        ? pluginRegistry
+            .runHooks<{
+              question: string;
+              sessionSummary: string;
+              cwd: string;
+            }>("tui/btw.observe", {
+              question,
+              sessionSummary,
+              cwd: displayCwd
+            })
+            .then((payload) => ({
+              question:
+                typeof payload?.question === "string" && payload.question.trim().length > 0
+                  ? payload.question.trim()
+                  : question,
+              sessionSummary:
+                typeof payload?.sessionSummary === "string" &&
+                payload.sessionSummary.trim().length > 0
+                  ? payload.sessionSummary
+                  : sessionSummary
+            }))
+            .catch(() => ({ question, sessionSummary }))
+        : Promise.resolve({ question, sessionSummary });
+
+      void runHook
+        .then((prepared) =>
+          onBtwObserve({
+            question: prepared.question,
+            sessionSummary: prepared.sessionSummary,
+            signal: controller.signal,
+            onText: (chunk) => {
+              store.appendBtwOutput(id, chunk);
+            }
+          })
+        )
+        .then((answer) => {
+          store.finishBtwObserver(id, answer, "completed");
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return;
+          store.finishBtwObserver(
+            id,
+            `Observer failed: ${errorMessage(error)}`,
+            "failed"
+          );
+        });
+    },
+    [onBtwObserve, store]
+  );
+
+  const submit = useCallback(
+    (raw: string): void => {
+      const goal = raw.trim();
+      updateComposer(() => EMPTY_COMPOSER);
+      if (goal.length === 0) return;
+      setScrollOffset(0);
+
+      if (goal.startsWith("/")) {
+        void executeSlashCommand(
+          goal,
+          state,
+          store,
+          displayCwd,
+          quit,
+          switchTab,
+          openSettings,
+          togglePanel,
+          themeState,
+          applyTheme,
+          {
+            triggerSteer,
+            runBtwObserver,
+            selectWorkerSession,
+            returnToPlanner,
+            selectPluginTheme: (name: string | null) => {
+              setActivePluginThemeName(name);
+            }
+          },
+          managementController,
+          setManagement,
+          pluginRegistry
+        );
+        return;
+      }
+
+      if (activeWorkerSession) {
+        sendDirectWorkerMessage(activeWorkerSession, goal);
+        return;
+      }
+
+      if (state.busy) {
+        triggerSteer(goal);
+        return;
+      }
+
+      startPlannerTurn(goal);
+    },
+    [
+      activeWorkerSession,
       applyTheme,
       displayCwd,
       managementController,
       openSettings,
       pluginRegistry,
       quit,
-      runGoal,
+      returnToPlanner,
+      runBtwObserver,
+      selectWorkerSession,
+      sendDirectWorkerMessage,
+      startPlannerTurn,
       state,
       store,
       switchTab,
       themeState,
       togglePanel,
+      triggerSteer,
       updateComposer
     ]
   );
 
   submitRef.current = submit;
+
+  useEffect(() => {
+    if (previousBusyRef.current && !state.busy) {
+      void refreshManagement();
+      if (manualCancelRef.current) {
+        manualCancelRef.current = false;
+      } else {
+        const next = store.dequeueNextPrompt();
+        if (next) {
+          const promptForPlanner =
+            next.mode === "steer"
+              ? `[Mid-turn user steer] ${next.text}`
+              : next.text;
+          startPlannerTurn(next.text, promptForPlanner);
+        }
+      }
+    }
+    previousBusyRef.current = state.busy;
+  }, [refreshManagement, startPlannerTurn, state.busy, store]);
 
   const setWebPanel = useCallback(
     (panel: TuiWorkbenchPanel, open: boolean): void => {
@@ -1037,6 +1511,48 @@ export function ATeamApp({
         submitRef.current(goal);
         return true;
       },
+      steer: (text: string) => {
+        const cleaned = text.trim();
+        if (cleaned.length === 0) return false;
+        triggerSteer(cleaned);
+        return true;
+      },
+      queue: (text: string) => {
+        const cleaned = text.trim();
+        if (cleaned.length === 0) return false;
+        if (store.getSnapshot().busy) {
+          store.enqueuePrompt(cleaned, "queue");
+        } else {
+          submitRef.current(cleaned);
+        }
+        return true;
+      },
+      clearQueue: () => store.clearQueuedPrompts(),
+      selectWorker: (taskId: string) => {
+        const exists = store
+          .getSnapshot()
+          .workerSessions.some((worker) => worker.taskId === taskId);
+        if (!exists) return false;
+        selectWorkerSession(taskId);
+        return true;
+      },
+      returnToPlanner,
+      sendWorkerMessage: (taskId: string, message: string) => {
+        const cleaned = message.trim();
+        const worker = store
+          .getSnapshot()
+          .workerSessions.find((item) => item.taskId === taskId);
+        if (!worker || cleaned.length === 0) return false;
+        sendDirectWorkerMessage(worker, cleaned);
+        return true;
+      },
+      observeBtw: (question = "") => {
+        runBtwObserver(question);
+        return true;
+      },
+      dismissBtw: () => {
+        store.dismissBtwObserver();
+      },
       navigate: switchTab,
       setPanel: setWebPanel,
       snapshot: () => ({
@@ -1056,10 +1572,15 @@ export function ATeamApp({
       fileController,
       managementController,
       pluginPanels,
+      returnToPlanner,
+      runBtwObserver,
+      selectWorkerSession,
+      sendDirectWorkerMessage,
       setWebPanel,
       store,
       switchTab,
       terminalController,
+      triggerSteer,
       updateFocusArea,
       updateOpenPanels
     ]
@@ -1746,6 +2267,7 @@ export function ATeamApp({
     // (for example, through the Kitty keyboard protocol).
     if (key.ctrl && input.toLowerCase() === "c") {
       if (state.busy) {
+        manualCancelRef.current = true;
         store.cancelActiveRun();
       } else {
         quit();
@@ -2035,6 +2557,10 @@ export function ATeamApp({
         }));
         return;
       }
+      if (lower === "l") {
+        setExpandLongOutputs((current) => !current);
+        return;
+      }
       if (key.leftArrow) {
         updateComposer(moveWordLeft);
         return;
@@ -2046,6 +2572,14 @@ export function ATeamApp({
     }
 
     if (key.meta) {
+      if (key.return) {
+        const draft = composerRef.current.draft;
+        updateComposer(() => EMPTY_COMPOSER);
+        if (draft.trim().length > 0) {
+          triggerSteer(draft);
+        }
+        return;
+      }
       const lower = input.toLowerCase();
       if (lower === "b" || key.leftArrow) {
         updateComposer(moveWordLeft);
@@ -2073,6 +2607,11 @@ export function ATeamApp({
     }
     if (key.pageDown) {
       setScrollOffset((offset) => Math.max(0, offset - pageScrollStep));
+      return;
+    }
+
+    if (key.tab) {
+      queueFromComposer(composerRef.current.draft);
       return;
     }
 
@@ -2154,20 +2693,32 @@ export function ATeamApp({
       }
       return mapped;
     }
-    if (!state.runId) return management.runs;
+    const currentGroupId = state.sessionId ?? state.runId;
+    if (!currentGroupId) {
+      if (state.workerSessions.length === 0) return management.runs;
+      const synthetic: TuiRunSummary = {
+        id: "active-group",
+        status: state.runStatus,
+        goal: state.sessionTitle ?? "(current task group)",
+        createdAt: new Date(0).toISOString()
+      };
+      return [synthetic, ...management.runs];
+    }
     const currentGoal =
+      state.sessionTitle ??
       [...state.transcript].reverse().find((entry) => entry.kind === "user")
-        ?.text ?? management.runs.find((run) => run.id === state.runId)?.goal;
+        ?.text ??
+      management.runs.find((run) => run.id === currentGroupId)?.goal;
     const currentCreatedAt =
       [...state.transcript].reverse().find((entry) => entry.kind === "user")
         ?.createdAt ?? new Date(0).toISOString();
     const current: TuiRunSummary = {
-      id: state.runId,
+      id: currentGroupId,
       status: state.runStatus,
-      goal: currentGoal ?? "(current session)",
+      goal: currentGoal ?? "(current task group)",
       createdAt: currentCreatedAt
     };
-    const existing = management.runs.filter((run) => run.id !== state.runId);
+    const existing = management.runs.filter((run) => run.id !== currentGroupId);
     return [current, ...existing];
   }, [
     management.runs,
@@ -2176,8 +2727,32 @@ export function ATeamApp({
     state.runStatus,
     state.sessionId,
     state.sessionTitle,
-    state.transcript
+    state.transcript,
+    state.workerSessions.length
   ]);
+
+  const taskGroupWorkers = useMemo<SessionBrowserWorker[]>(
+    () =>
+      state.workerSessions.map((worker) => {
+        const durationMs =
+          worker.startedAt !== null
+            ? Math.max(0, nowMs - worker.startedAt)
+            : worker.lastDurationMs;
+        return {
+          taskId: worker.taskId,
+          title: worker.title,
+          role: worker.role,
+          status: worker.status,
+          kind: worker.kind,
+          messageCount: worker.messages.length,
+          ...(durationMs !== null ? { durationLabel: formatElapsed(durationMs) } : {})
+        };
+      }),
+    [nowMs, state.workerSessions]
+  );
+
+  const activeTaskGroupId =
+    state.sessionId ?? state.runId ?? sessionRuns[0]?.id ?? null;
 
   if (viewportTooSmall) {
     return (
@@ -2262,6 +2837,17 @@ export function ATeamApp({
         ? "working"
         : "ready";
 
+  const activeWorkerDurationLabel = useMemo<string | null>(() => {
+    if (!activeWorkerSession) return null;
+    if (activeWorkerSession.startedAt !== null) {
+      return formatElapsed(Math.max(0, nowMs - activeWorkerSession.startedAt));
+    }
+    if (activeWorkerSession.lastDurationMs !== null) {
+      return formatElapsed(activeWorkerSession.lastDurationMs);
+    }
+    return null;
+  }, [activeWorkerSession, nowMs]);
+
   const terminalHeight = process.stdout.isTTY ? Math.max(1, rows) : undefined;
   return (
     <Box
@@ -2320,11 +2906,14 @@ export function ATeamApp({
           >
             <SessionBrowser
               runs={sessionRuns}
-              activeRunId={state.sessionId ?? state.runId}
+              activeRunId={activeTaskGroupId}
+              taskGroupWorkers={taskGroupWorkers}
+              activeWorkerTaskId={activeWorkerSession?.taskId ?? null}
               focused={focusArea === "sessions" && state.permissionModal === null}
               height={workbenchHeight}
               width={leftPanelWidth}
               onOpenRun={(run) => void openSession(run)}
+              onSelectWorker={selectWorkerSession}
               onFocus={focusSessions}
               onClose={closeSessions}
               onBlur={blurPanel}
@@ -2387,12 +2976,21 @@ export function ATeamApp({
               hiddenNewer={hiddenNewer}
               hasExecution={hasExecution}
               activeActor={activeActor}
+              activeWorkerSession={activeWorkerSession}
+              activeWorkerDurationLabel={activeWorkerDurationLabel}
               spinnerIcon={spinnerIcon}
               elapsedLabel={elapsedLabel}
               selection={selection}
               transcriptLinesRef={transcriptLinesRef}
+              composerInputRef={composerInputRef}
               palette={palette}
               wide={wide}
+              registerClick={registerClick}
+              onReturnToPlanner={returnToPlanner}
+              onDismissBtw={() => store.dismissBtwObserver()}
+              onClearQueue={() => {
+                store.clearQueuedPrompts();
+              }}
             />
           ) : null}
           {activeTab === "config" ? (
@@ -2575,6 +3173,8 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     store,
     cwd,
     runGoal,
+    onWorkerMessage,
+    onBtwObserve,
     close,
     managementController,
     fileController,
@@ -2584,7 +3184,9 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
   } = options;
   const useFullscreen = process.stdout.isTTY === true;
   if (useFullscreen) {
-    process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[?1000h\u001B[?1002h\u001B[?1006h\u001B[H\u001B[2J\u001B[3J");
+    // Do not emit \u001B[?25l here — Ink's useCursor() hook manages hardware
+    // cursor visibility & position so OS IME candidate popups track the input.
+    process.stdout.write("\u001B[?1049h\u001B[?1000h\u001B[?1002h\u001B[?1006h\u001B[H\u001B[2J\u001B[3J");
   }
 
   let instance: ReturnType<typeof render> | undefined;
@@ -2600,6 +3202,8 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
         store={store}
         cwd={cwd}
         runGoal={runGoal}
+        {...(onWorkerMessage ? { onWorkerMessage } : {})}
+        {...(onBtwObserve ? { onBtwObserve } : {})}
         {...(managementController ? { managementController } : {})}
         {...(fileController ? { fileController } : {})}
         {...(terminalController ? { terminalController } : {})}
@@ -2608,7 +3212,9 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
       />,
       {
         exitOnCtrlC: false,
-        patchConsole: true
+        patchConsole: true,
+        incrementalRendering: true,
+        maxFps: 20
       }
     );
     await instance.waitUntilExit();
@@ -3000,12 +3606,19 @@ function ChatPage({
   hiddenNewer,
   hasExecution,
   activeActor,
+  activeWorkerSession,
+  activeWorkerDurationLabel,
   spinnerIcon,
   elapsedLabel,
   selection,
   transcriptLinesRef,
+  composerInputRef,
   palette,
-  wide
+  wide,
+  registerClick,
+  onReturnToPlanner,
+  onDismissBtw,
+  onClearQueue
 }: {
   state: TuiState;
   snapshot: TuiManagementSnapshot;
@@ -3020,17 +3633,29 @@ function ChatPage({
   hiddenNewer: boolean;
   hasExecution: boolean;
   activeActor: ActiveActorInfo | null;
+  activeWorkerSession: WorkerSession | null;
+  activeWorkerDurationLabel: string | null;
   spinnerIcon: string;
   elapsedLabel: string;
   selection: TranscriptSelection | null;
   transcriptLinesRef: React.RefObject<unknown>;
+  composerInputRef: React.RefObject<unknown>;
   palette: TuiThemePalette;
   wide: boolean;
+  registerClick: RegisterClick;
+  onReturnToPlanner: () => void;
+  onDismissBtw: () => void;
+  onClearQueue: () => void;
 }): React.JSX.Element {
   const showScrollbar = totalLines > 0;
   const normalizedSelection = selection
     ? normalizeTranscriptSelection(selection)
     : null;
+  const composerPlaceholder = activeWorkerSession
+    ? `Message ${activeWorkerSession.role} (${activeWorkerSession.taskId})…`
+    : state.busy
+      ? "Enter steer (after tool call) · Tab queue (after turn) · /btw observe…"
+      : "Describe a goal…";
   return (
     <Box
       flexDirection="column"
@@ -3038,6 +3663,60 @@ function ChatPage({
       justifyContent="space-between"
       overflow="hidden"
     >
+      {activeWorkerSession ? (
+        <Box
+          paddingX={1}
+          justifyContent="space-between"
+          borderStyle="single"
+          borderTop={false}
+          borderLeft={false}
+          borderRight={false}
+          borderColor={palette.border}
+          flexShrink={0}
+        >
+          <Box flexShrink={1} marginRight={1}>
+            <Text wrap="truncate-end">
+              <Text bold color={palette.workerRole}>
+                {activeWorkerSession.kind === "observer"
+                  ? "◎"
+                  : activeWorkerSession.kind === "reviewer"
+                    ? "◈"
+                    : "▸"}{" "}
+                Worker Chat
+              </Text>
+              <Text dimColor> · </Text>
+              <Text bold color={palette.accent}>
+                {activeWorkerSession.role}
+              </Text>
+              <Text dimColor> ({activeWorkerSession.taskId}) · </Text>
+              <Text>{activeWorkerSession.title}</Text>
+              <Text dimColor> [{activeWorkerSession.status}]</Text>
+              {activeWorkerDurationLabel ? (
+                <Text color={palette.accent}>
+                  {" "}
+                  · ⏱ {activeWorkerDurationLabel}
+                </Text>
+              ) : null}
+            </Text>
+          </Box>
+          <Box flexShrink={0}>
+            <Clickable
+              id="worker-chat-back-planner"
+              registerClick={registerClick}
+              onClick={onReturnToPlanner}
+            >
+              <Text
+                color={palette.primaryButtonFg}
+                backgroundColor={palette.primaryButtonBg}
+                bold
+              >
+                {" ← Planner "}
+              </Text>
+            </Clickable>
+          </Box>
+        </Box>
+      ) : null}
+
       <Box
         flexDirection="row"
         flexGrow={1}
@@ -3055,26 +3734,41 @@ function ChatPage({
             </Box>
           ) : null}
           {visibleLines.length === 0 ? (
-            <Box flexDirection="column" marginTop={1}>
-              <Text bold color={palette.accent}>
-                ◆ ATeam
-                <Text dimColor bold={false}>
-                  {" "}
-                  · planner {snapshot.plannerHarness} · worker {snapshot.workerHarness}
+            activeWorkerSession ? (
+              <Box flexDirection="column" marginTop={1}>
+                <Text bold color={palette.workerRole}>
+                  {activeWorkerSession.kind === "observer" ? "◎" : "▸"}{" "}
+                  {activeWorkerSession.role} · {activeWorkerSession.taskId}
                 </Text>
-              </Text>
-              <Text dimColor wrap="truncate-middle">
-                Workspace: {cwd}
-              </Text>
-              <Box marginTop={1} flexDirection="column">
-                <Text>
-                  Ask the planner to plan, build, or debug.
-                </Text>
-                <Text dimColor>
-                  Type /help for commands · /settings or ⚙ Settings to configure · Ctrl+B/O/T docks.
-                </Text>
+                <Text dimColor>{activeWorkerSession.title}</Text>
+                <Box marginTop={1}>
+                  <Text dimColor>
+                    Send a message directly to this worker, or click ← Planner (/planner) to return.
+                  </Text>
+                </Box>
               </Box>
-            </Box>
+            ) : (
+              <Box flexDirection="column" marginTop={1}>
+                <Text bold color={palette.accent}>
+                  ◆ ATeam
+                  <Text dimColor bold={false}>
+                    {" "}
+                    · planner {snapshot.plannerHarness} · worker {snapshot.workerHarness}
+                  </Text>
+                </Text>
+                <Text dimColor wrap="truncate-middle">
+                  Workspace: {cwd}
+                </Text>
+                <Box marginTop={1} flexDirection="column">
+                  <Text>
+                    Ask the planner to plan, build, or debug.
+                  </Text>
+                  <Text dimColor>
+                    Type /help for commands · /btw to observe · /steer to redirect · Ctrl+B/O/T docks.
+                  </Text>
+                </Box>
+              </Box>
+            )
           ) : (
             <Box ref={transcriptLinesRef as React.Ref<never>} flexDirection="column">
               {visibleLines.map((line, offset) => {
@@ -3093,7 +3787,19 @@ function ChatPage({
               })}
             </Box>
           )}
-          {activeActor ? (
+          {activeWorkerSession?.busy ||
+          (activeWorkerSession && activeWorkerSession.startedAt !== null) ? (
+            <Box marginTop={visibleLines.length > 0 ? 1 : 0}>
+              <Text color={palette.workerRole} bold>
+                {spinnerIcon} {activeWorkerSession.role} ({activeWorkerSession.taskId})
+              </Text>
+              <Text dimColor>
+                {" "}
+                {activeWorkerSession.busy ? "replying…" : "working…"}
+                {activeWorkerDurationLabel ? ` · ${activeWorkerDurationLabel}` : ""}
+              </Text>
+            </Box>
+          ) : !activeWorkerSession && activeActor ? (
             <Box marginTop={visibleLines.length > 0 ? 1 : 0}>
               <Text
                 color={
@@ -3152,18 +3858,130 @@ function ChatPage({
           </Box>
         ) : null}
 
+        {state.btwObserver ? (
+          <Box
+            marginTop={1}
+            flexDirection="column"
+            borderStyle="round"
+            borderColor={
+              state.btwObserver.status === "failed"
+                ? palette.danger
+                : palette.accentSecondary
+            }
+            paddingX={1}
+          >
+            <Box justifyContent="space-between">
+              <Text wrap="truncate-end">
+                <Text bold color={palette.accentSecondary}>
+                  {state.btwObserver.status === "running" ? spinnerIcon : "◎"} BTW Observer
+                </Text>
+                <Text dimColor> ({state.btwObserver.id}) · </Text>
+                <Text>{state.btwObserver.question}</Text>
+              </Text>
+              <Clickable
+                id="btw-observer-dismiss"
+                registerClick={registerClick}
+                onClick={onDismissBtw}
+              >
+                <Text dimColor> [×] </Text>
+              </Clickable>
+            </Box>
+            <Text wrap="wrap" dimColor={state.btwObserver.answer.length === 0}>
+              {state.btwObserver.answer.length > 0
+                ? state.btwObserver.answer.split("\n").slice(0, 4).join("\n")
+                : "Observing live session state…"}
+            </Text>
+          </Box>
+        ) : null}
+
+        {state.queuedPrompts.length > 0 ? (
+          <Box
+            marginTop={1}
+            paddingX={1}
+            justifyContent="space-between"
+            borderStyle="single"
+            borderTop={false}
+            borderBottom={false}
+            borderRight={false}
+            borderColor={
+              state.pendingSteer ? palette.accent : palette.warning
+            }
+          >
+            <Text wrap="truncate-end">
+              {state.pendingSteer ? (
+                <>
+                  <Text bold color={palette.accent}>
+                    ⚡ Steer pending
+                  </Text>
+                  <Text dimColor>
+                    {" "}
+                    (waiting for tool call
+                    {state.activeToolCalls[0]?.title
+                      ? ` ${state.activeToolCalls[0].title}`
+                      : ""}
+                    ):{" "}
+                  </Text>
+                  <Text>{oneLine(state.pendingSteer.text).slice(0, 56)}</Text>
+                </>
+              ) : (
+                <>
+                  <Text bold color={palette.warning}>
+                    ↳ Queued ({state.queuedPrompts.length}):
+                  </Text>{" "}
+                  {state.queuedPrompts
+                    .slice(0, 2)
+                    .map((item) =>
+                      `${item.mode === "steer" ? "⚡" : "⇥"}${oneLine(item.text).slice(0, 48)}`
+                    )
+                    .join("  ·  ")}
+                  {state.queuedPrompts.length > 2
+                    ? `  +${state.queuedPrompts.length - 2} more`
+                    : ""}
+                </>
+              )}
+            </Text>
+            <Clickable
+              id="queue-clear-btn"
+              registerClick={registerClick}
+              onClick={onClearQueue}
+            >
+              <Text dimColor> [Clear] </Text>
+            </Clickable>
+          </Box>
+        ) : null}
+
         <Box
           marginTop={1}
           flexDirection="column"
           borderStyle="round"
-          borderColor={state.busy ? palette.warning : palette.borderFocused}
+          borderColor={
+            activeWorkerSession
+              ? palette.workerRole
+              : state.busy
+                ? palette.warning
+                : palette.borderFocused
+          }
           paddingX={1}
         >
           <Box>
-            <Text bold color={state.busy ? palette.warning : palette.accent}>
-              ›{" "}
+            <Text
+              bold
+              color={
+                activeWorkerSession
+                  ? palette.workerRole
+                  : state.busy
+                    ? palette.warning
+                    : palette.accent
+              }
+            >
+              {activeWorkerSession ? `@${activeWorkerSession.taskId} › ` : "› "}
             </Text>
-            <ComposerView composer={composer} />
+            <Box ref={composerInputRef as React.Ref<never>} flexGrow={1}>
+              <ComposerView
+                composer={composer}
+                placeholder={composerPlaceholder}
+              />
+            </Box>
           </Box>
         </Box>
       </Box>
@@ -4270,6 +5088,10 @@ function TranscriptLineRow({
       line.streaming && line.lastLine ? (
         <Text color={palette.accent}>▍</Text>
       ) : null;
+    const durationEl =
+      !line.streaming && line.lastLine && line.durationMs !== undefined ? (
+        <Text dimColor> · ⏱ {formatElapsed(line.durationMs)}</Text>
+      ) : null;
     if (
       selectionRange &&
       selectionRange.endCol > selectionRange.startCol &&
@@ -4295,9 +5117,93 @@ function TranscriptLineRow({
           </Text>
           {after}
           {cursorEl}
+          {durationEl}
         </Text>
       );
     }
+
+    if (line.spans && line.spans.length > 0) {
+      const isHeading =
+        line.variant === "heading1" ||
+        line.variant === "heading2" ||
+        line.variant === "heading3";
+      const isCodeChrome =
+        line.variant === "code-header" ||
+        line.variant === "code-footer" ||
+        line.variant === "hr";
+      const isFolded = line.variant === "folded";
+      const isQuote = line.variant === "blockquote";
+      return (
+        <Text
+          {...(isHeading
+            ? {
+                color:
+                  line.variant === "heading1"
+                    ? palette.accent
+                    : palette.accentSecondary,
+                bold: true
+              }
+            : isFolded
+              ? { color: palette.warning, dimColor: true }
+              : isCodeChrome
+                ? { dimColor: true }
+                : textColor
+                  ? { color: textColor }
+                  : {})}
+          {...(dim ? { dimColor: true } : {})}
+          {...(isQuote ? { italic: true } : {})}
+          wrap="truncate-end"
+        >
+          {line.spans.map((span, idx) => {
+            if (span.style === "bold") {
+              return (
+                <Text key={idx} bold>
+                  {span.text}
+                </Text>
+              );
+            }
+            if (span.style === "italic") {
+              return (
+                <Text key={idx} italic>
+                  {span.text}
+                </Text>
+              );
+            }
+            if (span.style === "code") {
+              return (
+                <Text
+                  key={idx}
+                  color={palette.accentSecondary}
+                  {...(line.variant === "code-line"
+                    ? {}
+                    : { backgroundColor: palette.userMessageBg })}
+                >
+                  {span.text}
+                </Text>
+              );
+            }
+            if (span.style === "link") {
+              return (
+                <Text key={idx} color={palette.accent} underline>
+                  {span.text}
+                </Text>
+              );
+            }
+            if (span.style === "dim") {
+              return (
+                <Text key={idx} dimColor>
+                  {span.text}
+                </Text>
+              );
+            }
+            return <Text key={idx}>{span.text}</Text>;
+          })}
+          {cursorEl}
+          {durationEl}
+        </Text>
+      );
+    }
+
     return (
       <Text
         {...(textColor ? { color: textColor } : {})}
@@ -4306,6 +5212,7 @@ function TranscriptLineRow({
       >
         {line.text}
         {cursorEl}
+        {durationEl}
       </Text>
     );
   };
@@ -4465,15 +5372,19 @@ function PermissionModal({
 }
 
 function ComposerView({
-  composer
+  composer,
+  placeholder = "Describe a goal…"
 }: {
   composer: ComposerState;
+  placeholder?: string;
 }): React.JSX.Element {
   if (composer.draft.length === 0) {
+    const firstChar = placeholder[0] ?? " ";
+    const rest = placeholder.slice(1);
     return (
       <Text>
-        <Text inverse>D</Text>
-        <Text dimColor>escribe a goal…</Text>
+        <Text inverse>{firstChar}</Text>
+        <Text dimColor>{rest}</Text>
       </Text>
     );
   }
@@ -4501,6 +5412,14 @@ function ComposerView({
   );
 }
 
+interface SlashCommandHandlers {
+  triggerSteer: (text: string) => void;
+  runBtwObserver: (question: string) => void;
+  selectWorkerSession: (taskId: string) => void;
+  returnToPlanner: () => void;
+  selectPluginTheme: (name: string | null) => void;
+}
+
 async function executeSlashCommand(
   commandLine: string,
   state: TuiState,
@@ -4512,27 +5431,121 @@ async function executeSlashCommand(
   togglePanel: (panel: TuiWorkbenchPanel) => void,
   themeState: TuiThemeState,
   applyTheme: (theme: TuiThemeMode) => Promise<TuiThemeState>,
+  handlers: SlashCommandHandlers,
   managementController?: TuiManagementController,
   onManagementUpdate?: (snapshot: TuiManagementSnapshot) => void,
   pluginRegistry?: PluginRegistry
 ): Promise<void> {
   const [command = "", ...args] = commandLine.trim().split(/\s+/);
   switch (command.toLowerCase()) {
+    case "/steer":
+    case "/s": {
+      handlers.triggerSteer(args.join(" "));
+      return;
+    }
+    case "/queue": {
+      const sub = args[0]?.trim().toLowerCase();
+      if (sub === "clear" || sub === "reset") {
+        const cleared = store.clearQueuedPrompts();
+        store.addSystemMessage(
+          cleared > 0
+            ? `Cleared ${cleared} queued prompt${cleared === 1 ? "" : "s"}.`
+            : "Prompt queue is already empty."
+        );
+        return;
+      }
+      if (args.length > 0) {
+        const queuedText = args.join(" ").trim();
+        if (queuedText.length > 0) {
+          store.enqueuePrompt(queuedText, "queue");
+          store.addSystemMessage(`⇥ Queued for after current turn: ${queuedText}`);
+          return;
+        }
+      }
+      const queued = store.getSnapshot().queuedPrompts;
+      if (queued.length === 0) {
+        store.addSystemMessage("Prompt queue is empty.");
+        return;
+      }
+      store.addSystemMessage(
+        [
+          `Queued prompts (${queued.length}):`,
+          ...queued.map(
+            (item, idx) =>
+              `  ${idx + 1}. ${item.mode === "steer" ? "[steer] " : "[queue] "}${item.text}`
+          ),
+          "Press Tab while busy to queue; use /queue clear to empty."
+        ].join("\n")
+      );
+      return;
+    }
+    case "/btw": {
+      handlers.runBtwObserver(args.join(" "));
+      return;
+    }
+    case "/worker": {
+      const taskId = args[0]?.trim();
+      const workers = store.getSnapshot().workerSessions;
+      if (!taskId) {
+        if (workers.length === 0) {
+          store.addSystemMessage(
+            "No worker sessions in the active task group yet."
+          );
+          return;
+        }
+        store.addSystemMessage(
+          [
+            `Task group workers (${workers.length}):`,
+            ...workers.map(
+              (worker) =>
+                `  ${worker.taskId} · ${worker.role} [${worker.status}] — ${worker.title}`
+            ),
+            "Use /worker <taskId> or click a worker in Sessions (Ctrl+B) to chat directly."
+          ].join("\n")
+        );
+        return;
+      }
+      handlers.selectWorkerSession(taskId);
+      return;
+    }
+    case "/planner": {
+      handlers.returnToPlanner();
+      return;
+    }
     case "/theme": {
       const requested = args[0]?.trim().toLowerCase();
+      const pluginThemes = pluginRegistry?.list("theme") ?? [];
       if (!requested) {
+        const extra =
+          pluginThemes.length > 0
+            ? ` · Plugin themes: ${pluginThemes.map((t) => t.name).join(", ")}.`
+            : "";
         store.addSystemMessage(
-          `Theme: ${formatThemeLabel(themeState.mode, themeState.resolved)}. Options: system, dark, light.`
+          `Theme: ${formatThemeLabel(themeState.mode, themeState.resolved)}. Options: system, dark, light.${extra}`
+        );
+        return;
+      }
+      const matchedPluginTheme = pluginThemes.find(
+        (item) =>
+          item.name.toLowerCase() === requested ||
+          item.id.toLowerCase() === requested
+      );
+      if (matchedPluginTheme) {
+        handlers.selectPluginTheme(matchedPluginTheme.name);
+        store.addSystemMessage(
+          `Theme set to plugin theme "${matchedPluginTheme.label ?? matchedPluginTheme.name}".`
         );
         return;
       }
       if (!isThemeMode(requested)) {
+        const choices = ["system", "dark", "light", ...pluginThemes.map((t) => t.name)].join(" | ");
         store.addSystemMessage(
-          `Invalid theme "${requested}". Use: /theme system | dark | light`
+          `Invalid theme "${requested}". Use: /theme ${choices}`
         );
         return;
       }
       try {
+        handlers.selectPluginTheme(null);
         const next = await applyTheme(requested);
         store.addSystemMessage(
           `Theme set to ${formatThemeLabel(next.mode, next.resolved)}.`
@@ -4576,6 +5589,18 @@ async function executeSlashCommand(
             updatedMeta?.compactedUpToSeq ??
               state.compactedMessages + result.compactedCount
           );
+          if (pluginRegistry) {
+            void pluginRegistry
+              .runHooks("session/compact", {
+                sessionId: result.sessionId,
+                focus,
+                summary: result.summary,
+                tokensBefore: result.tokensBefore,
+                tokensAfter: result.tokensAfter,
+                strategy: result.strategy
+              })
+              .catch(() => undefined);
+          }
           if (result.strategy === "noop") {
             store.addSystemMessage(
               `Context is already compact (~${formatTokenCount(result.tokensAfter)} tokens).`
@@ -4829,14 +5854,19 @@ function pluginHelpText(pluginRegistry?: PluginRegistry): string {
   const commands = pluginRegistry.list("command");
   const tools = pluginRegistry.list("tool");
   const harnesses = pluginRegistry.list("harness");
+  const themes = pluginRegistry.list("theme");
+  const renderers = pluginRegistry.list("renderer");
   return [
-    `Plugins: ${panels.length} panels · ${commands.length} commands · ${tools.length} tools · ${harnesses.length} harnesses`,
+    `Plugins: ${panels.length} panels · ${commands.length} commands · ${tools.length} tools · ${harnesses.length} harnesses · ${themes.length} themes · ${renderers.length} renderers`,
     commands.length > 0
       ? `Commands: ${commands.map((command) => `/${command.name}`).join(", ")}`
       : "No plugin commands loaded.",
     panels.length > 0
       ? `Panels: ${panels.map((panel) => `${panel.title} (${panel.location})`).join(", ")}`
       : "No plugin panels loaded.",
+    ...(themes.length > 0
+      ? [`Themes: ${themes.map((theme) => theme.name).join(", ")}`]
+      : []),
     "Use the plugin pane buttons in the header; Ctrl+W or Esc closes the active pane."
   ].join("\n");
 }
@@ -4870,33 +5900,151 @@ function workersText(state: TuiState): string {
     .join("\n");
 }
 
+function buildBtwSessionSnapshot(
+  state: TuiState,
+  activeActor: ActiveActorInfo | null,
+  elapsedLabel: string
+): string {
+  const lines: string[] = [];
+  lines.push(
+    `Run status: ${state.runStatus}${state.busy ? " (busy)" : " (idle)"}${
+      state.busy ? ` · elapsed ${elapsedLabel}` : ""
+    }`
+  );
+  if (activeActor) {
+    lines.push(`Active actor: ${activeActor.roleLabel} — ${activeActor.detail}`);
+  }
+  if (state.sessionTitle || state.sessionId) {
+    lines.push(
+      `Task group: ${state.sessionTitle ?? "(untitled)"} (${state.sessionId ?? state.runId ?? "local"})`
+    );
+  }
+  if (state.queuedPrompts.length > 0) {
+    lines.push(
+      `Queued prompts (${state.queuedPrompts.length}): ${state.queuedPrompts
+        .map((item) => `${item.mode === "steer" ? "[steer] " : ""}${item.text}`)
+        .join(" | ")}`
+    );
+  }
+  if (state.tasks.length > 0) {
+    lines.push("Tasks:");
+    for (const task of state.tasks) {
+      lines.push(`- ${task.id} [${task.status}] (${task.role}): ${task.title}`);
+    }
+  }
+  if (state.workers.length > 0) {
+    lines.push("Workers:");
+    for (const worker of state.workers) {
+      const snippet = oneLine(worker.recentOutput).slice(0, 220);
+      lines.push(
+        `- ${worker.taskId} [${worker.status}] (${worker.role}): ${worker.title}${
+          snippet ? ` | recent: ${snippet}` : ""
+        }`
+      );
+    }
+  }
+  const recentMessages = state.transcript.slice(-6);
+  if (recentMessages.length > 0) {
+    lines.push("Recent conversation:");
+    for (const entry of recentMessages) {
+      lines.push(`- [${entry.kind}] ${oneLine(entry.text).slice(0, 220)}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildLocalBtwFallback(
+  question: string,
+  state: TuiState,
+  activeActor: ActiveActorInfo | null,
+  elapsedLabel: string
+): string {
+  const completed = state.tasks.filter((task) => task.status === "completed").length;
+  const running = state.tasks.filter(
+    (task) => task.status === "running" || task.status === "assigned"
+  );
+  const parts: string[] = [
+    activeActor
+      ? `${activeActor.roleLabel} is active (${activeActor.detail}, ${elapsedLabel}).`
+      : `Session is ${state.runStatus}${state.busy ? ` (${elapsedLabel})` : ""}.`
+  ];
+  if (state.tasks.length > 0) {
+    parts.push(
+      `Tasks: ${completed}/${state.tasks.length} done${
+        running.length > 0
+          ? `; running: ${running.map((t) => `${t.id}(${t.role})`).join(", ")}`
+          : ""
+      }.`
+    );
+  }
+  if (state.queuedPrompts.length > 0) {
+    parts.push(`Queued prompts: ${state.queuedPrompts.length}.`);
+  }
+  const latestWorker = state.workers.find(
+    (worker) => worker.status === "running" && worker.recentOutput.trim().length > 0
+  );
+  if (latestWorker) {
+    parts.push(
+      `${latestWorker.taskId} recent: ${oneLine(latestWorker.recentOutput).slice(0, 140)}`
+    );
+  }
+  if (question && parts.length === 1 && state.tasks.length === 0) {
+    parts.push(`Question: ${question}`);
+  }
+  return parts.join(" ");
+}
+
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /compact [focus], /status, /workers, /remember, /forget, /sessions, /files, /terminal, /theme, /settings, /help, /quit",
+    "Commands: /new, /compact [focus], /steer <text>, /queue [text|clear], /btw [q], /worker [id], /planner, /status, /workers, /remember, /forget, /theme, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),
-    "Settings: /settings, /dashboard, /config, /agents, /runs, /plugins, /memory",
-    "In Settings: [ / ] switch tabs, Esc returns to Chat.",
-    "Editing: Ctrl+A/E start/end · Ctrl+U/K kill to start/end · Ctrl+W delete word · Ctrl+D/H delete.",
-    "Enter sends the goal to the planner.",
-    "Ctrl+J inserts a newline.",
-    "Ctrl+R refreshes management data.",
-    "Ctrl+B sessions · Ctrl+O files · Ctrl+T terminal.",
-    "Ctrl+C cancels while busy; otherwise it exits.",
-    "PageUp/PageDown scrolls the conversation.",
-    "Permission dialog: ↑/↓ select, Enter confirm, Esc cancel."
+    "Settings: /settings, /dashboard, /config, /agents, /runs, /plugins, /memory ([ / ] switch, Esc Chat).",
+    "Busy: Enter steers (after current tool call) · Tab queues (after turn) · /btw observes without interrupting.",
+    "Task Groups: Ctrl+B Sessions shows nested workers; click or /worker <id> to chat directly (/planner returns).",
+    "Editing: Ctrl+A/E start/end · Ctrl+U/K kill · Ctrl+W word · Ctrl+D/H del · Ctrl+J newline.",
+    "Docks & Nav: Ctrl+B sessions · Ctrl+O files · Ctrl+T terminal · Ctrl+R refresh · PgUp/PgDn scroll.",
+    "Control: Ctrl+C cancels while busy (otherwise exits) · Permission dialog: ↑/↓ select, Enter confirm, Esc cancel."
   ].join("\n");
 }
 
 function buildTranscriptLines(
   transcript: TuiState["transcript"],
-  wrapWidth: number
+  wrapWidth: number,
+  options: {
+    foldLongOutput?: boolean;
+    renderers?: readonly RendererContribution[];
+  } = {}
 ): TranscriptLine[] {
   const lines: TranscriptLine[] = [];
   const userWidth = Math.max(12, wrapWidth - 4);
   const bodyWidth = Math.max(12, wrapWidth - 2);
+  const renderers = options.renderers ?? [];
+
+  const applyRenderers = (entry: TuiState["transcript"][number]): string => {
+    if (renderers.length === 0) return entry.text;
+    let text = entry.text;
+    for (const renderer of renderers) {
+      try {
+        const input = {
+          kind: entry.kind,
+          text,
+          ...(entry.taskId ? { taskId: entry.taskId } : {})
+        };
+        if (renderer.match(input)) {
+          const transformed = renderer.render(input);
+          if (typeof transformed === "string") {
+            text = transformed;
+          }
+        }
+      } catch {
+        // Isolate renderer plugin errors so they never break transcript display.
+      }
+    }
+    return text;
+  };
 
   transcript.forEach((entry, entryIndex) => {
     if (entryIndex > 0) {
@@ -4907,7 +6055,31 @@ function buildTranscriptLines(
       });
     }
     const targetWidth = entry.kind === "user" ? userWidth : bodyWidth;
-    const wrapped = wrapTextLines(entry.text, targetWidth);
+    const effectiveText = applyRenderers(entry);
+    if (entry.kind === "planner" || entry.kind === "worker") {
+      const rendered = renderMarkdownLines(effectiveText, {
+        maxCols: targetWidth,
+        foldLongOutput: options.foldLongOutput ?? true,
+        isStreaming: entry.streaming === true
+      });
+      rendered.forEach((segment, lineIndex) => {
+        lines.push({
+          key: `${entry.id}:${lineIndex}`,
+          kind: entry.kind,
+          text: segment.text,
+          spans: segment.spans,
+          variant: segment.variant,
+          firstLine: lineIndex === 0,
+          lastLine: lineIndex === rendered.length - 1,
+          softWrappedFromPrev: segment.softWrapped,
+          ...(entry.streaming ? { streaming: true } : {}),
+          ...(entry.taskId ? { taskId: entry.taskId } : {}),
+          ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {})
+        });
+      });
+      return;
+    }
+    const wrapped = wrapTextLines(effectiveText, targetWidth);
     wrapped.forEach((segment, lineIndex) => {
       lines.push({
         key: `${entry.id}:${lineIndex}`,
@@ -4917,12 +6089,37 @@ function buildTranscriptLines(
         lastLine: lineIndex === wrapped.length - 1,
         softWrappedFromPrev: segment.softWrapped,
         ...(entry.streaming ? { streaming: true } : {}),
-        ...(entry.taskId ? { taskId: entry.taskId } : {})
+        ...(entry.taskId ? { taskId: entry.taskId } : {}),
+        ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {})
       });
     });
   });
 
   return lines;
+}
+
+export function computeComposerCaretOffset(
+  prefixBeforeCursor: string,
+  maxCols: number
+): { colOffset: number; rowOffset: number } {
+  const limit = Math.max(4, maxCols);
+  let rowOffset = 0;
+  let colOffset = 0;
+  for (const ch of prefixBeforeCursor) {
+    if (ch === "\n") {
+      rowOffset += 1;
+      colOffset = 0;
+      continue;
+    }
+    const width = stringDisplayWidth(ch);
+    if (colOffset + width >= limit) {
+      rowOffset += 1;
+      colOffset = colOffset + width === limit ? 0 : width;
+    } else {
+      colOffset += width;
+    }
+  }
+  return { colOffset, rowOffset };
 }
 
 function getVisibleLines(

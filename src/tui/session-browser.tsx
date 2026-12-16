@@ -12,13 +12,26 @@ import {
 
 export type { TuiRunSummary } from "./management.js";
 
+export interface SessionBrowserWorker {
+  readonly taskId: string;
+  readonly title: string;
+  readonly role: string;
+  readonly status: string;
+  readonly kind: "worker" | "observer" | "reviewer";
+  readonly messageCount: number;
+  readonly durationLabel?: string;
+}
+
 export interface SessionBrowserProps {
   runs: readonly TuiRunSummary[];
   activeRunId?: string | null;
+  taskGroupWorkers?: readonly SessionBrowserWorker[];
+  activeWorkerTaskId?: string | null;
   focused: boolean;
   height?: number;
   width?: number;
   onOpenRun: (run: TuiRunSummary) => void;
+  onSelectWorker?: (taskId: string) => void;
   onFocus: () => void;
   onClose: () => void;
   onRefresh?: () => void;
@@ -32,6 +45,22 @@ export interface RunStatusPresentation {
   label: string;
   color: string;
 }
+
+type BrowserTreeItem =
+  | {
+      readonly kind: "group";
+      readonly key: string;
+      readonly run: TuiRunSummary;
+      readonly workerCount: number;
+      readonly rows: 2;
+    }
+  | {
+      readonly kind: "worker";
+      readonly key: string;
+      readonly worker: SessionBrowserWorker;
+      readonly isLast: boolean;
+      readonly rows: 1;
+    };
 
 /**
  * Compact, deterministic time label for a session row. Relative labels are
@@ -99,16 +128,20 @@ export function truncateText(
 }
 
 /**
- * A left-dock session browser. It owns only selection and presentation; all
- * run opening, refresh, focus, and close behavior is delegated to the host.
+ * A left-dock Task Group & Session browser. Each session acts as a Task Group
+ * rooted at its Planner conversation, with spawned Workers and /btw observers
+ * nested underneath for direct one-click communication.
  */
 export function SessionBrowser({
   runs,
   activeRunId,
+  taskGroupWorkers = [],
+  activeWorkerTaskId = null,
   focused,
   height = 12,
   width = 36,
   onOpenRun,
+  onSelectWorker,
   onFocus,
   onClose,
   onRefresh,
@@ -124,35 +157,112 @@ export function SessionBrowser({
   const listRef = useRef<unknown>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const previousFocusedRef = useRef(false);
-  const activeIndex = useMemo(
-    () =>
-      activeRunId == null
-        ? -1
-        : runs.findIndex((run) => run.id === activeRunId),
-    [activeRunId, runs]
-  );
+
+  const items = useMemo<BrowserTreeItem[]>(() => {
+    const out: BrowserTreeItem[] = [];
+    const activeGroupId = activeRunId ?? runs[0]?.id ?? null;
+    let attachedWorkers = false;
+
+    for (const run of runs) {
+      const isHostGroup =
+        taskGroupWorkers.length > 0 &&
+        !attachedWorkers &&
+        (activeGroupId === null || run.id === activeGroupId);
+      out.push({
+        kind: "group",
+        key: `group:${run.id}`,
+        run,
+        workerCount: isHostGroup ? taskGroupWorkers.length : 0,
+        rows: 2
+      });
+      if (isHostGroup) {
+        attachedWorkers = true;
+        taskGroupWorkers.forEach((worker, idx) => {
+          out.push({
+            kind: "worker",
+            key: `worker:${worker.taskId}`,
+            worker,
+            isLast: idx === taskGroupWorkers.length - 1,
+            rows: 1
+          });
+        });
+      }
+    }
+
+    // If workers exist before a persisted session is listed, attach them directly.
+    if (!attachedWorkers && taskGroupWorkers.length > 0) {
+      taskGroupWorkers.forEach((worker, idx) => {
+        out.push({
+          kind: "worker",
+          key: `worker:${worker.taskId}`,
+          worker,
+          isLast: idx === taskGroupWorkers.length - 1,
+          rows: 1
+        });
+      });
+    }
+    return out;
+  }, [activeRunId, runs, taskGroupWorkers]);
+
+  const activeItemIndex = useMemo(() => {
+    if (activeWorkerTaskId) {
+      const workerIdx = items.findIndex(
+        (item) =>
+          item.kind === "worker" && item.worker.taskId === activeWorkerTaskId
+      );
+      if (workerIdx >= 0) return workerIdx;
+    }
+    if (activeRunId != null) {
+      return items.findIndex(
+        (item) => item.kind === "group" && item.run.id === activeRunId
+      );
+    }
+    return -1;
+  }, [activeRunId, activeWorkerTaskId, items]);
 
   useEffect(() => {
     setSelectedIndex((current) => {
-      if (runs.length === 0) return 0;
-      if (activeIndex >= 0) return activeIndex;
-      return Math.min(current, runs.length - 1);
+      if (items.length === 0) return 0;
+      if (activeItemIndex >= 0) return activeItemIndex;
+      return Math.min(current, items.length - 1);
     });
-  }, [activeIndex, runs.length]);
+  }, [activeItemIndex, items.length]);
 
   const safeHeight = Math.max(3, height);
   const safeWidth = Math.max(12, width);
   const innerWidth = Math.max(6, safeWidth - 3);
-  const rowHeight = 2;
-  const visibleCount = Math.max(1, Math.floor((safeHeight - 4) / rowHeight));
-  const visibleStart = Math.max(
-    0,
-    Math.min(
-      Math.max(0, selectedIndex - Math.floor((visibleCount - 1) / 2)),
-      Math.max(0, runs.length - visibleCount)
-    )
-  );
-  const visibleRuns = runs.slice(visibleStart, visibleStart + visibleCount);
+  const availableRows = Math.max(2, safeHeight - 4);
+
+  const visibleSlice = useMemo(() => {
+    if (items.length === 0) {
+      return { start: 0, entries: [] as BrowserTreeItem[] };
+    }
+    const clampedSelected = Math.max(0, Math.min(items.length - 1, selectedIndex));
+    let start = 0;
+    // Scroll window to keep clampedSelected visible within availableRows.
+    const rowsBefore = (from: number, toInclusive: number): number => {
+      let total = 0;
+      for (let i = from; i <= toInclusive; i += 1) {
+        total += items[i]?.rows ?? 1;
+      }
+      return total;
+    };
+    while (
+      start < clampedSelected &&
+      rowsBefore(start, clampedSelected) > availableRows
+    ) {
+      start += 1;
+    }
+    const entries: BrowserTreeItem[] = [];
+    let usedRows = 0;
+    for (let i = start; i < items.length; i += 1) {
+      const item = items[i]!;
+      if (entries.length > 0 && usedRows + item.rows > availableRows) break;
+      entries.push(item);
+      usedRows += item.rows;
+    }
+    return { start, entries };
+  }, [availableRows, items, selectedIndex]);
 
   const onFocusRef = useRef(onFocus);
   onFocusRef.current = onFocus;
@@ -160,21 +270,21 @@ export function SessionBrowser({
   onCloseRef.current = onClose;
   const onOpenRunRef = useRef(onOpenRun);
   onOpenRunRef.current = onOpenRun;
+  const onSelectWorkerRef = useRef(onSelectWorker);
+  onSelectWorkerRef.current = onSelectWorker;
   const onNewSessionRef = useRef(onNewSession);
   onNewSessionRef.current = onNewSession;
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
   const mouseStateRef = useRef({
-    runs,
-    visibleRuns,
-    visibleStart,
-    rowHeight
+    items,
+    visibleEntries: visibleSlice.entries,
+    visibleStart: visibleSlice.start
   });
   mouseStateRef.current = {
-    runs,
-    visibleRuns,
-    visibleStart,
-    rowHeight
+    items,
+    visibleEntries: visibleSlice.entries,
+    visibleStart: visibleSlice.start
   };
 
   useLayoutEffect(() => {
@@ -188,7 +298,7 @@ export function SessionBrowser({
       for (const event of parseWorkbenchMouseEvents(value)) {
         if (event.kind === "wheel-up" || event.kind === "wheel-down") {
           if (isPointInside(panelRef.current, event)) {
-            const total = mouseStateRef.current.runs.length;
+            const total = mouseStateRef.current.items.length;
             if (total > 0) {
               const delta = event.kind === "wheel-up" ? -1 : 1;
               setSelectedIndex((current) =>
@@ -219,14 +329,27 @@ export function SessionBrowser({
           event.y >= listBounds.y &&
           event.y < listBounds.y + listBounds.height
         ) {
-          const { visibleRuns: currentVisible, visibleStart: start, rowHeight: step } =
-            mouseStateRef.current;
-          const rowOffset = Math.floor((event.y - listBounds.y) / step);
-          const clickedRun = currentVisible[rowOffset];
+          const { visibleEntries, visibleStart } = mouseStateRef.current;
+          const relY = event.y - listBounds.y;
+          let cursorY = 0;
+          let clickedOffset = -1;
+          for (let i = 0; i < visibleEntries.length; i += 1) {
+            const h = visibleEntries[i]!.rows;
+            if (relY >= cursorY && relY < cursorY + h) {
+              clickedOffset = i;
+              break;
+            }
+            cursorY += h;
+          }
           onFocusRef.current();
-          if (clickedRun) {
-            setSelectedIndex(start + rowOffset);
-            onOpenRunRef.current(clickedRun);
+          if (clickedOffset >= 0) {
+            const clickedItem = visibleEntries[clickedOffset];
+            setSelectedIndex(visibleStart + clickedOffset);
+            if (clickedItem?.kind === "group") {
+              onOpenRunRef.current(clickedItem.run);
+            } else if (clickedItem?.kind === "worker") {
+              onSelectWorkerRef.current?.(clickedItem.worker.taskId);
+            }
           }
           return;
         }
@@ -251,13 +374,17 @@ export function SessionBrowser({
       }
       if (key.downArrow) {
         setSelectedIndex((current) =>
-          Math.min(Math.max(0, runs.length - 1), current + 1)
+          Math.min(Math.max(0, items.length - 1), current + 1)
         );
         return;
       }
       if (key.return) {
-        const selectedRun = runs[selectedIndex];
-        if (selectedRun) onOpenRun(selectedRun);
+        const selected = items[selectedIndex];
+        if (selected?.kind === "group") {
+          onOpenRun(selected.run);
+        } else if (selected?.kind === "worker") {
+          onSelectWorker?.(selected.worker.taskId);
+        }
         return;
       }
       if (key.escape) {
@@ -273,8 +400,8 @@ export function SessionBrowser({
         return;
       }
       if (command === "d" && onDeleteSession) {
-        const selectedRun = runs[selectedIndex];
-        if (selectedRun) onDeleteSession(selectedRun);
+        const selected = items[selectedIndex];
+        if (selected?.kind === "group") onDeleteSession(selected.run);
         return;
       }
       if (command === "r") {
@@ -305,7 +432,7 @@ export function SessionBrowser({
       width={safeWidth}
       height={safeHeight}
       borderStyle="single"
-      borderColor={focused ? "gray" : "gray"}
+      borderColor="gray"
       borderTop={false}
       borderBottom={false}
       borderLeft={false}
@@ -315,7 +442,11 @@ export function SessionBrowser({
     >
       <WorkbenchPaneHeader
         title="Sessions"
-        meta={`${runs.length}`}
+        meta={
+          taskGroupWorkers.length > 0
+            ? `${runs.length} · ${taskGroupWorkers.length}w`
+            : `${runs.length}`
+        }
         focused={focused}
         width={innerWidth}
         actions={
@@ -341,35 +472,117 @@ export function SessionBrowser({
         }
       />
 
-      {runs.length === 0 ? (
+      {items.length === 0 ? (
         <Box flexDirection="column" paddingTop={1}>
           <Text color="gray">No sessions yet.</Text>
           <Text dimColor>Start a run from Chat.</Text>
         </Box>
       ) : (
         <Box ref={listRef as React.Ref<never>} flexDirection="column">
-          {visibleRuns.map((run, offset) => {
-            const index = visibleStart + offset;
+          {visibleSlice.entries.map((item, offset) => {
+            const index = visibleSlice.start + offset;
             const selected = index === selectedIndex;
-            const active = run.id === activeRunId;
+
+            if (item.kind === "worker") {
+              const { worker, isLast } = item;
+              const active = worker.taskId === activeWorkerTaskId;
+              const presentation = runStatusPresentation(worker.status);
+              const branch = isLast ? "└─" : "├─";
+              const icon =
+                worker.kind === "observer"
+                  ? "◎"
+                  : worker.kind === "reviewer"
+                    ? "◈"
+                    : presentation.icon;
+              const durationText = worker.durationLabel ?? "";
+              const durationReserve = durationText.length > 0 ? durationText.length + 1 : 0;
+              const baseLabel =
+                worker.kind === "observer"
+                  ? worker.title
+                  : `${worker.role} · ${worker.title}`;
+              const label = truncateHead(
+                baseLabel,
+                Math.max(4, innerWidth - 6 - durationReserve)
+              );
+              const iconColor =
+                worker.kind === "observer"
+                  ? "magenta"
+                  : worker.kind === "reviewer"
+                    ? "cyan"
+                    : presentation.color;
+              return (
+                <Box
+                  key={item.key}
+                  height={1}
+                  width="100%"
+                  justifyContent="space-between"
+                  {...(selected
+                    ? { backgroundColor: focused ? ("blue" as const) : ("gray" as const) }
+                    : {})}
+                >
+                  <Text
+                    wrap="truncate-end"
+                    bold={selected || active}
+                    {...(selected
+                      ? { color: "black" as const }
+                      : active
+                        ? { color: "cyan" as const }
+                        : {})}
+                  >
+                    {selected ? "›" : " "} {branch}{" "}
+                    <Text
+                      {...(selected
+                        ? { color: "black" }
+                        : { color: iconColor })}
+                    >
+                      {icon}
+                    </Text>{" "}
+                    {label}
+                  </Text>
+                  {durationText.length > 0 ? (
+                    <Box flexShrink={0} marginLeft={1}>
+                      <Text
+                        {...(selected
+                          ? { color: "black" as const }
+                          : { dimColor: true })}
+                      >
+                        {durationText}
+                      </Text>
+                    </Box>
+                  ) : null}
+                </Box>
+              );
+            }
+
+            const { run, workerCount } = item;
+            const active =
+              run.id === activeRunId && activeWorkerTaskId === null;
             const presentation = runStatusPresentation(run.status);
-            const marker = selected ? "›" : active ? "●" : " ";
+            const marker = selected
+              ? "›"
+              : workerCount > 0
+                ? "▾"
+                : active
+                  ? "●"
+                  : " ";
             const goal = truncateHead(
               run.goal.trim() || "(untitled session)",
               Math.max(4, innerWidth - 3)
             );
+            const groupBadge =
+              workerCount > 0 ? ` · ${workerCount}w` : "";
             const meta = truncateHead(
-              `${presentation.label} · ${formatRunTime(run.createdAt)} · ${run.id}`,
+              `${presentation.label} · ${formatRunTime(run.createdAt)} · ${run.id}${groupBadge}`,
               Math.max(4, innerWidth - 2)
             );
             return (
               <Box
-                key={run.id}
+                key={item.key}
                 flexDirection="column"
-                height={rowHeight}
+                height={2}
                 width="100%"
                 {...(selected
-                  ? { backgroundColor: focused ? "blue" as const : "gray" as const }
+                  ? { backgroundColor: focused ? ("blue" as const) : ("gray" as const) }
                   : {})}
               >
                 <Text
@@ -381,7 +594,14 @@ export function SessionBrowser({
                       ? { color: "cyan" as const }
                       : {})}
                 >
-                  {marker} <Text {...(selected ? { color: "black" } : { color: presentation.color })}>{presentation.icon}</Text>{" "}
+                  {marker}{" "}
+                  <Text
+                    {...(selected
+                      ? { color: "black" }
+                      : { color: presentation.color })}
+                  >
+                    {presentation.icon}
+                  </Text>{" "}
                   {goal}
                 </Text>
                 <Text
@@ -403,5 +623,4 @@ export function SessionBrowser({
       <WorkbenchPaneFooter>{truncateHead(controls, innerWidth)}</WorkbenchPaneFooter>
     </Box>
   );
-
 }

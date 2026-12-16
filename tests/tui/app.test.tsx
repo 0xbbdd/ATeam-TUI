@@ -2129,4 +2129,534 @@ describe("ATeam TUI management workbench", () => {
     });
   });
 
+  it("queues follow-up prompts on Tab while busy and dispatches only after the current turn finishes", async () => {
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const goals: string[] = [];
+    const resolvers: Array<(res: { status: "completed"; summary: string }) => void> = [];
+
+    const runGoal: TuiRunGoal = vi.fn(async (goal) => {
+      goals.push(goal);
+      return await new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 108, rows: 26 }}
+        runGoal={runGoal}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // Start first turn with Enter
+    app.stdin.write("First task");
+    app.stdin.write("\r");
+    await waitFor(() => expect(goals).toEqual(["First task"]));
+
+    // While busy, press Tab -> queues follow-up prompt WITHOUT interrupting active turn
+    app.stdin.write("Second follow-up");
+    app.stdin.write("\t");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Queued (1):");
+      expect(output).toContain("Second follow-up");
+    });
+    expect(goals).toEqual(["First task"]);
+    expect(store.getSnapshot().busy).toBe(true);
+
+    // Finish first turn -> queued prompt automatically dispatches!
+    resolvers[0]!({ status: "completed", summary: "First task complete." });
+    await waitFor(() => expect(goals).toEqual(["First task", "Second follow-up"]));
+
+    resolvers[1]!({ status: "completed", summary: "Second task complete." });
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Second task complete.");
+      expect(output).not.toContain("Queued (");
+    });
+  });
+
+  it("steers on Enter while busy, deferring interruption until the active tool call completes", async () => {
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const received: Array<{ goal: string; aborted: boolean }> = [];
+    let secondResolve!: (res: { status: "completed"; summary: string }) => void;
+
+    const runGoal: TuiRunGoal = vi.fn(async (goal, signal) => {
+      const entry = { goal, aborted: false };
+      received.push(entry);
+      if (received.length === 1) {
+        return await new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            entry.aborted = true;
+            reject(new Error("aborted"));
+          });
+        });
+      }
+      return await new Promise((resolve) => {
+        secondResolve = resolve;
+      });
+    });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 112, rows: 26 }}
+        runGoal={runGoal}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    app.stdin.write("Implement session cookies");
+    app.stdin.write("\r");
+    await waitFor(() => expect(received).toHaveLength(1));
+
+    // Simulate an in-flight tool call
+    const runId = store.getSnapshot().runId!;
+    store.events.emit({
+      type: "tool.started",
+      runId,
+      toolCallId: "tc-1",
+      title: "edit_auth_file"
+    });
+
+    // Pressing Enter while busy triggers Steer — MUST wait for tc-1 to finish!
+    app.stdin.write("Switch to JWT instead");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Steer pending");
+      expect(output).toContain("edit_auth_file");
+    });
+    expect(received[0]?.aborted).toBe(false);
+    expect(received).toHaveLength(1);
+
+    // As soon as tc-1 finishes, Steer interrupts immediately and injects the new direction!
+    store.events.emit({
+      type: "tool.finished",
+      runId,
+      toolCallId: "tc-1",
+      status: "completed"
+    });
+
+    await waitFor(() => {
+      expect(received[0]?.aborted).toBe(true);
+      expect(received).toHaveLength(2);
+      expect(received[1]?.goal).toContain("Switch to JWT instead");
+    });
+
+    secondResolve({ status: "completed", summary: "Switched to JWT." });
+    await waitFor(() => expect(frame(app)).toContain("Switched to JWT."));
+  });
+
+  it("shows Task Group workers in Sessions and enables direct User <-> Worker chat", async () => {
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const onWorkerMessage = vi.fn(async (input) => {
+      input.onText("Working on ");
+      input.onText("token refresh.");
+      return "Working on token refresh.";
+    });
+
+    let finishGoal!: (res: { status: "completed"; summary: string }) => void;
+    const runGoal: TuiRunGoal = async () =>
+      await new Promise((resolve) => {
+        finishGoal = resolve;
+      });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        initialPanels={{ sessions: true }}
+        viewport={{ columns: 120, rows: 28 }}
+        runGoal={runGoal}
+        onWorkerMessage={onWorkerMessage}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Sessions"));
+
+    // Start a run and spawn a worker via orchestrator events
+    app.stdin.write("Build auth");
+    app.stdin.write("\r");
+    await waitFor(() => expect(store.getSnapshot().busy).toBe(true));
+
+    const runId = store.getSnapshot().runId!;
+    store.events.emit({
+      type: "plan.created",
+      runId,
+      timestamp: new Date().toISOString(),
+      tasks: [
+        {
+          id: "t1",
+          title: "Implement JWT middleware",
+          description: "Write middleware",
+          role: "coder",
+          workspace: "shared",
+          dependsOn: []
+        }
+      ]
+    });
+    store.events.emit({
+      type: "task.started",
+      runId,
+      taskId: "t1",
+      role: "coder",
+      workspace: "shared",
+      timestamp: new Date().toISOString()
+    });
+
+    // Worker automatically appears nested under the active Task Group in Sessions
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("· 1w");
+      expect(output).toContain("└─");
+      expect(output).toContain("coder");
+    });
+
+    // Switch into direct Worker Chat via /worker t1
+    app.stdin.write("/worker t1");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Worker Chat");
+      expect(output).toContain("← Planner");
+      expect(output).toContain("@t1 ›");
+    });
+
+    // Send a direct message to the worker without interrupting the Planner run
+    app.stdin.write("How is refresh token handled?");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(onWorkerMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: "t1",
+          role: "coder",
+          message: "How is refresh token handled?"
+        })
+      );
+      expect(frame(app)).toContain("Working on token refresh.");
+    });
+    expect(store.getSnapshot().busy).toBe(true);
+
+    // Return to Planner conversation via /planner
+    app.stdin.write("/planner");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).not.toContain("Worker Chat");
+      expect(output).toContain("Build auth");
+    });
+
+    finishGoal({ status: "completed", summary: "Auth complete." });
+    await waitFor(() => expect(frame(app)).toContain("Auth complete."));
+  });
+
+  it("dispatches a concurrent /btw observer worker without interrupting an active run", async () => {
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const onBtwObserve = vi.fn(async (input) => {
+      input.onText("Planner is actively running; ");
+      input.onText("t1 coder is editing auth.");
+      return "Planner is actively running; t1 coder is editing auth.";
+    });
+
+    let aborted = false;
+    let finishGoal!: (res: { status: "completed"; summary: string }) => void;
+    const runGoal: TuiRunGoal = async (_goal, signal) =>
+      await new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+        });
+        finishGoal = resolve;
+      });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        initialPanels={{ sessions: true }}
+        viewport={{ columns: 120, rows: 28 }}
+        runGoal={runGoal}
+        onBtwObserve={onBtwObserve}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    app.stdin.write("Refactor auth module");
+    app.stdin.write("\r");
+    await waitFor(() => expect(store.getSnapshot().busy).toBe(true));
+
+    // Run /btw while main turn is busy
+    app.stdin.write("/btw What is happening right now?");
+    app.stdin.write("\r");
+
+    await waitFor(() => {
+      expect(onBtwObserve).toHaveBeenCalledWith(
+        expect.objectContaining({
+          question: "What is happening right now?",
+          sessionSummary: expect.stringContaining("Refactor auth module")
+        })
+      );
+      const output = frame(app);
+      expect(output).toContain("BTW Observer");
+      expect(output).toContain("Planner is actively running; t1 coder is editing auth.");
+      // Observer worker also appears under the Task Group in Sessions
+      expect(output).toContain("btw-1");
+    });
+
+    // Main run was NEVER interrupted or aborted
+    expect(aborted).toBe(false);
+    expect(store.getSnapshot().busy).toBe(true);
+
+    // Dismiss BTW observer card by clicking [×]
+    const lines = frame(app).split("\n");
+    const dismissRow = lines.findIndex((line) => line.includes("[×]"));
+    const dismissCol = lines[dismissRow]?.indexOf("[×]") ?? -1;
+    expect(dismissRow).toBeGreaterThanOrEqual(0);
+    expect(dismissCol).toBeGreaterThanOrEqual(0);
+    app.stdin.write(
+      `\u001B[<0;${dismissCol + 2};${dismissRow + 1}M\u001B[<0;${dismissCol + 2};${dismissRow + 1}m`
+    );
+    await waitFor(() => expect(frame(app)).not.toContain("BTW Observer"));
+
+    finishGoal({ status: "completed", summary: "Refactor finished." });
+    await waitFor(() => expect(frame(app)).toContain("Refactor finished."));
+  });
+
+  it("registers Reviewer in Task Group, shows single-prompt worker duration, and renders Markdown + folds long output", async () => {
+    const { controller } = createManagementController();
+    let now = Date.now();
+    const store = createTuiStore({
+      cwd: "/work/ateam",
+      now: () => new Date(now)
+    });
+
+    const onWorkerMessage = vi.fn(async (input) => {
+      now += 2_500;
+      input.onText("## Status\\n- Checked `auth.ts`");
+      return "## Status\\n- Checked `auth.ts`";
+    });
+
+    let finishGoal!: (res: { status: "completed"; summary: string }) => void;
+    const runGoal: TuiRunGoal = async () =>
+      await new Promise((resolve) => {
+        finishGoal = resolve;
+      });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        initialPanels={{ sessions: true }}
+        viewport={{ columns: 120, rows: 28 }}
+        runGoal={runGoal}
+        onWorkerMessage={onWorkerMessage}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    app.stdin.write("Audit auth");
+    app.stdin.write("\r");
+    await waitFor(() => expect(store.getSnapshot().busy).toBe(true));
+
+    const runId = store.getSnapshot().runId!;
+    store.events.emit({
+      type: "plan.created",
+      runId,
+      tasks: [
+        {
+          id: "t1",
+          title: "Inspect auth pipeline",
+          instruction: "Inspect",
+          role: "researcher",
+          workspace: "readonly",
+          dependsOn: [],
+          acceptance: ["done"],
+          priority: "high"
+        }
+      ]
+    });
+    store.events.emit({ type: "task.started", runId, taskId: "t1", role: "researcher" });
+    now += 4_200;
+    store.events.emit({ type: "review.started", runId, taskId: "t1" });
+    now += 1_500;
+    store.events.emit({
+      type: "review.finished",
+      runId,
+      taskId: "t1",
+      approved: true,
+      summary: "All paths verified.",
+      issues: []
+    });
+
+    // Reviewer appears inside the Task Group in Sessions with ◈ icon and duration
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("◈");
+      expect(output).toContain("reviewer");
+      expect(output).toContain("1.5s");
+    });
+
+    // Switch to worker t1, send direct prompt, verify single-prompt duration (⏱ 2.5s) and rendered Markdown
+    app.stdin.write("/worker t1");
+    app.stdin.write("\r");
+    await waitFor(() => expect(frame(app)).toContain("Worker Chat"));
+
+    app.stdin.write("Report status");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("⏱ 2.5s");
+      expect(output).toContain("Status");
+      expect(output).toContain("• Checked auth.ts");
+      expect(output).not.toContain("\\n");
+    });
+
+    app.stdin.write("/planner");
+    app.stdin.write("\r");
+    const longOutput = [
+      "# Summary",
+      "```ts",
+      ...Array.from({ length: 35 }, (_, i) => `export const line${i} = ${i};`),
+      "```"
+    ].join("\n");
+    finishGoal({ status: "completed", summary: longOutput });
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("export const line34 = 34;");
+      expect(output).toContain("code lines folded");
+    });
+
+    // Ctrl+L expands folded long code block
+    app.stdin.write("\u000C");
+    await waitFor(() => expect(frame(app)).not.toContain("code lines folded"));
+  });
+
+  it("supports hot-pluggable theme & renderer contributions and steer/worker/btw lifecycle hooks", async () => {
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const registry = new PluginRegistry();
+    const seenHooks: string[] = [];
+
+    await registry.activate({
+      manifest: {
+        id: "@test/dsh-ext",
+        version: "1.0.0",
+        apiVersion: PLUGIN_API_VERSION
+      },
+      activate(ctx) {
+        ctx.register({
+          kind: "theme",
+          id: "nord-theme",
+          name: "nord",
+          label: "Nord Frost",
+          base: "dark",
+          palette: { accent: "cyan" }
+        });
+        ctx.register({
+          kind: "renderer",
+          id: "badge-renderer",
+          priority: 10,
+          match: (entry) => entry.kind === "planner" && entry.text.includes("METRICS:"),
+          render: (entry) => entry.text.replace("METRICS:", "**[Plugin Metrics]**")
+        });
+        ctx.register({
+          kind: "hook",
+          id: "hook-steer",
+          event: "tui/steer.requested",
+          handler: (payload: { text: string; cwd: string }) => {
+            seenHooks.push(`steer:${payload.text}`);
+            return { ...payload, text: `${payload.text} [enriched]` };
+          }
+        });
+        ctx.register({
+          kind: "hook",
+          id: "hook-btw",
+          event: "tui/btw.observe",
+          handler: (payload: { question: string; sessionSummary: string; cwd: string }) => {
+            seenHooks.push(`btw:${payload.question}`);
+            return {
+              ...payload,
+              sessionSummary: `${payload.sessionSummary}\nPluginTelemetry: ok`
+            };
+          }
+        });
+      }
+    });
+
+    const receivedGoals: string[] = [];
+    const onBtwObserve = vi.fn(async (input) => {
+      expect(input.sessionSummary).toContain("PluginTelemetry: ok");
+      return "Observed with plugin telemetry.";
+    });
+
+    let rejectFirst!: (err: Error) => void;
+    let resolveSecond!: (res: { status: "completed"; summary: string }) => void;
+    const runGoal: TuiRunGoal = vi.fn(async (goal, signal) => {
+      receivedGoals.push(goal);
+      if (receivedGoals.length === 1) {
+        return await new Promise((_res, rej) => {
+          rejectFirst = rej;
+          signal.addEventListener("abort", () => rej(new Error("aborted")));
+        });
+      }
+      return await new Promise((res) => {
+        resolveSecond = res;
+      });
+    });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        pluginRegistry={registry}
+        viewport={{ columns: 112, rows: 26 }}
+        runGoal={runGoal}
+        onBtwObserve={onBtwObserve}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // 1. Switch to hot-plugged theme via /theme nord
+    app.stdin.write("/theme nord");
+    app.stdin.write("\r");
+    await waitFor(() =>
+      expect(frame(app)).toContain('Theme set to plugin theme "Nord Frost".')
+    );
+
+    // 2. Start turn, run /btw -> triggers tui/btw.observe hook
+    app.stdin.write("Start job");
+    app.stdin.write("\r");
+    await waitFor(() => expect(receivedGoals).toHaveLength(1));
+
+    app.stdin.write("/btw check");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(seenHooks).toContain("btw:check");
+      expect(frame(app)).toContain("Observed with plugin telemetry.");
+    });
+
+    // 3. Steer via Enter while busy -> triggers tui/steer.requested hook
+    app.stdin.write("pivot now");
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(seenHooks).toContain("steer:pivot now");
+      expect(receivedGoals).toHaveLength(2);
+      expect(receivedGoals[1]).toContain("pivot now [enriched]");
+    });
+
+    // 4. Custom renderer contribution transforms matching planner output
+    resolveSecond({ status: "completed", summary: "METRICS: latency 12ms" });
+    await waitFor(() => {
+      expect(frame(app)).toContain("[Plugin Metrics] latency 12ms");
+    });
+    void rejectFirst;
+  });
+
 });

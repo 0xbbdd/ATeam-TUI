@@ -270,4 +270,83 @@ describe("SessionBrowser", () => {
     clickMatch("×");
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
+
+  it("renders nested Task Group workers and supports keyboard and mouse selection", async () => {
+    const onOpenRun = vi.fn();
+    const onSelectWorker = vi.fn();
+    const app = render(
+      <SessionBrowser
+        runs={runs}
+        activeRunId="run-active"
+        taskGroupWorkers={[
+          {
+            taskId: "t1",
+            title: "Build OAuth middleware",
+            role: "coder",
+            status: "running",
+            kind: "worker",
+            busy: false,
+            messageCount: 2
+          },
+          {
+            taskId: "btw-1",
+            title: "BTW: Check progress",
+            role: "researcher",
+            status: "completed",
+            kind: "observer",
+            busy: false,
+            messageCount: 2
+          }
+        ]}
+        activeWorkerTaskId={null}
+        focused
+        height={16}
+        width={54}
+        onOpenRun={onOpenRun}
+        onSelectWorker={onSelectWorker}
+        onFocus={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Sessions 3 · 2w");
+      expect(output).toContain("├─");
+      expect(output).toContain("coder");
+      expect(output).toContain("Build OAuth middleware");
+      expect(output).toContain("└─");
+      expect(output).toContain("◎");
+      expect(output).toContain("BTW: Check progress");
+    });
+
+    // Active run starts selected; pressing Down moves to worker t1, Enter opens it.
+    app.stdin.write("\u001B[B");
+    await waitFor(() =>
+      expect(lineContaining(frame(app), "Build OAuth middleware")).toContain("›")
+    );
+    app.stdin.write("\r");
+    await waitFor(() => expect(onSelectWorker).toHaveBeenCalledWith("t1"));
+
+    // Clicking the observer child row directly opens btw-1.
+    const lines = frame(app).split("\n");
+    const btwRow = lines.findIndex((line) => line.includes("BTW: Check progress"));
+    const btwCol = lines[btwRow]?.indexOf("BTW:") ?? -1;
+    expect(btwRow).toBeGreaterThanOrEqual(0);
+    expect(btwCol).toBeGreaterThanOrEqual(0);
+    app.stdin.write(
+      `\u001B[<0;${btwCol + 1};${btwRow + 1}M\u001B[<0;${btwCol + 1};${btwRow + 1}m`
+    );
+    await waitFor(() => expect(onSelectWorker).toHaveBeenCalledWith("btw-1"));
+
+    // Clicking the Task Group root row opens the Planner conversation for run-active.
+    const rootRow = lines.findIndex((line) => line.includes("Implement the session"));
+    const rootCol = lines[rootRow]?.indexOf("Implement") ?? -1;
+    expect(rootRow).toBeGreaterThanOrEqual(0);
+    expect(rootCol).toBeGreaterThanOrEqual(0);
+    app.stdin.write(
+      `\u001B[<0;${rootCol + 1};${rootRow + 1}M\u001B[<0;${rootCol + 1};${rootRow + 1}m`
+    );
+    await waitFor(() => expect(onOpenRun).toHaveBeenCalledWith(runs[1]));
+  });
 });

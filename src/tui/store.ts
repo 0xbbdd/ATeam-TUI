@@ -31,6 +31,7 @@ export interface TranscriptEntry {
   createdAt: string;
   taskId?: string;
   streaming?: boolean;
+  durationMs?: number;
 }
 
 export interface TuiTask {
@@ -58,6 +59,44 @@ export interface PermissionModalState {
   selectedIndex: number;
 }
 
+export interface QueuedPrompt {
+  readonly id: string;
+  readonly text: string;
+  readonly mode: "queue" | "steer";
+  readonly createdAt: string;
+}
+
+export interface ActiveToolCall {
+  readonly id: string;
+  readonly title?: string;
+  readonly taskId?: string;
+}
+
+export interface WorkerSession {
+  readonly taskId: string;
+  readonly title: string;
+  readonly role: AgentRole;
+  readonly status: TaskStatus;
+  readonly kind: "worker" | "observer" | "reviewer";
+  readonly messages: TranscriptEntry[];
+  readonly busy: boolean;
+  readonly startedAt: number | null;
+  readonly lastDurationMs: number | null;
+  readonly updatedAt: string;
+}
+
+export type ActiveChatTarget =
+  | { readonly kind: "planner" }
+  | { readonly kind: "worker"; readonly taskId: string };
+
+export interface BtwObserverState {
+  readonly id: string;
+  readonly question: string;
+  readonly status: "running" | "completed" | "failed";
+  readonly answer: string;
+  readonly startedAt: number;
+}
+
 export interface TuiState {
   transcript: TranscriptEntry[];
   runStatus: RunStatus;
@@ -68,6 +107,12 @@ export interface TuiState {
   compactedMessages: number;
   tasks: TuiTask[];
   workers: TuiWorker[];
+  workerSessions: WorkerSession[];
+  activeTarget: ActiveChatTarget;
+  queuedPrompts: QueuedPrompt[];
+  activeToolCalls: ActiveToolCall[];
+  pendingSteer: QueuedPrompt | null;
+  btwObserver: BtwObserverState | null;
   busy: boolean;
   runStartedAt: number | null;
   activeAbortController: AbortController | null;
@@ -122,6 +167,29 @@ export interface TuiStore {
   setContextCompaction(summary: string | null, compactedMessages: number): void;
   loadSession(session: LoadTuiSessionInput): void;
   addSystemMessage(text: string): void;
+  enqueuePrompt(text: string, mode?: "queue" | "steer"): QueuedPrompt;
+  requestSteer(text: string): {
+    mode: "immediate" | "after_tool_call";
+    item: QueuedPrompt;
+  };
+  dequeueNextPrompt(): QueuedPrompt | null;
+  clearQueuedPrompts(): number;
+  setActiveTarget(target: ActiveChatTarget): void;
+  beginWorkerMessage(taskId: string, text: string): AbortController;
+  appendWorkerStreamChunk(taskId: string, chunk: string): void;
+  completeWorkerMessage(
+    taskId: string,
+    reply: string,
+    status?: "completed" | "failed"
+  ): void;
+  startBtwObserver(question: string): { id: string; controller: AbortController };
+  appendBtwOutput(id: string, chunk: string): void;
+  finishBtwObserver(
+    id: string,
+    answer: string,
+    status?: "completed" | "failed"
+  ): void;
+  dismissBtwObserver(): void;
   requestPermission(
     request: AcpPermissionRequest
   ): Promise<PermissionDecision>;
@@ -150,8 +218,13 @@ export class InkTuiStore implements TuiStore {
   readonly #permissionQueue: PendingPermission[] = [];
   #entrySequence = 0;
   #permissionSequence = 0;
+  #queueSequence = 0;
+  #btwSequence = 0;
   #streamingEntryId: string | null = null;
   #streamingRunId: string | null = null;
+  readonly #workerStreamingEntryIds = new Map<string, string>();
+  readonly #workerAbortControllers = new Map<string, AbortController>();
+  #btwAbortController: AbortController | null = null;
 
   readonly events: EventSink = {
     emit: (event) => {
@@ -186,6 +259,12 @@ export class InkTuiStore implements TuiStore {
       compactedMessages: 0,
       tasks: [],
       workers: [],
+      workerSessions: [],
+      activeTarget: { kind: "planner" },
+      queuedPrompts: [],
+      activeToolCalls: [],
+      pendingSteer: null,
+      btwObserver: null,
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
@@ -215,6 +294,8 @@ export class InkTuiStore implements TuiStore {
       runId,
       tasks: [],
       workers: [],
+      activeToolCalls: [],
+      pendingSteer: null,
       busy: true,
       runStartedAt: this.#now().getTime(),
       activeAbortController: controller,
@@ -262,6 +343,7 @@ export class InkTuiStore implements TuiStore {
     this.#finalizedRuns.clear();
     this.#streamingEntryId = null;
     this.#streamingRunId = null;
+    this.#abortAllAuxiliaries("Conversation reset");
     this.#state = {
       ...this.#state,
       transcript: [],
@@ -273,6 +355,12 @@ export class InkTuiStore implements TuiStore {
       compactedMessages: 0,
       tasks: [],
       workers: [],
+      workerSessions: [],
+      activeTarget: { kind: "planner" },
+      queuedPrompts: [],
+      activeToolCalls: [],
+      pendingSteer: null,
+      btwObserver: null,
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
@@ -312,6 +400,7 @@ export class InkTuiStore implements TuiStore {
     this.#finalizedRuns.clear();
     this.#streamingEntryId = null;
     this.#streamingRunId = null;
+    this.#abortAllAuxiliaries("Switched session");
     const transcript: TranscriptEntry[] = this.#limitTranscript(
       session.messages.map((message) => ({
         id: message.id,
@@ -332,6 +421,12 @@ export class InkTuiStore implements TuiStore {
       compactedMessages: session.compactedUpToSeq ?? 0,
       tasks: [],
       workers: [],
+      workerSessions: [],
+      activeTarget: { kind: "planner" },
+      queuedPrompts: [],
+      activeToolCalls: [],
+      pendingSteer: null,
+      btwObserver: null,
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
@@ -347,6 +442,342 @@ export class InkTuiStore implements TuiStore {
     this.#state = {
       ...this.#state,
       transcript: this.#limitTranscript([...this.#state.transcript, entry])
+    };
+    this.#notify();
+  }
+
+  enqueuePrompt(
+    text: string,
+    mode: "queue" | "steer" = "queue"
+  ): QueuedPrompt {
+    const item: QueuedPrompt = {
+      id: `queue-${++this.#queueSequence}`,
+      text: text.trim(),
+      mode,
+      createdAt: this.#timestamp()
+    };
+    const nextQueue =
+      mode === "steer"
+        ? [item, ...this.#state.queuedPrompts]
+        : [...this.#state.queuedPrompts, item];
+    this.#state = {
+      ...this.#state,
+      queuedPrompts: nextQueue
+    };
+    this.#notify();
+    return item;
+  }
+
+  requestSteer(text: string): {
+    mode: "immediate" | "after_tool_call";
+    item: QueuedPrompt;
+  } {
+    const item = this.enqueuePrompt(text, "steer");
+    const hasActiveTool =
+      this.#state.activeToolCalls.length > 0 ||
+      this.#state.permissionModal !== null;
+    if (this.#state.busy && hasActiveTool) {
+      const toolLabel = this.#state.activeToolCalls[0]?.title
+        ? ` (${this.#state.activeToolCalls[0].title})`
+        : "";
+      const entry = this.#makeEntry(
+        "system",
+        `⚡ Steer armed — will interrupt after active tool call${toolLabel} finishes: ${item.text}`
+      );
+      this.#state = {
+        ...this.#state,
+        pendingSteer: item,
+        transcript: this.#limitTranscript([...this.#state.transcript, entry])
+      };
+      this.#notify();
+      return { mode: "after_tool_call", item };
+    }
+
+    const entry = this.#makeEntry(
+      "system",
+      `⚡ Steering active turn — interrupting for: ${item.text}`
+    );
+    this.#state = {
+      ...this.#state,
+      pendingSteer: null,
+      transcript: this.#limitTranscript([...this.#state.transcript, entry])
+    };
+    this.#notify();
+    if (this.#state.busy) {
+      this.cancelActiveRun("Steered by user");
+    }
+    return { mode: "immediate", item };
+  }
+
+  dequeueNextPrompt(): QueuedPrompt | null {
+    if (this.#state.queuedPrompts.length === 0) return null;
+    const [next, ...rest] = this.#state.queuedPrompts;
+    this.#state = {
+      ...this.#state,
+      queuedPrompts: rest
+    };
+    this.#notify();
+    return next ?? null;
+  }
+
+  clearQueuedPrompts(): number {
+    const count = this.#state.queuedPrompts.length;
+    if (count === 0 && this.#state.pendingSteer === null) return 0;
+    this.#state = {
+      ...this.#state,
+      queuedPrompts: [],
+      pendingSteer: null
+    };
+    this.#notify();
+    return count;
+  }
+
+  setActiveTarget(target: ActiveChatTarget): void {
+    if (
+      target.kind === "worker" &&
+      !this.#state.workerSessions.some((w) => w.taskId === target.taskId)
+    ) {
+      return;
+    }
+    this.#state = {
+      ...this.#state,
+      activeTarget: target
+    };
+    this.#notify();
+  }
+
+  beginWorkerMessage(taskId: string, text: string): AbortController {
+    const previous = this.#workerAbortControllers.get(taskId);
+    if (previous && !previous.signal.aborted) {
+      previous.abort(new Error("Superseded by a newer worker message"));
+    }
+    const controller = new AbortController();
+    this.#workerAbortControllers.set(taskId, controller);
+    this.#workerStreamingEntryIds.delete(taskId);
+    const entry = this.#makeEntry("user", text);
+    const now = this.#now();
+    const updatedAt = now.toISOString();
+    const startedAt = now.getTime();
+    this.#state = {
+      ...this.#state,
+      workerSessions: this.#state.workerSessions.map((session) =>
+        session.taskId === taskId
+          ? {
+              ...session,
+              busy: true,
+              startedAt,
+              updatedAt,
+              messages: this.#limitTranscript([...session.messages, entry])
+            }
+          : session
+      )
+    };
+    this.#notify();
+    return controller;
+  }
+
+  appendWorkerStreamChunk(taskId: string, chunk: string): void {
+    if (chunk.length === 0) return;
+    const existingStreamId = this.#workerStreamingEntryIds.get(taskId);
+    const updatedAt = this.#timestamp();
+    this.#state = {
+      ...this.#state,
+      workerSessions: this.#state.workerSessions.map((session) => {
+        if (session.taskId !== taskId) return session;
+        if (
+          existingStreamId &&
+          session.messages.some((m) => m.id === existingStreamId)
+        ) {
+          return {
+            ...session,
+            updatedAt,
+            messages: session.messages.map((m) =>
+              m.id === existingStreamId
+                ? { ...m, text: `${m.text}${chunk}`, streaming: true }
+                : m
+            )
+          };
+        }
+        const created: TranscriptEntry = {
+          ...this.#makeEntry("worker", chunk),
+          taskId,
+          streaming: true
+        };
+        this.#workerStreamingEntryIds.set(taskId, created.id);
+        return {
+          ...session,
+          updatedAt,
+          messages: this.#limitTranscript([...session.messages, created])
+        };
+      })
+    };
+    this.#notify();
+  }
+
+  completeWorkerMessage(
+    taskId: string,
+    reply: string,
+    status: "completed" | "failed" = "completed"
+  ): void {
+    const streamId = this.#workerStreamingEntryIds.get(taskId);
+    this.#workerStreamingEntryIds.delete(taskId);
+    this.#workerAbortControllers.delete(taskId);
+    const cleaned = reply.trim();
+    const now = this.#now();
+    const updatedAt = now.toISOString();
+    const nowMs = now.getTime();
+    this.#state = {
+      ...this.#state,
+      workerSessions: this.#state.workerSessions.map((session) => {
+        if (session.taskId !== taskId) return session;
+        const durationMs =
+          session.startedAt !== null
+            ? Math.max(0, nowMs - session.startedAt)
+            : session.lastDurationMs;
+        let messages = session.messages;
+        if (streamId && messages.some((m) => m.id === streamId)) {
+          messages = messages.map((m) => {
+            if (m.id !== streamId) return m;
+            const { streaming: _s, ...rest } = m;
+            return {
+              ...rest,
+              text: cleaned || m.text,
+              ...(durationMs !== null ? { durationMs } : {})
+            };
+          });
+        } else if (cleaned.length > 0) {
+          messages = this.#limitTranscript([
+            ...messages,
+            {
+              ...this.#makeEntry(status === "failed" ? "error" : "worker", cleaned),
+              taskId,
+              ...(durationMs !== null ? { durationMs } : {})
+            }
+          ]);
+        }
+        return {
+          ...session,
+          busy: false,
+          startedAt: null,
+          lastDurationMs: durationMs,
+          updatedAt,
+          messages
+        };
+      })
+    };
+    this.#notify();
+  }
+
+  startBtwObserver(question: string): { id: string; controller: AbortController } {
+    if (this.#btwAbortController && !this.#btwAbortController.signal.aborted) {
+      this.#btwAbortController.abort(new Error("Superseded by newer /btw observer"));
+    }
+    const controller = new AbortController();
+    this.#btwAbortController = controller;
+    const id = `btw-${++this.#btwSequence}`;
+    const now = this.#now();
+    const title =
+      question.trim().length > 0
+        ? `BTW: ${question.trim().slice(0, 48)}`
+        : "BTW: Session status";
+    const observerSession: WorkerSession = {
+      taskId: id,
+      title,
+      role: "researcher",
+      status: "running",
+      kind: "observer",
+      busy: true,
+      startedAt: now.getTime(),
+      lastDurationMs: null,
+      updatedAt: now.toISOString(),
+      messages: [
+        this.#makeEntry("user", question.trim() || "Observe current session status")
+      ]
+    };
+    this.#state = {
+      ...this.#state,
+      btwObserver: {
+        id,
+        question: question.trim() || "Observe current session status",
+        status: "running",
+        answer: "",
+        startedAt: now.getTime()
+      },
+      workerSessions: [...this.#state.workerSessions, observerSession]
+    };
+    this.#notify();
+    return { id, controller };
+  }
+
+  appendBtwOutput(id: string, chunk: string): void {
+    if (chunk.length === 0) return;
+    const current = this.#state.btwObserver;
+    if (!current || current.id !== id) return;
+    this.#state = {
+      ...this.#state,
+      btwObserver: {
+        ...current,
+        answer: `${current.answer}${chunk}`
+      }
+    };
+    this.#notify();
+  }
+
+  finishBtwObserver(
+    id: string,
+    answer: string,
+    status: "completed" | "failed" = "completed"
+  ): void {
+    const cleaned = answer.trim();
+    const now = this.#now();
+    const updatedAt = now.toISOString();
+    const nowMs = now.getTime();
+    const current = this.#state.btwObserver;
+    const nextObserver =
+      current && current.id === id
+        ? {
+            ...current,
+            status,
+            answer: cleaned || current.answer
+          }
+        : current;
+    const nextSessions = this.#state.workerSessions.map((session) => {
+      if (session.taskId !== id) return session;
+      const finalText = cleaned || current?.answer || "No observation available.";
+      const durationMs =
+        session.startedAt !== null
+          ? Math.max(0, nowMs - session.startedAt)
+          : session.lastDurationMs;
+      return {
+        ...session,
+        status: status === "failed" ? ("failed" as const) : ("completed" as const),
+        busy: false,
+        startedAt: null,
+        lastDurationMs: durationMs,
+        updatedAt,
+        messages: this.#limitTranscript([
+          ...session.messages,
+          {
+            ...this.#makeEntry(status === "failed" ? "error" : "worker", finalText),
+            taskId: id,
+            ...(durationMs !== null ? { durationMs } : {})
+          }
+        ])
+      };
+    });
+    this.#state = {
+      ...this.#state,
+      btwObserver: nextObserver,
+      workerSessions: nextSessions
+    };
+    this.#notify();
+  }
+
+  dismissBtwObserver(): void {
+    if (this.#state.btwObserver === null) return;
+    this.#state = {
+      ...this.#state,
+      btwObserver: null
     };
     this.#notify();
   }
@@ -471,16 +902,24 @@ export class InkTuiStore implements TuiStore {
         const tasks = event.tasks.map(taskFromSpec);
         const now = this.#now().toISOString();
         const workers = event.tasks.map((task) => workerFromTask(task, now));
+        const workerSessions = mergeTaskGroupWorkerSessions(
+          this.#state.workerSessions,
+          event.tasks,
+          now,
+          (text) => this.#makeEntry("system", text)
+        );
         this.#state = {
           ...this.#state,
           tasks,
           workers,
+          workerSessions,
           runStatus: "executing"
         };
         this.#notify();
         return;
       }
       case "task.status": {
+        const updatedAt = this.#now();
         this.#state = {
           ...this.#state,
           tasks: updateTaskStatus(this.#state.tasks, event.taskId, event.status),
@@ -488,7 +927,13 @@ export class InkTuiStore implements TuiStore {
             this.#state.workers,
             event.taskId,
             event.status,
-            this.#now()
+            updatedAt
+          ),
+          workerSessions: updateWorkerSessionStatus(
+            this.#state.workerSessions,
+            event.taskId,
+            event.status,
+            updatedAt.toISOString()
           )
         };
         this.#notify();
@@ -524,7 +969,23 @@ export class InkTuiStore implements TuiStore {
           "running",
           updatedAt
         );
-        this.#state = { ...this.#state, tasks, workers };
+        const workerSessions = updateWorkerSessionStatus(
+          ensureWorkerSession(
+            this.#state.workerSessions,
+            event.taskId,
+            event.role,
+            "running",
+            updatedAt.toISOString()
+          ),
+          event.taskId,
+          "running",
+          updatedAt.toISOString()
+        ).map((session) =>
+          session.taskId === event.taskId
+            ? { ...session, startedAt: updatedAt.getTime() }
+            : session
+        );
+        this.#state = { ...this.#state, tasks, workers, workerSessions };
         this.#notify();
         return;
       }
@@ -554,7 +1015,44 @@ export class InkTuiStore implements TuiStore {
               }
             : worker
         );
-        this.#state = { ...this.#state, workers };
+        const ensuredSessions = ensureWorkerSession(
+          this.#state.workerSessions,
+          event.taskId,
+          "worker",
+          "running",
+          updatedAt.toISOString()
+        );
+        const workerSessions = ensuredSessions.map((session) => {
+          if (session.taskId !== event.taskId) return session;
+          if (!cleaned) {
+            return {
+              ...session,
+              status: session.status === "queued" ? ("running" as const) : session.status,
+              updatedAt: updatedAt.toISOString()
+            };
+          }
+          const last = session.messages.at(-1);
+          const nextMessages =
+            last && last.kind === "worker" && last.taskId === event.taskId
+              ? [
+                  ...session.messages.slice(0, -1),
+                  {
+                    ...last,
+                    text: appendOutput(last.text, cleaned, this.#maxOutputChars)
+                  }
+                ]
+              : this.#limitTranscript([
+                  ...session.messages,
+                  { ...this.#makeEntry("worker", cleaned), taskId: event.taskId }
+                ]);
+          return {
+            ...session,
+            status: session.status === "queued" ? ("running" as const) : session.status,
+            updatedAt: updatedAt.toISOString(),
+            messages: nextMessages
+          };
+        });
+        this.#state = { ...this.#state, workers, workerSessions };
         this.#notify();
         return;
       }
@@ -592,11 +1090,223 @@ export class InkTuiStore implements TuiStore {
               }
             : worker
         );
-        this.#state = { ...this.#state, tasks, workers };
+        const workerSessions = updateWorkerSessionStatus(
+          ensureWorkerSession(
+            this.#state.workerSessions,
+            event.taskId,
+            "worker",
+            status,
+            updatedAt.toISOString()
+          ),
+          event.taskId,
+          status,
+          updatedAt.toISOString()
+        ).map((session) => {
+          if (session.taskId !== event.taskId) {
+            return session;
+          }
+          const durationMs =
+            session.startedAt !== null
+              ? Math.max(0, updatedAt.getTime() - session.startedAt)
+              : session.lastDurationMs;
+          const summaryText = event.result.summary.trim();
+          return {
+            ...session,
+            startedAt: null,
+            lastDurationMs: durationMs,
+            messages: summaryText
+              ? this.#limitTranscript([
+                  ...session.messages,
+                  {
+                    ...this.#makeEntry(
+                      status === "failed" ? "error" : "system",
+                      `[${status}] ${summaryText}`
+                    ),
+                    taskId: event.taskId,
+                    ...(durationMs !== null ? { durationMs } : {})
+                  }
+                ])
+              : session.messages
+          };
+        });
+        this.#state = { ...this.#state, tasks, workers, workerSessions };
+        this.#notify();
+        return;
+      }
+      case "tool.started": {
+        const existing = this.#state.activeToolCalls.some(
+          (call) => call.id === event.toolCallId
+        );
+        const nextEntry: ActiveToolCall = {
+          id: event.toolCallId,
+          ...(event.title ? { title: event.title } : {}),
+          ...(event.taskId ? { taskId: event.taskId } : {})
+        };
+        const activeToolCalls = existing
+          ? this.#state.activeToolCalls.map((call) =>
+              call.id === event.toolCallId ? nextEntry : call
+            )
+          : [...this.#state.activeToolCalls, nextEntry];
+        this.#state = { ...this.#state, activeToolCalls };
+        this.#notify();
+        return;
+      }
+      case "tool.finished": {
+        const activeToolCalls = this.#state.activeToolCalls.filter(
+          (call) => call.id !== event.toolCallId
+        );
+        const shouldFirePendingSteer =
+          this.#state.pendingSteer !== null &&
+          activeToolCalls.length === 0 &&
+          this.#state.permissionModal === null &&
+          this.#state.busy;
+        this.#state = {
+          ...this.#state,
+          activeToolCalls,
+          ...(shouldFirePendingSteer ? { pendingSteer: null } : {})
+        };
+        this.#notify();
+        if (shouldFirePendingSteer) {
+          this.cancelActiveRun("Steered by user after tool call");
+        }
+        return;
+      }
+      case "review.started": {
+        const now = this.#now();
+        const nowIso = now.toISOString();
+        const reviewId = `review-${event.taskId}`;
+        const targetTask = this.#state.tasks.find((t) => t.id === event.taskId);
+        const title = targetTask
+          ? `Review ${event.taskId}: ${targetTask.title}`
+          : `Review ${event.taskId}`;
+        const existing = this.#state.workerSessions.some(
+          (session) => session.taskId === reviewId
+        );
+        const workerSessions = existing
+          ? this.#state.workerSessions.map((session) =>
+              session.taskId === reviewId
+                ? {
+                    ...session,
+                    title,
+                    status: "running" as const,
+                    startedAt: now.getTime(),
+                    updatedAt: nowIso
+                  }
+                : session
+            )
+          : [
+              ...this.#state.workerSessions,
+              {
+                taskId: reviewId,
+                title,
+                role: "reviewer" as const,
+                status: "running" as const,
+                kind: "reviewer" as const,
+                busy: false,
+                startedAt: now.getTime(),
+                lastDurationMs: null,
+                updatedAt: nowIso,
+                messages: [
+                  {
+                    ...this.#makeEntry(
+                      "system",
+                      `Reviewing task ${event.taskId}${targetTask ? ` (${targetTask.title})` : ""}…`
+                    ),
+                    taskId: reviewId
+                  }
+                ]
+              }
+            ];
+        this.#state = { ...this.#state, workerSessions };
         this.#notify();
         return;
       }
       case "review.finished": {
+        const now = this.#now();
+        const nowIso = now.toISOString();
+        const reviewId = `review-${event.taskId}`;
+        const verdictStatus: TaskStatus = event.approved ? "completed" : "failed";
+        const verdictText = [
+          `[${event.approved ? "approved" : "changes requested"}] ${event.summary.trim()}`,
+          ...(event.issues && event.issues.length > 0
+            ? ["", "Issues:", ...event.issues.map((issue, idx) => `${idx + 1}. ${issue}`)]
+            : [])
+        ].join("\n");
+        const hasReviewerSession = this.#state.workerSessions.some(
+          (session) => session.taskId === reviewId
+        );
+        let workerSessions = hasReviewerSession
+          ? this.#state.workerSessions.map((session) => {
+              if (session.taskId !== reviewId) return session;
+              const durationMs =
+                session.startedAt !== null
+                  ? Math.max(0, now.getTime() - session.startedAt)
+                  : session.lastDurationMs;
+              return {
+                ...session,
+                status: verdictStatus,
+                startedAt: null,
+                lastDurationMs: durationMs,
+                updatedAt: nowIso,
+                messages: this.#limitTranscript([
+                  ...session.messages,
+                  {
+                    ...this.#makeEntry(
+                      event.approved ? "worker" : "error",
+                      verdictText
+                    ),
+                    taskId: reviewId,
+                    ...(durationMs !== null ? { durationMs } : {})
+                  }
+                ])
+              };
+            })
+          : [
+              ...this.#state.workerSessions,
+              {
+                taskId: reviewId,
+                title: `Review ${event.taskId}`,
+                role: "reviewer" as const,
+                status: verdictStatus,
+                kind: "reviewer" as const,
+                busy: false,
+                startedAt: null,
+                lastDurationMs: null,
+                updatedAt: nowIso,
+                messages: [
+                  {
+                    ...this.#makeEntry(
+                      event.approved ? "worker" : "error",
+                      verdictText
+                    ),
+                    taskId: reviewId
+                  }
+                ]
+              }
+            ];
+
+        // Also record the reviewer verdict inside the reviewed worker's session
+        // so direct Worker Chat always sees why a retry occurred.
+        workerSessions = workerSessions.map((session) =>
+          session.taskId === event.taskId
+            ? {
+                ...session,
+                updatedAt: nowIso,
+                messages: this.#limitTranscript([
+                  ...session.messages,
+                  {
+                    ...this.#makeEntry(
+                      event.approved ? "system" : "error",
+                      `Reviewer (${event.approved ? "approved" : "rejected — retrying"}): ${event.summary.trim()}`
+                    ),
+                    taskId: event.taskId
+                  }
+                ])
+              }
+            : session
+        );
+        this.#state = { ...this.#state, workerSessions };
+        this.#notify();
         return;
       }
       case "run.finished": {
@@ -704,6 +1414,8 @@ export class InkTuiStore implements TuiStore {
       transcript,
       tasks,
       workers,
+      activeToolCalls: [],
+      pendingSteer: null,
       runStatus: status,
       busy: false,
       runStartedAt: null,
@@ -763,6 +1475,18 @@ export class InkTuiStore implements TuiStore {
       this.#notify();
     }
     pending.resolve(decision);
+  }
+
+  #abortAllAuxiliaries(reason: string): void {
+    for (const controller of this.#workerAbortControllers.values()) {
+      if (!controller.signal.aborted) controller.abort(new Error(reason));
+    }
+    this.#workerAbortControllers.clear();
+    this.#workerStreamingEntryIds.clear();
+    if (this.#btwAbortController && !this.#btwAbortController.signal.aborted) {
+      this.#btwAbortController.abort(new Error(reason));
+    }
+    this.#btwAbortController = null;
   }
 
   #makeEntry(kind: TranscriptKind, text: string): TranscriptEntry {
@@ -920,4 +1644,91 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
   if (typeof error === "string" && error.length > 0) return error;
   return "Unknown error";
+}
+
+function mergeTaskGroupWorkerSessions(
+  existing: readonly WorkerSession[],
+  tasks: readonly TaskSpec[],
+  nowIso: string,
+  makeSystemEntry: (text: string) => TranscriptEntry
+): WorkerSession[] {
+  const byId = new Map(existing.map((session) => [session.taskId, session]));
+  const result = [...existing];
+  for (const task of tasks) {
+    const prev = byId.get(task.id);
+    if (prev) {
+      const idx = result.findIndex((item) => item.taskId === task.id);
+      if (idx >= 0) {
+        result[idx] = {
+          ...prev,
+          title: task.title,
+          role: task.role,
+          status: "queued",
+          updatedAt: nowIso
+        };
+      }
+      continue;
+    }
+    const created: WorkerSession = {
+      taskId: task.id,
+      title: task.title,
+      role: task.role,
+      status: "queued",
+      kind: "worker",
+      busy: false,
+      startedAt: null,
+      lastDurationMs: null,
+      updatedAt: nowIso,
+      messages: [
+        {
+          ...makeSystemEntry(
+            `Assigned task ${task.id} (${task.role}/${task.workspace}): ${task.title}\n${task.instruction}`
+          ),
+          taskId: task.id
+        }
+      ]
+    };
+    result.push(created);
+  }
+  return result;
+}
+
+function ensureWorkerSession(
+  sessions: readonly WorkerSession[],
+  taskId: string,
+  role: AgentRole,
+  status: TaskStatus,
+  nowIso: string
+): WorkerSession[] {
+  if (sessions.some((session) => session.taskId === taskId)) {
+    return [...sessions];
+  }
+  return [
+    ...sessions,
+    {
+      taskId,
+      title: taskId,
+      role,
+      status,
+      kind: "worker",
+      busy: false,
+      startedAt: null,
+      lastDurationMs: null,
+      updatedAt: nowIso,
+      messages: []
+    }
+  ];
+}
+
+function updateWorkerSessionStatus(
+  sessions: readonly WorkerSession[],
+  taskId: string,
+  status: TaskStatus,
+  nowIso: string
+): WorkerSession[] {
+  return sessions.map((session) =>
+    session.taskId === taskId
+      ? { ...session, status, updatedAt: nowIso }
+      : session
+  );
 }
