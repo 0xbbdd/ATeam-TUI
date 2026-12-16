@@ -19,10 +19,15 @@ import {
   ATeamApp,
   MIN_TUI_COLUMNS,
   MIN_TUI_ROWS,
+  SPINNER_FRAMES,
   TooSmallScreen,
   agentIconPresentation,
+  charIndexAtDisplayColumn,
   computeScrollbarGeometry,
   createTuiStore,
+  describeActiveActor,
+  extractSelectedTranscriptText,
+  formatElapsed,
   isTuiViewportTooSmall,
   parseMouseClicks,
   parseMouseEvents,
@@ -1859,6 +1864,195 @@ describe("ATeam TUI management workbench", () => {
     await waitFor(() => {
       const output = frame(app);
       expect(output).toContain("History answer #12");
+    });
+  });
+
+  it("displays thinking spinner, elapsed time, Planner vs Worker actor status, and streams planner tokens live", async () => {
+    expect(formatElapsed(450)).toBe("0.5s");
+    expect(formatElapsed(2_400)).toBe("2.4s");
+    expect(formatElapsed(14_900)).toBe("14s");
+    expect(formatElapsed(75_000)).toBe("1m 15s");
+
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam", plannerHarness: "agy" });
+
+    let finishGoal!: (result: { status: "completed"; summary: string }) => void;
+    const runGoal: TuiRunGoal = async () =>
+      await new Promise((resolve) => {
+        finishGoal = resolve;
+      });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 100, rows: 26 }}
+        runGoal={runGoal}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // Submit a prompt -> immediately shows spinner + Planner (agy) thinking… + elapsed time.
+    app.stdin.write("检查一下架构");
+    app.stdin.write("\r");
+
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Planner (agy)");
+      expect(output).toContain("thinking…");
+      expect(output).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+      expect(output).toMatch(/\d+\.\ds/);
+    });
+    expect(describeActiveActor(store.getSnapshot())).toMatchObject({
+      actor: "planner",
+      roleLabel: "Planner (agy)"
+    });
+
+    // Transition to Worker execution -> indicator switches to Worker (coder).
+    const runId = store.getSnapshot().runId!;
+    store.events.emit({
+      type: "plan.created",
+      runId,
+      tasks: [
+        {
+          id: "t1",
+          role: "coder",
+          title: "Inspect architecture",
+          instruction: "Inspect files",
+          dependsOn: [],
+          workspace: "readonly",
+          acceptance: ["done"],
+          priority: "high"
+        }
+      ]
+    });
+    store.events.emit({
+      type: "task.started",
+      runId,
+      taskId: "t1",
+      role: "coder"
+    });
+
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("Worker (coder)");
+      expect(output).toContain("working on Inspect architecture");
+    });
+    expect(describeActiveActor(store.getSnapshot())).toMatchObject({
+      actor: "worker",
+      roleLabel: "Worker (coder)"
+    });
+
+    // Worker finishes -> Planner starts integrating & streaming tokens incrementally!
+    store.events.emit({
+      type: "task.finished",
+      runId,
+      taskId: "t1",
+      result: {
+        taskId: "t1",
+        status: "done",
+        summary: "ok",
+        changedFiles: [],
+        artifacts: [],
+        tests: [],
+        blockers: []
+      }
+    });
+    store.events.emit({ type: "run.status", runId, status: "integrating" });
+    store.events.emit({ type: "planner.output", runId, text: "架构很清晰，" });
+
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("架构很清晰，▍");
+      expect(output).toContain("Planner (agy)");
+      expect(output).toContain("replying…");
+    });
+
+    store.events.emit({ type: "planner.output", runId, text: "模块划分合理。" });
+    await waitFor(() => expect(frame(app)).toContain("架构很清晰，模块划分合理。▍"));
+
+    // Finalize run -> streaming cursor disappears and message is NOT duplicated.
+    finishGoal({ status: "completed", summary: "架构很清晰，模块划分合理。" });
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("架构很清晰，模块划分合理。");
+      expect(output).not.toContain("▍");
+      expect(output).not.toContain("thinking…");
+      expect(output).not.toContain("replying…");
+    });
+    const plannerEntries = store
+      .getSnapshot()
+      .transcript.filter((entry) => entry.kind === "planner");
+    expect(plannerEntries).toHaveLength(1);
+    expect(plannerEntries[0]?.text).toBe("架构很清晰，模块划分合理。");
+    expect(SPINNER_FRAMES.length).toBeGreaterThan(0);
+  });
+
+  it("supports mouse click-and-drag text selection with auto-copy to clipboard on Chat transcript", async () => {
+    expect(
+      parseMouseEvents("\u001B[<0;5;4M\u001B[<32;12;4M\u001B[<0;12;4m")
+    ).toEqual([
+      { kind: "click", x: 4, y: 3 },
+      { kind: "drag", x: 11, y: 3 },
+      { kind: "release", x: 11, y: 3 }
+    ]);
+    expect(charIndexAtDisplayColumn("你好世界", 4)).toBe(2);
+    expect(
+      extractSelectedTranscriptText(
+        [
+          { key: "1", kind: "planner", text: "Hello ", softWrappedFromPrev: false },
+          { key: "2", kind: "planner", text: "World", softWrappedFromPrev: true }
+        ],
+        {
+          anchor: { lineIndex: 0, col: 0 },
+          focus: { lineIndex: 1, col: 5 },
+          dragging: false
+        }
+      )
+    ).toBe("Hello World");
+
+    const { controller } = createManagementController();
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    store.beginUserTurn("Copy this message");
+    store.completeRun("Alpha Beta Gamma Delta", "completed");
+
+    const copiedTexts: string[] = [];
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 100, rows: 24 }}
+        copyToClipboard={(text) => copiedTexts.push(text)}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+
+    await waitFor(() =>
+      expect(frame(app)).toContain("Alpha Beta Gamma Delta")
+    );
+
+    // Find exact 1-based screen coordinates of "Beta Gamma" on the planner line.
+    const lines = frame(app).split("\n");
+    const rowIdx = lines.findIndex((line) => line.includes("Alpha Beta Gamma Delta"));
+    expect(rowIdx).toBeGreaterThanOrEqual(0);
+    const lineText = lines[rowIdx]!;
+    const startColIdx = lineText.indexOf("Beta");
+    const endColIdx = lineText.indexOf("Delta") - 1;
+    expect(startColIdx).toBeGreaterThanOrEqual(0);
+    expect(endColIdx).toBeGreaterThan(startColIdx);
+
+    const row = rowIdx + 1;
+    const startCol = startColIdx + 1;
+    const endCol = endColIdx + 1;
+
+    // Press -> drag -> release across "Beta Gamma"
+    app.stdin.write(
+      `\u001B[<0;${startCol};${row}M\u001B[<32;${endCol};${row}M\u001B[<0;${endCol};${row}m`
+    );
+
+    await waitFor(() => {
+      expect(copiedTexts).toEqual(["Beta Gamma"]);
+      expect(frame(app)).toContain("✓ Copied 10 chars");
     });
   });
 

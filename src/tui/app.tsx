@@ -50,7 +50,8 @@ import type { TuiState, TuiStore, TuiTask, TuiWorker } from "./store.js";
 import { SessionBrowser } from "./session-browser.js";
 import { FileViewer } from "./file-viewer.js";
 import { TerminalPanel } from "./terminal-panel.js";
-import { isPointInside } from "./workbench-chrome.js";
+import { copyTextToClipboard } from "./clipboard.js";
+import { getElementBounds, isPointInside } from "./workbench-chrome.js";
 import type { TuiFileController } from "../cli/file-controller.js";
 import type { TuiTerminalController } from "../cli/terminal-controller.js";
 import type {
@@ -92,6 +93,7 @@ export interface ATeamAppProps {
   viewport?: TuiViewport;
   pluginRegistry?: PluginRegistry;
   detectSystemTheme?: SystemThemeDetector;
+  copyToClipboard?: (text: string) => void;
 }
 
 export interface RunTuiOptions {
@@ -157,16 +159,50 @@ interface MouseClick {
 }
 
 export interface MouseEvent {
-  kind: "click" | "wheel-up" | "wheel-down";
+  kind: "click" | "drag" | "release" | "wheel-up" | "wheel-down";
   x: number;
   y: number;
 }
+
+export interface TranscriptPoint {
+  readonly lineIndex: number;
+  readonly col: number;
+}
+
+export interface TranscriptSelection {
+  readonly anchor: TranscriptPoint;
+  readonly focus: TranscriptPoint;
+  readonly dragging: boolean;
+}
+
+export interface ActiveActorInfo {
+  readonly actor: "planner" | "worker" | "reviewer";
+  readonly roleLabel: string;
+  readonly shortLabel: string;
+  readonly detail: string;
+}
+
+export const SPINNER_FRAMES = [
+  "⠋",
+  "⠙",
+  "⠹",
+  "⠸",
+  "⠼",
+  "⠴",
+  "⠦",
+  "⠧",
+  "⠇",
+  "⠏"
+] as const;
 
 interface TranscriptLine {
   readonly key: string;
   readonly kind: "spacer" | "user" | "planner" | "worker" | "system" | "error";
   readonly text: string;
   readonly firstLine?: boolean;
+  readonly lastLine?: boolean;
+  readonly softWrappedFromPrev?: boolean;
+  readonly streaming?: boolean;
   readonly taskId?: string;
 }
 
@@ -240,7 +276,8 @@ export function ATeamApp({
   initialPanels,
   viewport,
   pluginRegistry,
-  detectSystemTheme
+  detectSystemTheme,
+  copyToClipboard
 }: ATeamAppProps): React.JSX.Element {
   const state = useSyncExternalStore(
     store.subscribe,
@@ -255,6 +292,18 @@ export function ATeamApp({
   const viewportTooSmall = isTuiViewportTooSmall(columns, rows);
   const clickRegistrations = useRef(new Map<string, ClickRegistration>());
   const mainAreaRef = useRef<unknown>(null);
+  const transcriptLinesRef = useRef<unknown>(null);
+  const [selection, setSelection] = useState<TranscriptSelection | null>(null);
+  const selectionRef = useRef<TranscriptSelection | null>(null);
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [spinnerFrame, setSpinnerFrame] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const copyHandlerRef = useRef<(text: string) => void>(
+    copyToClipboard ?? ((value) => void copyTextToClipboard(value))
+  );
+  copyHandlerRef.current =
+    copyToClipboard ?? ((value) => void copyTextToClipboard(value));
   const displayCwd = cwd ?? state.cwd;
   const [activeTab, setActiveTab] = useState<TuiTab>("chat");
   const activeTabRef = useRef<TuiTab>("chat");
@@ -380,10 +429,11 @@ export function ATeamApp({
     (state.tasks.length > 0 || state.workers.length > 0) &&
     state.runStatus !== "completed";
   const executionReserve = hasExecution ? (wide ? 6 : 10) : 0;
+  const thinkingReserve = state.busy ? 2 : 0;
   const composerReserve = 4;
   const transcriptViewportLines = Math.max(
     3,
-    workbenchHeight - composerReserve - executionReserve - 1
+    workbenchHeight - composerReserve - executionReserve - thinkingReserve - 1
   );
   // Reserve 2 columns for padding and 2 columns for the right-side scrollbar.
   const transcriptWrapWidth = Math.max(16, centralWidth - 6);
@@ -397,6 +447,14 @@ export function ATeamApp({
   );
   maxScrollOffsetRef.current = maxScrollOffset;
   const clampedScrollOffset = Math.min(scrollOffset, maxScrollOffset);
+  const visibleStartIndex =
+    transcriptLines.length <= transcriptViewportLines
+      ? 0
+      : Math.max(
+          0,
+          Math.max(0, transcriptLines.length - clampedScrollOffset) -
+            transcriptViewportLines
+        );
   const visibleTranscriptLines = useMemo(
     () =>
       getVisibleLines(
@@ -406,10 +464,45 @@ export function ATeamApp({
       ),
     [transcriptLines, transcriptViewportLines, clampedScrollOffset]
   );
+  const transcriptRenderRef = useRef({
+    lines: transcriptLines,
+    visibleLines: visibleTranscriptLines,
+    visibleStartIndex
+  });
+  transcriptRenderRef.current = {
+    lines: transcriptLines,
+    visibleLines: visibleTranscriptLines,
+    visibleStartIndex
+  };
   const hiddenOlder =
     transcriptLines.length > visibleTranscriptLines.length + clampedScrollOffset;
   const hiddenNewer = clampedScrollOffset > 0;
   const pageScrollStep = Math.max(1, transcriptViewportLines - 2);
+
+  useEffect(() => {
+    if (!state.busy) {
+      setSpinnerFrame(0);
+      return;
+    }
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setSpinnerFrame((frameIndex) => (frameIndex + 1) % SPINNER_FRAMES.length);
+      setNowMs(Date.now());
+    }, 120);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [state.busy]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    },
+    []
+  );
 
   const registerClick = useCallback<RegisterClick>(
     (id, ref, onClick) => {
@@ -421,7 +514,47 @@ export function ATeamApp({
     []
   );
 
+  const updateSelection = useCallback(
+    (next: TranscriptSelection | null): void => {
+      selectionRef.current = next;
+      setSelection(next);
+    },
+    []
+  );
+
   useEffect(() => {
+    const resolveTranscriptPoint = (
+      x: number,
+      y: number,
+      clamp: boolean
+    ): TranscriptPoint | null => {
+      const bounds = getElementBounds(transcriptLinesRef.current);
+      const { visibleLines: visible, visibleStartIndex: startIdx } =
+        transcriptRenderRef.current;
+      if (!bounds || visible.length === 0) return null;
+      if (
+        !clamp &&
+        (x < bounds.x ||
+          x >= bounds.x + bounds.width ||
+          y < bounds.y ||
+          y >= bounds.y + visible.length)
+      ) {
+        return null;
+      }
+      const rowOffset = Math.max(
+        0,
+        Math.min(visible.length - 1, y - bounds.y)
+      );
+      const line = visible[rowOffset];
+      if (!line) return null;
+      const prefix = transcriptLinePrefixWidth(line.kind);
+      const displayCol = Math.max(0, x - bounds.x - prefix);
+      return {
+        lineIndex: startIdx + rowOffset,
+        col: charIndexAtDisplayColumn(line.text, displayCol)
+      };
+    };
+
     const handleData = (chunk: Buffer | string): void => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       for (const event of parseMouseEvents(text)) {
@@ -435,6 +568,48 @@ export function ATeamApp({
             setScrollOffset((offset) =>
               Math.max(0, Math.min(maxScrollOffsetRef.current, offset + delta))
             );
+          }
+          continue;
+        }
+        if (event.kind === "drag") {
+          const current = selectionRef.current;
+          if (current?.dragging && activeTabRef.current === "chat") {
+            const point = resolveTranscriptPoint(event.x, event.y, true);
+            if (point) {
+              updateSelection({
+                anchor: current.anchor,
+                focus: point,
+                dragging: true
+              });
+            }
+          }
+          continue;
+        }
+        if (event.kind === "release") {
+          const current = selectionRef.current;
+          if (current?.dragging) {
+            const point =
+              resolveTranscriptPoint(event.x, event.y, true) ?? current.focus;
+            const finalized: TranscriptSelection = {
+              anchor: current.anchor,
+              focus: point,
+              dragging: false
+            };
+            const copied = extractSelectedTranscriptText(
+              transcriptRenderRef.current.lines,
+              finalized
+            );
+            if (copied.length > 0) {
+              updateSelection(finalized);
+              copyHandlerRef.current(copied);
+              setCopyNotice(`✓ Copied ${copied.length} chars`);
+              if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+              copyTimerRef.current = setTimeout(() => {
+                if (mountedRef.current) setCopyNotice(null);
+              }, 2_500);
+            } else {
+              updateSelection(null);
+            }
           }
           continue;
         }
@@ -455,17 +630,31 @@ export function ATeamApp({
             event.y >= metrics.y &&
             event.y < metrics.y + metrics.height
           ) {
+            updateSelection(null);
             registration.onClick();
             matched = true;
             break;
           }
         }
+        if (matched) continue;
+
         if (
-          !matched &&
           focusAreaRef.current !== "main" &&
           isPointInside(mainAreaRef.current, event)
         ) {
           updateFocusArea("main");
+        }
+        if (activeTabRef.current === "chat" && !permissionModalOpenRef.current) {
+          const startPoint = resolveTranscriptPoint(event.x, event.y, false);
+          if (startPoint) {
+            updateSelection({
+              anchor: startPoint,
+              focus: startPoint,
+              dragging: true
+            });
+          } else if (selectionRef.current !== null) {
+            updateSelection(null);
+          }
         }
       }
     };
@@ -473,7 +662,7 @@ export function ATeamApp({
     return () => {
       stdin.off("data", handleData);
     };
-  }, [stdin, updateFocusArea]);
+  }, [stdin, updateFocusArea, updateSelection]);
 
   useEffect(
     () => () => {
@@ -1459,6 +1648,9 @@ export function ATeamApp({
   );
 
   useInput((input, key) => {
+    if (selectionRef.current !== null && !input.startsWith("\u001B[<")) {
+      updateSelection(null);
+    }
     if (viewportTooSmall) {
       if (
         (key.ctrl && input.toLowerCase() === "c") ||
@@ -1984,7 +2176,19 @@ export function ATeamApp({
   }
 
   const statusColor = runStatusColor(state.runStatus);
-  const busyLabel = state.busy ? "working" : "ready";
+  const activeActor = describeActiveActor(state);
+  const spinnerIcon = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length] ?? "⠋";
+  const elapsedMs =
+    state.busy && state.runStartedAt !== null
+      ? Math.max(0, nowMs - state.runStartedAt)
+      : 0;
+  const elapsedLabel = formatElapsed(elapsedMs);
+  const busyLabel =
+    activeActor !== null
+      ? `${activeActor.shortLabel} ${elapsedLabel}`
+      : state.busy
+        ? "working"
+        : "ready";
 
   const terminalHeight = process.stdout.isTTY ? Math.max(1, rows) : undefined;
   return (
@@ -2003,6 +2207,7 @@ export function ATeamApp({
           columns={columns}
           statusColor={statusColor}
           busyLabel={busyLabel}
+          spinnerIcon={activeActor !== null ? spinnerIcon : null}
           palette={palette}
           openPanels={openPanels}
           focusArea={focusArea}
@@ -2102,12 +2307,18 @@ export function ATeamApp({
               cwd={displayCwd}
               composer={composer}
               visibleLines={visibleTranscriptLines}
+              visibleStartIndex={visibleStartIndex}
               totalLines={transcriptLines.length}
               viewportLines={transcriptViewportLines}
               scrollOffset={clampedScrollOffset}
               hiddenOlder={hiddenOlder}
               hiddenNewer={hiddenNewer}
               hasExecution={hasExecution}
+              activeActor={activeActor}
+              spinnerIcon={spinnerIcon}
+              elapsedLabel={elapsedLabel}
+              selection={selection}
+              transcriptLinesRef={transcriptLinesRef}
               palette={palette}
               wide={wide}
             />
@@ -2272,6 +2483,10 @@ export function ATeamApp({
         focusArea={focusArea}
         openPanels={openPanels}
         refreshState={refreshState}
+        activeActor={activeActor}
+        spinnerIcon={spinnerIcon}
+        elapsedLabel={elapsedLabel}
+        copyNotice={copyNotice}
         palette={palette}
         registerClick={registerClick}
         onQuit={quit}
@@ -2296,7 +2511,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
   } = options;
   const useFullscreen = process.stdout.isTTY === true;
   if (useFullscreen) {
-    process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[?1000h\u001B[?1006h\u001B[H\u001B[2J\u001B[3J");
+    process.stdout.write("\u001B[?1049h\u001B[?25l\u001B[?1000h\u001B[?1002h\u001B[?1006h\u001B[H\u001B[2J\u001B[3J");
   }
 
   let instance: ReturnType<typeof render> | undefined;
@@ -2333,7 +2548,7 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     } finally {
       instance?.unmount();
       if (useFullscreen) {
-        process.stdout.write("\u001B[?1000l\u001B[?1006l\u001B[?25h\u001B[?1049l");
+        process.stdout.write("\u001B[?1002l\u001B[?1000l\u001B[?1006l\u001B[?25h\u001B[?1049l");
       }
     }
   }
@@ -2397,6 +2612,7 @@ function ChatHeader({
   columns,
   statusColor,
   busyLabel,
+  spinnerIcon,
   palette,
   openPanels,
   focusArea,
@@ -2413,6 +2629,7 @@ function ChatHeader({
   columns: number;
   statusColor: string;
   busyLabel: string;
+  spinnerIcon: string | null;
   palette: TuiThemePalette;
   openPanels: TuiWorkbenchPanelState;
   focusArea: TuiWorkbenchFocus;
@@ -2441,7 +2658,7 @@ function ChatHeader({
           </Text>
           <Text color={statusColor}>
             {" "}
-            {statusIcon(state.runStatus)} {busyLabel}
+            {spinnerIcon ?? statusIcon(state.runStatus)} {busyLabel}
           </Text>
         </Box>
         <Box flexShrink={0}>
@@ -2702,12 +2919,18 @@ function ChatPage({
   cwd,
   composer,
   visibleLines,
+  visibleStartIndex,
   totalLines,
   viewportLines,
   scrollOffset,
   hiddenOlder,
   hiddenNewer,
   hasExecution,
+  activeActor,
+  spinnerIcon,
+  elapsedLabel,
+  selection,
+  transcriptLinesRef,
   palette,
   wide
 }: {
@@ -2716,16 +2939,25 @@ function ChatPage({
   cwd: string;
   composer: ComposerState;
   visibleLines: readonly TranscriptLine[];
+  visibleStartIndex: number;
   totalLines: number;
   viewportLines: number;
   scrollOffset: number;
   hiddenOlder: boolean;
   hiddenNewer: boolean;
   hasExecution: boolean;
+  activeActor: ActiveActorInfo | null;
+  spinnerIcon: string;
+  elapsedLabel: string;
+  selection: TranscriptSelection | null;
+  transcriptLinesRef: React.RefObject<unknown>;
   palette: TuiThemePalette;
   wide: boolean;
 }): React.JSX.Element {
   const showScrollbar = totalLines > 0;
+  const normalizedSelection = selection
+    ? normalizeTranscriptSelection(selection)
+    : null;
   return (
     <Box
       flexDirection="column"
@@ -2771,10 +3003,43 @@ function ChatPage({
               </Box>
             </Box>
           ) : (
-            visibleLines.map((line) => (
-              <TranscriptLineRow key={line.key} line={line} palette={palette} />
-            ))
+            <Box ref={transcriptLinesRef as React.Ref<never>} flexDirection="column">
+              {visibleLines.map((line, offset) => {
+                const lineIndex = visibleStartIndex + offset;
+                const selectionRange = normalizedSelection
+                  ? selectionRangeForLine(lineIndex, line.text.length, normalizedSelection)
+                  : null;
+                return (
+                  <TranscriptLineRow
+                    key={line.key}
+                    line={line}
+                    selectionRange={selectionRange}
+                    palette={palette}
+                  />
+                );
+              })}
+            </Box>
           )}
+          {activeActor ? (
+            <Box marginTop={visibleLines.length > 0 ? 1 : 0}>
+              <Text
+                color={
+                  activeActor.actor === "worker"
+                    ? palette.workerRole
+                    : activeActor.actor === "reviewer"
+                      ? palette.accentSecondary
+                      : palette.accent
+                }
+                bold
+              >
+                {spinnerIcon} {activeActor.roleLabel}
+              </Text>
+              <Text dimColor wrap="truncate-end">
+                {" "}
+                {activeActor.detail} · {elapsedLabel}
+              </Text>
+            </Box>
+          ) : null}
         </Box>
         {showScrollbar ? (
           <TranscriptScrollbar
@@ -3475,6 +3740,10 @@ function Footer({
   focusArea,
   openPanels,
   refreshState,
+  activeActor,
+  spinnerIcon,
+  elapsedLabel,
+  copyNotice,
   palette,
   registerClick,
   onQuit
@@ -3485,6 +3754,10 @@ function Footer({
   focusArea: TuiWorkbenchFocus;
   openPanels: TuiWorkbenchPanelState;
   refreshState: RefreshState;
+  activeActor: ActiveActorInfo | null;
+  spinnerIcon: string;
+  elapsedLabel: string;
+  copyNotice: string | null;
   palette: TuiThemePalette;
   registerClick: RegisterClick;
   onQuit: () => void;
@@ -3501,9 +3774,11 @@ function Footer({
   } else {
     switch (activeTab) {
       case "chat":
-        hint = state.busy
-          ? "Planning… · Ctrl+C cancel · Ctrl+B/O/T docks · /settings"
-          : "Enter send · Ctrl+J newline · /settings · /help · Ctrl+C quit";
+        hint = activeActor
+          ? `${spinnerIcon} ${activeActor.roleLabel} ${activeActor.detail} · ${elapsedLabel} · Ctrl+C cancel`
+          : state.busy
+            ? `Working… · ${elapsedLabel} · Ctrl+C cancel`
+            : "Enter send · drag text to copy · /settings · /help · Ctrl+C quit";
         break;
       case "config":
         hint = "↑/↓ fields · ←/→ values · Ctrl+S save · Esc Chat · q quit";
@@ -3520,11 +3795,21 @@ function Footer({
   }
 
   const openCount = Object.values(openPanels).filter(Boolean).length;
+  const footerText =
+    refreshState.status === "error"
+      ? refreshState.message
+      : copyNotice || refreshState.message || hint;
+  const footerColor =
+    refreshState.status === "error"
+      ? "red"
+      : copyNotice
+        ? palette.success
+        : "gray";
 
   return (
     <Box justifyContent="space-between" marginTop={1}>
-      <Text color={refreshState.status === "error" ? "red" : "gray"} wrap="truncate-end">
-        {refreshState.message || hint}
+      <Text color={footerColor} wrap="truncate-end">
+        {footerText}
       </Text>
       <Box flexShrink={0}>
         <Text dimColor>
@@ -3879,14 +4164,61 @@ function RunRow({
 
 function TranscriptLineRow({
   line,
+  selectionRange,
   palette = DARK_THEME
 }: {
   line: TranscriptLine;
+  selectionRange?: { startCol: number; endCol: number } | null;
   palette?: TuiThemePalette;
 }): React.JSX.Element {
   if (line.kind === "spacer") {
     return <Text> </Text>;
   }
+
+  const renderSegmentText = (textColor?: string, dim?: boolean): React.JSX.Element => {
+    const cursorEl =
+      line.streaming && line.lastLine ? (
+        <Text color={palette.accent}>▍</Text>
+      ) : null;
+    if (
+      selectionRange &&
+      selectionRange.endCol > selectionRange.startCol &&
+      line.text.length > 0
+    ) {
+      const start = Math.max(0, Math.min(line.text.length, selectionRange.startCol));
+      const end = Math.max(start, Math.min(line.text.length, selectionRange.endCol));
+      const before = line.text.slice(0, start);
+      const selected = line.text.slice(start, end);
+      const after = line.text.slice(end);
+      return (
+        <Text
+          {...(textColor ? { color: textColor } : {})}
+          {...(dim ? { dimColor: true } : {})}
+          wrap="truncate-end"
+        >
+          {before}
+          <Text
+            backgroundColor={palette.selectionBg}
+            color={palette.selectionFg}
+          >
+            {selected}
+          </Text>
+          {after}
+          {cursorEl}
+        </Text>
+      );
+    }
+    return (
+      <Text
+        {...(textColor ? { color: textColor } : {})}
+        {...(dim ? { dimColor: true } : {})}
+        wrap="truncate-end"
+      >
+        {line.text}
+        {cursorEl}
+      </Text>
+    );
+  };
 
   if (line.kind === "user") {
     return (
@@ -3898,9 +4230,7 @@ function TranscriptLineRow({
         <Text color={palette.accent} bold>
           {line.firstLine ? "› " : "  "}
         </Text>
-        <Text color={palette.userMessageFg} wrap="truncate-end">
-          {line.text}
-        </Text>
+        {renderSegmentText(palette.userMessageFg)}
       </Box>
     );
   }
@@ -3919,16 +4249,10 @@ function TranscriptLineRow({
       <Text color={marker.color} bold={line.firstLine === true}>
         {line.firstLine ? marker.icon : "  "}
       </Text>
-      <Text
-        {...(line.kind === "error"
-          ? { color: palette.errorRole }
-          : line.kind === "system"
-            ? { dimColor: true }
-            : {})}
-        wrap="truncate-end"
-      >
-        {line.text}
-      </Text>
+      {renderSegmentText(
+        line.kind === "error" ? palette.errorRole : undefined,
+        line.kind === "system"
+      )}
     </Box>
   );
 }
@@ -4371,8 +4695,11 @@ function buildTranscriptLines(
       lines.push({
         key: `${entry.id}:${lineIndex}`,
         kind: entry.kind,
-        text: segment,
+        text: segment.text,
         firstLine: lineIndex === 0,
+        lastLine: lineIndex === wrapped.length - 1,
+        softWrappedFromPrev: segment.softWrapped,
+        ...(entry.streaming ? { streaming: true } : {}),
         ...(entry.taskId ? { taskId: entry.taskId } : {})
       });
     });
@@ -4414,35 +4741,196 @@ export function computeScrollbarGeometry(
   return { thumbTop, thumbSize, scrollable: true };
 }
 
-function wrapTextLines(text: string, maxCols: number): string[] {
+interface WrappedLineSegment {
+  readonly text: string;
+  readonly softWrapped: boolean;
+}
+
+function wrapTextLines(text: string, maxCols: number): WrappedLineSegment[] {
   const limit = Math.max(8, maxCols);
   const rawLines = text.split("\n");
-  const out: string[] = [];
+  const out: WrappedLineSegment[] = [];
 
   for (const raw of rawLines) {
     if (raw.length === 0) {
-      out.push("");
+      out.push({ text: "", softWrapped: false });
       continue;
     }
     let current = "";
     let width = 0;
+    let wrappedWithinRaw = false;
     for (const char of raw) {
       const charWidth = charDisplayWidth(char);
       if (width + charWidth > limit && current.length > 0) {
-        out.push(current);
+        out.push({ text: current, softWrapped: wrappedWithinRaw });
         current = char;
         width = charWidth;
+        wrappedWithinRaw = true;
       } else {
         current += char;
         width += charWidth;
       }
     }
     if (current.length > 0) {
-      out.push(current);
+      out.push({ text: current, softWrapped: wrappedWithinRaw });
     }
   }
 
-  return out.length > 0 ? out : [""];
+  return out.length > 0 ? out : [{ text: "", softWrapped: false }];
+}
+
+export function formatElapsed(elapsedMs: number): string {
+  const clamped = Math.max(0, elapsedMs);
+  if (clamped < 10_000) {
+    return `${(clamped / 1_000).toFixed(1)}s`;
+  }
+  const totalSeconds = Math.floor(clamped / 1_000);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${seconds}s`;
+}
+
+export function describeActiveActor(state: TuiState): ActiveActorInfo | null {
+  if (!state.busy) return null;
+  const activeWorkers = state.workers.filter(
+    (worker) => worker.status === "running" || worker.status === "assigned"
+  );
+  if (state.runStatus === "reviewing") {
+    return {
+      actor: "reviewer",
+      roleLabel: "Reviewer",
+      shortLabel: "Reviewer",
+      detail: "reviewing…"
+    };
+  }
+  if (state.runStatus === "executing" || activeWorkers.length > 0) {
+    if (activeWorkers.length === 1) {
+      const worker = activeWorkers[0]!;
+      const taskLabel = worker.title && worker.title !== worker.taskId
+        ? `${worker.title}`
+        : worker.taskId;
+      return {
+        actor: "worker",
+        roleLabel: `Worker (${worker.role})`,
+        shortLabel: `Worker:${worker.role}`,
+        detail: `working on ${taskLabel}…`
+      };
+    }
+    if (activeWorkers.length > 1) {
+      const roles = [...new Set(activeWorkers.map((w) => w.role))].join(", ");
+      return {
+        actor: "worker",
+        roleLabel: `Workers (${activeWorkers.length} active)`,
+        shortLabel: `${activeWorkers.length} Workers`,
+        detail: `working (${roles})…`
+      };
+    }
+    return {
+      actor: "worker",
+      roleLabel: "Worker",
+      shortLabel: "Worker",
+      detail: "starting…"
+    };
+  }
+  const streaming = state.transcript.some((entry) => entry.streaming === true);
+  if (state.runStatus === "integrating" || streaming) {
+    return {
+      actor: "planner",
+      roleLabel: `Planner (${state.plannerHarness})`,
+      shortLabel: "Planner",
+      detail: "replying…"
+    };
+  }
+  return {
+    actor: "planner",
+    roleLabel: `Planner (${state.plannerHarness})`,
+    shortLabel: "Planner",
+    detail: "thinking…"
+  };
+}
+
+function transcriptLinePrefixWidth(kind: TranscriptLine["kind"]): number {
+  if (kind === "spacer") return 0;
+  if (kind === "user") return 3;
+  return 2;
+}
+
+export function charIndexAtDisplayColumn(
+  text: string,
+  displayCol: number
+): number {
+  if (displayCol <= 0 || text.length === 0) return 0;
+  let col = 0;
+  let index = 0;
+  for (const char of text) {
+    const w = charDisplayWidth(char);
+    if (col + w > displayCol) {
+      return index;
+    }
+    col += w;
+    index += char.length;
+  }
+  return text.length;
+}
+
+export function normalizeTranscriptSelection(
+  selection: TranscriptSelection
+): { start: TranscriptPoint; end: TranscriptPoint } {
+  const { anchor, focus } = selection;
+  if (
+    anchor.lineIndex < focus.lineIndex ||
+    (anchor.lineIndex === focus.lineIndex && anchor.col <= focus.col)
+  ) {
+    return { start: anchor, end: focus };
+  }
+  return { start: focus, end: anchor };
+}
+
+function selectionRangeForLine(
+  lineIndex: number,
+  lineLength: number,
+  normalized: { start: TranscriptPoint; end: TranscriptPoint }
+): { startCol: number; endCol: number } | null {
+  if (lineIndex < normalized.start.lineIndex || lineIndex > normalized.end.lineIndex) {
+    return null;
+  }
+  const startCol =
+    lineIndex === normalized.start.lineIndex ? normalized.start.col : 0;
+  const endCol =
+    lineIndex === normalized.end.lineIndex ? normalized.end.col : lineLength;
+  if (endCol <= startCol) return null;
+  return { startCol, endCol };
+}
+
+export function extractSelectedTranscriptText(
+  lines: readonly TranscriptLine[],
+  selection: TranscriptSelection
+): string {
+  const { start, end } = normalizeTranscriptSelection(selection);
+  if (start.lineIndex === end.lineIndex && start.col === end.col) {
+    return "";
+  }
+  const first = Math.max(0, Math.min(lines.length - 1, start.lineIndex));
+  const last = Math.max(first, Math.min(lines.length - 1, end.lineIndex));
+  let output = "";
+  for (let i = first; i <= last; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    const from = i === start.lineIndex ? start.col : 0;
+    const to = i === end.lineIndex ? end.col : line.text.length;
+    const slice = line.text.slice(
+      Math.max(0, Math.min(line.text.length, from)),
+      Math.max(0, Math.min(line.text.length, to))
+    );
+    if (i > first) {
+      output += line.softWrappedFromPrev ? "" : "\n";
+    }
+    output += slice;
+  }
+  return output;
 }
 
 function charDisplayWidth(char: string): number {
@@ -4803,15 +5291,23 @@ export function parseMouseEvents(input: string): MouseEvent[] {
     const column = Number(match[2]);
     const row = Number(match[3]);
     const eventType = match[4];
-    if (eventType !== "M" || !Number.isInteger(button)) continue;
+    if (!Number.isInteger(button)) continue;
     const x = column - 1;
     const y = row - 1;
+    if (eventType === "m") {
+      if ((button & 64) === 0 && (button & 3) === 0) {
+        events.push({ kind: "release", x, y });
+      }
+      continue;
+    }
     if ((button & 64) !== 0) {
       events.push({
         kind: (button & 1) === 0 ? "wheel-up" : "wheel-down",
         x,
         y
       });
+    } else if ((button & 32) !== 0 && (button & 3) === 0) {
+      events.push({ kind: "drag", x, y });
     } else if ((button & 3) === 0) {
       events.push({ kind: "click", x, y });
     }
@@ -4831,6 +5327,10 @@ export function parseMouseEvents(input: string): MouseEvent[] {
         x,
         y
       });
+    } else if ((cb & 32) !== 0 && (cb & 3) === 0) {
+      events.push({ kind: "drag", x, y });
+    } else if ((cb & 3) === 3) {
+      events.push({ kind: "release", x, y });
     } else if ((cb & 3) === 0) {
       events.push({ kind: "click", x, y });
     }

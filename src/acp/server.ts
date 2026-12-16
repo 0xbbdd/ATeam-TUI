@@ -207,6 +207,7 @@ export class ATeamAcpAgent {
     switch (event.type) {
       case "run.status":
       case "run.started":
+      case "planner.output":
         break;
       case "plan.created": {
         session.planEntries.clear();

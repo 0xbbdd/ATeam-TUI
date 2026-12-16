@@ -39,7 +39,7 @@ export function parseWorkbenchMouseEvents(input: string): WorkbenchMouseEvent[] 
         x,
         y
       });
-    } else if ((button & 3) === 0) {
+    } else if ((button & 32) === 0 && (button & 3) === 0) {
       events.push({ kind: "click", x, y });
     }
   }
@@ -57,7 +57,7 @@ export function parseWorkbenchMouseEvents(input: string): WorkbenchMouseEvent[] 
         x,
         y
       });
-    } else if ((cb & 3) === 0) {
+    } else if ((cb & 32) === 0 && (cb & 3) === 0) {
       events.push({ kind: "click", x, y });
     }
   }

@@ -27,6 +27,9 @@ export class ConsoleEventSink implements EventSink {
       case "run.status":
         this.#console.log(`[run ${event.runId}] ${event.status}`);
         break;
+      case "planner.output":
+        process.stdout.write(event.text);
+        break;
       case "plan.created":
         this.#console.log("[planner] task graph:");
         for (const task of event.tasks) {

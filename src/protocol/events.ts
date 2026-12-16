@@ -25,6 +25,7 @@ export type TaskStatus =
 export type OrchestratorEvent =
   | { type: "run.started"; runId: string; goal: string }
   | { type: "run.status"; runId: string; status: RunStatus }
+  | { type: "planner.output"; runId: string; text: string }
   | { type: "plan.created"; runId: string; tasks: TaskSpec[] }
   | { type: "task.status"; runId: string; taskId: string; status: TaskStatus }
   | { type: "task.started"; runId: string; taskId: string; role: AgentRole }

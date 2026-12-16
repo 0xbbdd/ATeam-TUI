@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  PlannerReplyStreamExtractor,
   classifyGoalRouting,
   parsePlannerOutput,
   unwrapFinalAnswerText
@@ -303,5 +304,39 @@ describe("Orchestrator", () => {
       unwrapFinalAnswerText('```json\n{"summary":"All checks passed."}\n```')
     ).toBe("All checks passed.");
     expect(unwrapFinalAnswerText("Normal answer text.")).toBe("Normal answer text.");
+  });
+
+  it("streams plain prose and directReply JSON tokens incrementally while hiding delegate task JSON", () => {
+    // 1. Plain natural-language prose streams from the first token.
+    const plain = new PlannerReplyStreamExtractor();
+    expect(plain.push("你好，")).toBe("你好，");
+    expect(plain.push("我是 ATeam。")).toBe("我是 ATeam。");
+
+    // 2. Fenced JSON directReply streams decoded content across split escapes & unicode.
+    const directJson = new PlannerReplyStreamExtractor();
+    const jsonChunks = [
+      "```json\n",
+      '{"version":1,"mode":"reply","intent":"greet","directRe',
+      'ply":"Hello\\',
+      'n\\"ATeam\\" \\u4f60',
+      '\\u597d","tasks":[]}\n```'
+    ];
+    const emitted: string[] = [];
+    for (const chunk of jsonChunks) {
+      const delta = directJson.push(chunk);
+      if (delta.length > 0) emitted.push(delta);
+    }
+    expect(emitted.length).toBeGreaterThanOrEqual(2);
+    expect(emitted.join("")).toBe('Hello\n"ATeam" 你好');
+
+    // 3. Delegate plan JSON never leaks internal tasks JSON into the stream.
+    const delegateJson = new PlannerReplyStreamExtractor();
+    const delegateChunks = [
+      "```json\n",
+      '{"version":1,"mode":"delegate","intent":"fix bug","tasks":[{"id":"t1","role":"coder","title":"Fix"}]}',
+      "\n```"
+    ];
+    const delegateEmitted = delegateChunks.map((c) => delegateJson.push(c)).join("");
+    expect(delegateEmitted).toBe("");
   });
 });

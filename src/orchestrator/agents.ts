@@ -241,7 +241,25 @@ export class HarnessPlanner implements Planner {
       )
     ].join("\n");
 
-    const text = await this.#run(binding, context.cwd, prompt, context.signal);
+    const streamExtractor = new PlannerReplyStreamExtractor({
+      allowSummaryKey: false
+    });
+    const text = await this.#run(
+      binding,
+      context.cwd,
+      prompt,
+      context.signal,
+      (chunk) => {
+        const delta = streamExtractor.push(chunk);
+        if (delta.length > 0) {
+          void context.emit({
+            type: "planner.output",
+            runId: context.runId,
+            text: delta
+          });
+        }
+      }
+    );
     return parsePlannerOutput(text, goal);
   }
 
@@ -322,11 +340,24 @@ export class HarnessPlanner implements Planner {
       JSON.stringify(results, null, 2)
     ].join("\n");
 
+    const streamExtractor = new PlannerReplyStreamExtractor({
+      allowSummaryKey: true
+    });
     const text = await this.#run(
       this.#options.bindings.planner,
       context.cwd,
       prompt,
-      context.signal
+      context.signal,
+      (chunk) => {
+        const delta = streamExtractor.push(chunk);
+        if (delta.length > 0) {
+          void context.emit({
+            type: "planner.output",
+            runId: context.runId,
+            text: delta
+          });
+        }
+      }
     );
     return unwrapFinalAnswerText(text);
   }
@@ -335,7 +366,8 @@ export class HarnessPlanner implements Planner {
     binding: RoleBinding,
     cwd: string,
     prompt: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    onText?: (text: string) => void
   ): Promise<string> {
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, cwd);
@@ -344,7 +376,8 @@ export class HarnessPlanner implements Planner {
       const options: HarnessPromptOptions = {
         cwd,
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
-        signal
+        signal,
+        ...(onText ? { onText } : {})
       };
       applyModelBinding(options, binding);
       const result = await harness.prompt(options);
@@ -633,4 +666,128 @@ export function unwrapFinalAnswerText(text: string): string {
     // Keep original text if not pure JSON.
   }
   return trimmed;
+}
+
+/**
+ * Incrementally extracts human-readable planner reply tokens from a live model
+ * stream. Supports both plain prose (streamed from the very first token) and
+ * structured JSON replies (`{ "mode": "reply", "directReply": "..." }`), while
+ * silently suppressing internal task-graph JSON (`mode: "delegate"`).
+ */
+export class PlannerReplyStreamExtractor {
+  #mode: "detect" | "plain" | "json-scan" | "json-string" | "done" = "detect";
+  #buffer = "";
+  #scanPos = 0;
+  readonly #keyPattern: RegExp;
+
+  constructor(options: { allowSummaryKey?: boolean } = {}) {
+    this.#keyPattern = options.allowSummaryKey
+      ? /"(?:directReply|reply|answer|response|summary|message)"\s*:\s*"/
+      : /"(?:directReply|reply|answer|response)"\s*:\s*"/;
+  }
+
+  push(chunk: string): string {
+    if (chunk.length === 0 || this.#mode === "done") return "";
+    if (this.#mode === "plain") return chunk;
+
+    this.#buffer += chunk;
+
+    if (this.#mode === "detect") {
+      const trimmedStart = this.#buffer.trimStart();
+      if (trimmedStart.length === 0) return "";
+      if (trimmedStart.startsWith("{")) {
+        this.#mode = "json-scan";
+      } else if (trimmedStart.startsWith("`")) {
+        // Wait until we can distinguish a JSON code fence (```json / ```{)
+        // from normal prose/code markdown.
+        if (/^```(?:json)?\s*\{/i.test(trimmedStart)) {
+          this.#mode = "json-scan";
+        } else if (
+          trimmedStart.length >= 16 ||
+          (/\n\s*\S/.test(trimmedStart) && !/^```(?:json)?\s*\{/i.test(trimmedStart))
+        ) {
+          this.#mode = "plain";
+          const out = this.#buffer;
+          this.#buffer = "";
+          return out;
+        } else {
+          return "";
+        }
+      } else {
+        this.#mode = "plain";
+        const out = this.#buffer;
+        this.#buffer = "";
+        return out;
+      }
+    }
+
+    if (this.#mode === "json-scan") {
+      const match = this.#keyPattern.exec(this.#buffer);
+      if (!match) return "";
+      this.#scanPos = match.index + match[0].length;
+      this.#mode = "json-string";
+    }
+
+    if (this.#mode === "json-string") {
+      return this.#drainJsonString();
+    }
+
+    return "";
+  }
+
+  #drainJsonString(): string {
+    let out = "";
+    const buf = this.#buffer;
+    while (this.#scanPos < buf.length) {
+      const ch = buf[this.#scanPos];
+      if (ch === '"') {
+        this.#scanPos += 1;
+        this.#mode = "done";
+        break;
+      }
+      if (ch === "\\") {
+        if (this.#scanPos + 1 >= buf.length) {
+          // Wait for the rest of the escape sequence in the next chunk.
+          break;
+        }
+        const next = buf[this.#scanPos + 1];
+        if (next === "u") {
+          if (this.#scanPos + 6 > buf.length) {
+            // Wait for all 4 hex digits of \uXXXX.
+            break;
+          }
+          const hex = buf.slice(this.#scanPos + 2, this.#scanPos + 6);
+          const code = Number.parseInt(hex, 16);
+          out += Number.isNaN(code) ? hex : String.fromCharCode(code);
+          this.#scanPos += 6;
+          continue;
+        }
+        switch (next) {
+          case "n":
+            out += "\n";
+            break;
+          case "r":
+            out += "\r";
+            break;
+          case "t":
+            out += "\t";
+            break;
+          case "b":
+            out += "\b";
+            break;
+          case "f":
+            out += "\f";
+            break;
+          default:
+            out += next ?? "";
+            break;
+        }
+        this.#scanPos += 2;
+        continue;
+      }
+      out += ch;
+      this.#scanPos += 1;
+    }
+    return out;
+  }
 }

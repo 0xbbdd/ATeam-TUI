@@ -373,6 +373,8 @@ export class ATeamAcpV2Agent {
           await this.#sendRunning(session, client);
         }
         break;
+      case "planner.output":
+        break;
       case "plan.created":
         session.planEntries.clear();
         for (const task of event.tasks) {

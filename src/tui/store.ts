@@ -30,6 +30,7 @@ export interface TranscriptEntry {
   text: string;
   createdAt: string;
   taskId?: string;
+  streaming?: boolean;
 }
 
 export interface TuiTask {
@@ -66,6 +67,7 @@ export interface TuiState {
   tasks: TuiTask[];
   workers: TuiWorker[];
   busy: boolean;
+  runStartedAt: number | null;
   activeAbortController: AbortController | null;
   permissionModal: PermissionModalState | null;
   cwd: string;
@@ -143,6 +145,8 @@ export class InkTuiStore implements TuiStore {
   readonly #permissionQueue: PendingPermission[] = [];
   #entrySequence = 0;
   #permissionSequence = 0;
+  #streamingEntryId: string | null = null;
+  #streamingRunId: string | null = null;
 
   readonly events: EventSink = {
     emit: (event) => {
@@ -176,6 +180,7 @@ export class InkTuiStore implements TuiStore {
       tasks: [],
       workers: [],
       busy: false,
+      runStartedAt: null,
       activeAbortController: null,
       permissionModal: null,
       cwd: options.cwd ?? process.cwd(),
@@ -194,6 +199,8 @@ export class InkTuiStore implements TuiStore {
     const controller = new AbortController();
     const runId = `run-ui-${randomUUID()}`;
     const entry = this.#makeEntry("user", goal);
+    this.#streamingEntryId = null;
+    this.#streamingRunId = null;
     this.#state = {
       ...this.#state,
       transcript: this.#limitTranscript([...this.#state.transcript, entry]),
@@ -202,6 +209,7 @@ export class InkTuiStore implements TuiStore {
       tasks: [],
       workers: [],
       busy: true,
+      runStartedAt: this.#now().getTime(),
       activeAbortController: controller,
       permissionModal: null
     };
@@ -245,6 +253,8 @@ export class InkTuiStore implements TuiStore {
     }
     this.#cancelAllPermissions();
     this.#finalizedRuns.clear();
+    this.#streamingEntryId = null;
+    this.#streamingRunId = null;
     this.#state = {
       ...this.#state,
       transcript: [],
@@ -255,6 +265,7 @@ export class InkTuiStore implements TuiStore {
       tasks: [],
       workers: [],
       busy: false,
+      runStartedAt: null,
       activeAbortController: null,
       permissionModal: null
     };
@@ -278,6 +289,8 @@ export class InkTuiStore implements TuiStore {
     }
     this.#cancelAllPermissions();
     this.#finalizedRuns.clear();
+    this.#streamingEntryId = null;
+    this.#streamingRunId = null;
     const transcript: TranscriptEntry[] = this.#limitTranscript(
       session.messages.map((message) => ({
         id: message.id,
@@ -297,6 +310,7 @@ export class InkTuiStore implements TuiStore {
       tasks: [],
       workers: [],
       busy: false,
+      runStartedAt: null,
       activeAbortController: null,
       permissionModal: null,
       ...(session.cwd ? { cwd: session.cwd } : {})
@@ -386,17 +400,47 @@ export class InkTuiStore implements TuiStore {
   #applyOrchestratorEvent(event: OrchestratorEvent): void {
     switch (event.type) {
       case "run.started": {
+        this.#streamingEntryId = null;
+        this.#streamingRunId = event.runId;
         this.#state = {
           ...this.#state,
           runId: event.runId,
           runStatus: "planning",
-          busy: true
+          busy: true,
+          runStartedAt: this.#state.runStartedAt ?? this.#now().getTime()
         };
         this.#notify();
         return;
       }
       case "run.status": {
         this.#state = { ...this.#state, runStatus: event.status };
+        this.#notify();
+        return;
+      }
+      case "planner.output": {
+        if (event.text.length === 0) return;
+        const activeId =
+          this.#streamingRunId === event.runId ? this.#streamingEntryId : null;
+        let transcript: TranscriptEntry[];
+        if (
+          activeId !== null &&
+          this.#state.transcript.some((entry) => entry.id === activeId)
+        ) {
+          transcript = this.#state.transcript.map((entry) =>
+            entry.id === activeId
+              ? { ...entry, text: `${entry.text}${event.text}`, streaming: true }
+              : entry
+          );
+        } else {
+          const created: TranscriptEntry = {
+            ...this.#makeEntry("planner", event.text),
+            streaming: true
+          };
+          this.#streamingEntryId = created.id;
+          this.#streamingRunId = event.runId;
+          transcript = this.#limitTranscript([...this.#state.transcript, created]);
+        }
+        this.#state = { ...this.#state, transcript };
         this.#notify();
         return;
       }
@@ -444,12 +488,18 @@ export class InkTuiStore implements TuiStore {
                 dependsOn: []
               }
             ];
-        const workers = ensureWorker(
-          this.#state.workers,
+        const updatedAt = this.#now();
+        const workers = updateWorkerStatus(
+          ensureWorker(
+            this.#state.workers,
+            event.taskId,
+            event.role,
+            "running",
+            updatedAt
+          ),
           event.taskId,
-          event.role,
           "running",
-          this.#now()
+          updatedAt
         );
         this.#state = { ...this.#state, tasks, workers };
         this.#notify();
@@ -551,10 +601,13 @@ export class InkTuiStore implements TuiStore {
     const runId = explicitRunId ?? this.#state.runId;
     const alreadyFinalized = runId !== null && this.#finalizedRuns.has(runId);
     if (alreadyFinalized) {
+      this.#streamingEntryId = null;
+      this.#streamingRunId = null;
       this.#state = {
         ...this.#state,
         runStatus: status,
         busy: false,
+        runStartedAt: null,
         activeAbortController: null,
         permissionModal: null
       };
@@ -566,12 +619,39 @@ export class InkTuiStore implements TuiStore {
     this.#cancelAllPermissions();
     const cleaned =
       kind === "planner" ? unwrapFinalAnswerText(summary) : summary.trim();
-    const transcript = cleaned
-      ? this.#limitTranscript([
-          ...this.#state.transcript,
-          this.#makeEntry(kind, cleaned)
-        ])
-      : this.#state.transcript;
+    const streamingId = this.#streamingEntryId;
+    this.#streamingEntryId = null;
+    this.#streamingRunId = null;
+    let transcript = this.#state.transcript;
+    if (
+      streamingId !== null &&
+      transcript.some((entry) => entry.id === streamingId)
+    ) {
+      if (kind === "planner") {
+        transcript = transcript.map((entry) => {
+          if (entry.id !== streamingId) return entry;
+          const { streaming: _streaming, ...rest } = entry;
+          return { ...rest, text: cleaned || entry.text };
+        });
+      } else {
+        transcript = transcript.map((entry) => {
+          if (entry.id !== streamingId) return entry;
+          const { streaming: _streaming, ...rest } = entry;
+          return rest;
+        });
+        if (cleaned) {
+          transcript = this.#limitTranscript([
+            ...transcript,
+            this.#makeEntry(kind, cleaned)
+          ]);
+        }
+      }
+    } else if (cleaned) {
+      transcript = this.#limitTranscript([
+        ...transcript,
+        this.#makeEntry(kind, cleaned)
+      ]);
+    }
     const tasks =
       status === "cancelled"
         ? this.#state.tasks.map((task) =>
@@ -603,6 +683,7 @@ export class InkTuiStore implements TuiStore {
       workers,
       runStatus: status,
       busy: false,
+      runStartedAt: null,
       activeAbortController: null,
       permissionModal: null
     };
