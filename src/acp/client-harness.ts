@@ -177,6 +177,7 @@ export class AcpHarness implements Harness {
   readonly #clientInfo: NonNullable<AcpHarnessOptions["clientInfo"]>;
   readonly #permissionHandler: AcpPermissionHandler | undefined;
   readonly #promptStates = new Map<string, ActivePromptState>();
+  readonly #cancelledSessions = new Set<string>();
 
   #child: ChildProcess | undefined;
   #clientApp?: acp.ClientApp;
@@ -321,6 +322,19 @@ export class AcpHarness implements Harness {
             `[acp:${this.descriptor.id}] cancel failed: ${errorFrom(error).message}\n`
           );
         });
+        // Give the agent a brief window to finish processing session/cancel
+        // before the caller's finally block closes stdin / terminates the child.
+        const settleWindowMs = Math.min(350, this.#closeTimeoutMs);
+        let settleTimer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          request.catch(() => undefined),
+          new Promise<void>((resolvePromise) => {
+            settleTimer = setTimeout(resolvePromise, settleWindowMs);
+            settleTimer.unref?.();
+          })
+        ]).finally(() => {
+          if (settleTimer) clearTimeout(settleTimer);
+        });
         return {
           text: promptState.text,
           sessionId,
@@ -346,14 +360,20 @@ export class AcpHarness implements Harness {
       throw error;
     } finally {
       this.#promptStates.delete(sessionId);
+      this.#cancelledSessions.delete(sessionId);
     }
   }
 
   async cancel(sessionId: string): Promise<void> {
     if (this.#closed) return;
+    if (this.#cancelledSessions.has(sessionId)) return;
+    if (this.#child && (this.#child.exitCode !== null || this.#child.signalCode !== null)) {
+      return;
+    }
     const context = this.#context;
     if (!context) return;
 
+    this.#cancelledSessions.add(sessionId);
     await context.notify(acp.methods.agent.session.cancel, { sessionId });
   }
 
@@ -726,7 +746,7 @@ export class AcpHarness implements Harness {
     this.#stderrText = `${this.#stderrText}${chunk}`.slice(-MAX_STDERR_CHARS);
     if (this.#options.onStderr) {
       this.#options.onStderr(chunk);
-    } else {
+    } else if (!this.#closed) {
       process.stderr.write(chunk);
     }
   }

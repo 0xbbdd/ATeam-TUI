@@ -15,6 +15,8 @@ import {
   HarnessReviewer,
   HarnessTaskExecutor,
   type AgentRuntimeOptions,
+  type BtwObserveInput,
+  type DirectWorkerMessageInput,
   type HarnessProvider,
   type TeamBindings
 } from "./orchestrator/agents.js";
@@ -46,6 +48,7 @@ export interface RuntimeOptions {
   databasePath?: string;
   workspaceRoot?: string;
   pluginRegistry?: PluginRegistry;
+  onHarnessStderr?: (harnessId: string, chunk: string) => void;
 }
 
 export interface ATeamRuntime {
@@ -62,6 +65,8 @@ export interface ATeamRuntime {
     context?: ToolExecutionContext
   ): Promise<unknown>;
   summarizeContext(input: ContextSummarizerInput): Promise<string>;
+  messageWorker(input: DirectWorkerMessageInput): Promise<string>;
+  observeSession(input: BtwObserveInput): Promise<string>;
   close(): Promise<void>;
 }
 
@@ -94,6 +99,10 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
       };
       if (options.permissionHandler !== undefined) {
         harnessOptions.onPermission = options.permissionHandler;
+      }
+      if (options.onHarnessStderr !== undefined) {
+        const sink = options.onHarnessStderr;
+        harnessOptions.onStderr = (chunk) => sink(descriptor.id, chunk);
       }
       return descriptor.protocol === "acp-v2"
         ? new AcpV2Harness(descriptor, harnessOptions)
@@ -207,6 +216,12 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     },
     async summarizeContext(input: ContextSummarizerInput): Promise<string> {
       return planner.summarizeContext(input);
+    },
+    async messageWorker(input: DirectWorkerMessageInput): Promise<string> {
+      return baseExecutor.messageWorker(input);
+    },
+    async observeSession(input: BtwObserveInput): Promise<string> {
+      return baseExecutor.observeSession(input);
     },
     async close() {
       await Promise.all(

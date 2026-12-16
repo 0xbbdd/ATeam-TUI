@@ -339,4 +339,91 @@ describe("Orchestrator", () => {
     const delegateEmitted = delegateChunks.map((c) => delegateJson.push(c)).join("");
     expect(delegateEmitted).toBe("");
   });
+
+  it("emits review.started and injects reviewer rejection issues into retry instructions", async () => {
+    const events: OrchestratorEvent[] = [];
+    const seenInstructions: string[] = [];
+    let attempt = 0;
+
+    const planner: Planner = {
+      createPlan: vi.fn(async () => ({
+        version: 1 as const,
+        mode: "delegate" as const,
+        intent: "research pipeline",
+        tasks: [
+          {
+            id: "t1",
+            role: "researcher" as const,
+            title: "Inspect pipeline",
+            instruction: "Analyze the repository symbols",
+            dependsOn: [],
+            workspace: "readonly" as const,
+            acceptance: ["Accurate file paths"],
+            priority: "high" as const
+          }
+        ]
+      }))
+    };
+
+    const executor: TaskExecutor = {
+      executeTask: vi.fn(async (task) => {
+        attempt += 1;
+        seenInstructions.push(task.instruction);
+        return {
+          taskId: task.id,
+          status: "done" as const,
+          summary: attempt === 1 ? "First draft" : "Fixed symbols",
+          changedFiles: [],
+          artifacts: [],
+          tests: [],
+          blockers: []
+        };
+      })
+    };
+
+    let reviewCalls = 0;
+    const reviewer: Reviewer = {
+      reviewTask: vi.fn(async (task) => {
+        reviewCalls += 1;
+        if (reviewCalls === 1) {
+          return {
+            taskId: task.id,
+            approved: false,
+            summary: "Two symbol mismatches found",
+            issues: ["HSandboxClient uses read_text, not read", "Class is StepMatcher"]
+          };
+        }
+        return {
+          taskId: task.id,
+          approved: true,
+          summary: "All symbols verified",
+          issues: []
+        };
+      })
+    };
+
+    const orchestrator = new Orchestrator({
+      planner,
+      executor,
+      reviewer,
+      maxRetries: 2,
+      events: { emit: (event) => { events.push(event); } }
+    });
+
+    const result = await orchestrator.run("Inspect pipeline", "/tmp/project");
+    expect(result.status).toBe("completed");
+    expect(seenInstructions).toHaveLength(2);
+    expect(seenInstructions[1]).toContain("[Retry 1/2]");
+    expect(seenInstructions[1]).toContain("HSandboxClient uses read_text, not read");
+    expect(seenInstructions[1]).toContain("Class is StepMatcher");
+    expect(events.filter((e) => e.type === "review.started")).toHaveLength(2);
+    expect(
+      events.some(
+        (e) =>
+          e.type === "review.finished" &&
+          !e.approved &&
+          e.issues?.includes("Class is StepMatcher")
+      )
+    ).toBe(true);
+  });
 });

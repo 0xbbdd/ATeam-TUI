@@ -795,7 +795,7 @@ export class AcpV2Harness implements Harness {
     this.#stderrText = `${this.#stderrText}${chunk}`.slice(-MAX_STDERR_CHARS);
     if (this.#options.onStderr) {
       this.#options.onStderr(chunk);
-    } else {
+    } else if (!this.#closed) {
       process.stderr.write(chunk);
     }
   }

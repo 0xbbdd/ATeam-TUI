@@ -31,7 +31,22 @@ export type OrchestratorEvent =
   | { type: "task.started"; runId: string; taskId: string; role: AgentRole }
   | { type: "task.output"; runId: string; taskId: string; text: string }
   | { type: "task.finished"; runId: string; taskId: string; result: TaskResult }
-  | { type: "review.finished"; runId: string; taskId: string; approved: boolean; summary: string }
+  | {
+      type: "tool.started";
+      runId: string;
+      taskId?: string;
+      toolCallId: string;
+      title?: string;
+    }
+  | {
+      type: "tool.finished";
+      runId: string;
+      taskId?: string;
+      toolCallId: string;
+      status: "completed" | "failed" | "cancelled";
+    }
+  | { type: "review.started"; runId: string; taskId: string }
+  | { type: "review.finished"; runId: string; taskId: string; approved: boolean; summary: string; issues?: string[] }
   | { type: "run.finished"; runId: string; status: RunStatus; summary: string }
   | { type: "run.error"; runId: string; message: string };
 

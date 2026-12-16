@@ -262,6 +262,9 @@ export class HarnessPlanner implements Planner {
             text: delta
           });
         }
+      },
+      (update) => {
+        forwardToolCallUpdate(update, context.emit, context.runId);
       }
     );
     return parsePlannerOutput(text, goal);
@@ -313,7 +316,16 @@ export class HarnessPlanner implements Planner {
       )
     ].join("\n");
 
-    const text = await this.#run(binding, context.cwd, prompt, context.signal);
+    const text = await this.#run(
+      binding,
+      context.cwd,
+      prompt,
+      context.signal,
+      undefined,
+      (update) => {
+        forwardToolCallUpdate(update, context.emit, context.runId);
+      }
+    );
     return parseWithSchema(text, teamPlanSchema);
   }
 
@@ -361,6 +373,9 @@ export class HarnessPlanner implements Planner {
             text: delta
           });
         }
+      },
+      (update) => {
+        forwardToolCallUpdate(update, context.emit, context.runId);
       }
     );
     return unwrapFinalAnswerText(text);
@@ -379,7 +394,8 @@ export class HarnessPlanner implements Planner {
     cwd: string,
     prompt: string,
     signal: AbortSignal,
-    onText?: (text: string) => void
+    onText?: (text: string) => void,
+    onUpdate?: (update: unknown) => void
   ): Promise<string> {
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, cwd);
@@ -389,7 +405,8 @@ export class HarnessPlanner implements Planner {
         cwd,
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
         signal,
-        ...(onText ? { onText } : {})
+        ...(onText ? { onText } : {}),
+        ...(onUpdate ? { onUpdate } : {})
       };
       applyModelBinding(options, binding);
       const result = await harness.prompt(options);
@@ -434,6 +451,11 @@ export class HarnessTaskExecutor implements TaskExecutor {
     const prompt = [
       `You are an ATeam ${task.role}. Work only on the assigned task.`,
       "Do not ask the user questions. If blocked, return status blocked with a concrete blocker.",
+      ...(task.workspace === "readonly" || task.role === "researcher"
+        ? [
+            "This is a read-only research task: prefer static source inspection over running slow/unbounded test suites; if you run any verification command, always wrap it in a short timeout (<= 30s)."
+          ]
+        : []),
       "Use the provided acceptance criteria as your definition of done.",
       "Return exactly one JSON object inside a ```json fenced block.",
       ...(dependencySection ? ["", dependencySection] : []),
@@ -464,7 +486,10 @@ export class HarnessTaskExecutor implements TaskExecutor {
       const options: HarnessPromptOptions = {
         cwd: context.cwd,
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
-        signal: context.signal
+        signal: context.signal,
+        onUpdate: (update) => {
+          forwardToolCallUpdate(update, context.emit, context.runId, task.id);
+        }
       };
       applyModelBinding(options, binding);
       if (onProgress) {
@@ -476,6 +501,137 @@ export class HarnessTaskExecutor implements TaskExecutor {
       await harness.close();
     }
   }
+
+  async messageWorker(input: DirectWorkerMessageInput): Promise<string> {
+    const binding =
+      (input.role !== "planner"
+        ? this.#options.bindings.workers[input.role]
+        : undefined) ?? this.#options.bindings.defaultWorker;
+    const descriptor = this.#options.resolveHarness(binding.harness);
+    const harness = this.#options.provider.create(descriptor, input.cwd);
+    await harness.initialize();
+    const historyLines = (input.history ?? [])
+      .slice(-10)
+      .map((entry) => `- [${entry.kind}] ${entry.text.slice(0, 600)}`)
+      .join("\n");
+    const prompt = [
+      `You are the ATeam ${input.role} worker assigned to task ${input.taskId} ("${input.title}").`,
+      "The user is messaging you directly in your worker session inside the active task group.",
+      "Reply directly, concisely, and helpfully in natural language (same language as the user). Do not wrap your reply in JSON.",
+      ...(historyLines ? ["", "Recent worker session trace:", historyLines] : []),
+      "",
+      `User message: ${input.message}`
+    ].join("\n");
+    try {
+      const options: HarnessPromptOptions = {
+        cwd: input.cwd,
+        prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
+        signal: input.signal,
+        ...(input.onText ? { onText: input.onText } : {})
+      };
+      applyModelBinding(options, binding);
+      const output = await harness.prompt(options);
+      return unwrapFinalAnswerText(output.text);
+    } finally {
+      await harness.close();
+    }
+  }
+
+  async observeSession(input: BtwObserveInput): Promise<string> {
+    const binding =
+      this.#options.bindings.workers.researcher ??
+      this.#options.bindings.defaultWorker;
+    const descriptor = this.#options.resolveHarness(binding.harness);
+    const harness = this.#options.provider.create(descriptor, input.cwd);
+    await harness.initialize();
+    const prompt = [
+      "You are a read-only ATeam /btw observer worker.",
+      "The user asked a side-channel question while the main agent session is active.",
+      "Do NOT modify files or run destructive commands. Give a concise, direct observation in the user's language.",
+      "",
+      "Live session snapshot:",
+      input.sessionSummary,
+      "",
+      `User /btw question: ${input.question}`
+    ].join("\n");
+    try {
+      const options: HarnessPromptOptions = {
+        cwd: input.cwd,
+        prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
+        signal: input.signal,
+        ...(input.onText ? { onText: input.onText } : {})
+      };
+      applyModelBinding(options, binding);
+      const output = await harness.prompt(options);
+      return unwrapFinalAnswerText(output.text);
+    } finally {
+      await harness.close();
+    }
+  }
+}
+
+export interface DirectWorkerMessageInput {
+  readonly taskId: string;
+  readonly role: import("../protocol/team.js").AgentRole;
+  readonly title: string;
+  readonly cwd: string;
+  readonly message: string;
+  readonly history?: ReadonlyArray<{ kind: string; text: string }>;
+  readonly signal: AbortSignal;
+  readonly onText?: (chunk: string) => void;
+}
+
+export interface BtwObserveInput {
+  readonly question: string;
+  readonly cwd: string;
+  readonly sessionSummary: string;
+  readonly signal: AbortSignal;
+  readonly onText?: (chunk: string) => void;
+}
+
+function forwardToolCallUpdate(
+  update: unknown,
+  emit: RunContext["emit"],
+  runId: string,
+  taskId?: string
+): void {
+  if (!update || typeof update !== "object") return;
+  const record = update as Record<string, unknown>;
+  const kind = record.sessionUpdate;
+  if (kind !== "tool_call" && kind !== "tool_call_update") return;
+  const toolCallId =
+    typeof record.toolCallId === "string" && record.toolCallId.trim().length > 0
+      ? record.toolCallId.trim()
+      : "tool-call";
+  const status =
+    typeof record.status === "string" ? record.status.toLowerCase() : undefined;
+  if (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled"
+  ) {
+    void emit({
+      type: "tool.finished",
+      runId,
+      ...(taskId ? { taskId } : {}),
+      toolCallId,
+      status
+    });
+    return;
+  }
+  const title =
+    typeof record.title === "string" && record.title.trim().length > 0
+      ? record.title.trim()
+      : typeof record.name === "string" && record.name.trim().length > 0
+        ? record.name.trim()
+        : undefined;
+  void emit({
+    type: "tool.started",
+    runId,
+    ...(taskId ? { taskId } : {}),
+    toolCallId,
+    ...(title ? { title } : {})
+  });
 }
 
 export class HarnessReviewer implements Reviewer {
@@ -653,12 +809,31 @@ function firstNonEmptyString(...values: unknown[]): string | undefined {
  * JSON object (e.g. `{ "summary": "..." }`), extract the human-readable text so
  * raw protocol JSON never leaks into the chat transcript.
  */
+export function normalizeEscapedNewlines(text: string): string {
+  if (!text.includes("\\n") && !text.includes("\\t") && !text.includes("\\r")) {
+    return text;
+  }
+  // If the text already has genuine multiline structure and few literal \n escapes
+  // (e.g. a code example explaining `\n`), leave it alone. Only unescape when the
+  // model emitted double-escaped JSON newlines (no real newlines or dense `\n`).
+  const realNewlines = (text.match(/\n/g) ?? []).length;
+  const escapedNewlines = (text.match(/\\n/g) ?? []).length;
+  if (escapedNewlines === 0) return text;
+  if (realNewlines > 0 && escapedNewlines < realNewlines) {
+    return text;
+  }
+  return text
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\t/g, "  ");
+}
+
 export function unwrapFinalAnswerText(text: string): string {
   const trimmed = text.trim();
   if (trimmed.length === 0) return "";
   const strippedFence = trimmed.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1").trim();
   if (!strippedFence.startsWith("{") || !strippedFence.endsWith("}")) {
-    return trimmed;
+    return normalizeEscapedNewlines(trimmed);
   }
   try {
     const parsed = JSON.parse(strippedFence) as unknown;
@@ -672,12 +847,12 @@ export function unwrapFinalAnswerText(text: string): string {
         rec.summary,
         rec.message
       );
-      if (extracted) return extracted;
+      if (extracted) return normalizeEscapedNewlines(extracted);
     }
   } catch {
     // Keep original text if not pure JSON.
   }
-  return trimmed;
+  return normalizeEscapedNewlines(trimmed);
 }
 
 /**

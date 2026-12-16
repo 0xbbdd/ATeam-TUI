@@ -449,6 +449,11 @@ export class Orchestrator {
         taskId: task.id,
         status: "reviewing"
       });
+      await context.emit({
+        type: "review.started",
+        runId: parentContext.runId,
+        taskId: task.id
+      });
 
       try {
         const review = await this.#review(task, normalized, reviewContext);
@@ -459,7 +464,8 @@ export class Orchestrator {
           runId: parentContext.runId,
           taskId: task.id,
           approved: review.approved,
-          summary: review.summary
+          summary: review.summary,
+          ...(review.issues.length > 0 ? { issues: review.issues } : {})
         });
 
         if (review.approved) {
@@ -479,6 +485,11 @@ export class Orchestrator {
         return cancelledTaskResult(task, taskSignal.reason);
       }
 
+      const attemptTask: TaskSpec =
+        attempt > 0 && lastResult
+          ? buildRetryTaskSpec(task, attempt, this.#maxRetries, lastResult)
+          : task;
+
       if (attempt > 0) {
         await this.#store?.updateTask(parentContext.runId, task.id, "running");
         await context.emit({
@@ -491,14 +502,18 @@ export class Orchestrator {
           type: "task.output",
           runId: parentContext.runId,
           taskId: task.id,
-          text: `Retry ${attempt}/${this.#maxRetries} for task ${task.id}`
+          text: `Retry ${attempt}/${this.#maxRetries} for task ${task.id}${
+            lastResult?.blockers?.length
+              ? ` — addressing: ${lastResult.blockers.slice(0, 2).join("; ")}`
+              : ""
+          }`
         });
       }
 
       try {
         let reviewedInScope = false;
         const executed = await this.#executor.executeTask(
-          task,
+          attemptTask,
           context,
           (text) => {
             void context.emit({
@@ -699,6 +714,30 @@ function abortError(reason: unknown): Error {
   const error = new Error("Operation cancelled");
   error.name = "AbortError";
   return error;
+}
+
+function buildRetryTaskSpec(
+  task: TaskSpec,
+  attempt: number,
+  maxRetries: number,
+  previous: TaskResult
+): TaskSpec {
+  const feedbackLines = [
+    `[Retry ${attempt}/${maxRetries}] Your previous attempt was not accepted.`,
+    ...(previous.summary.trim().length > 0
+      ? [`Previous summary / review verdict: ${previous.summary.trim()}`]
+      : []),
+    ...(previous.blockers.length > 0
+      ? [
+          "Specific issues to fix (address ONLY these concrete gaps instead of redoing everything from scratch):",
+          ...previous.blockers.map((issue, idx) => `${idx + 1}. ${issue}`)
+        ]
+      : [])
+  ];
+  return {
+    ...task,
+    instruction: `${task.instruction}\n\n${feedbackLines.join("\n")}`
+  };
 }
 
 function errorMessage(error: unknown): string {

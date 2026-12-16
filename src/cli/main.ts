@@ -1,4 +1,5 @@
-import { join, resolve } from "node:path";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
 import { checkHarness, mergeHarnesses } from "../adapters/index.js";
 import {
@@ -214,6 +215,24 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       const fileController = createFileController(cwd);
       const terminalController = new TuiTerminalController({ cwd });
 
+      const harnessStderrLogPath = join(ateamHome(), "runs", "harness-stderr.log");
+      let stderrDirReady = false;
+      const onHarnessStderr = (harnessId: string, chunk: string): void => {
+        if (!chunk) return;
+        try {
+          if (!stderrDirReady) {
+            mkdirSync(dirname(harnessStderrLogPath), { recursive: true });
+            stderrDirReady = true;
+          }
+          appendFileSync(
+            harnessStderrLogPath,
+            `[${new Date().toISOString()}] [${harnessId}] ${chunk}`
+          );
+        } catch {
+          // Never write child harness stderr directly onto the fullscreen TUI.
+        }
+      };
+
       const runGoal = async (
         goal: string,
         signal: AbortSignal,
@@ -240,7 +259,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           permissionHandler,
           databasePath: globalDatabasePath(),
           workspaceRoot: join(ateamHome(), "workspaces"),
-          pluginRegistry
+          pluginRegistry,
+          onHarnessStderr
         });
         try {
           const activeSession = runtime.sessions.ensureSession(
@@ -258,11 +278,68 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         }
       };
 
+      const onWorkerMessage = async (input: {
+        taskId: string;
+        role: import("../protocol/team.js").AgentRole;
+        title: string;
+        message: string;
+        history: ReadonlyArray<{ kind: string; text: string }>;
+        signal: AbortSignal;
+        onText: (chunk: string) => void;
+      }): Promise<string> => {
+        const config = readGlobalConfig(configPath);
+        const runtime = createRuntime({
+          cwd,
+          config,
+          events: { emit: () => undefined },
+          databasePath: globalDatabasePath(),
+          workspaceRoot: join(ateamHome(), "workspaces"),
+          pluginRegistry,
+          onHarnessStderr
+        });
+        try {
+          return await runtime.messageWorker({
+            ...input,
+            cwd
+          });
+        } finally {
+          await runtime.close();
+        }
+      };
+
+      const onBtwObserve = async (input: {
+        question: string;
+        sessionSummary: string;
+        signal: AbortSignal;
+        onText: (chunk: string) => void;
+      }): Promise<string> => {
+        const config = readGlobalConfig(configPath);
+        const runtime = createRuntime({
+          cwd,
+          config,
+          events: { emit: () => undefined },
+          databasePath: globalDatabasePath(),
+          workspaceRoot: join(ateamHome(), "workspaces"),
+          pluginRegistry,
+          onHarnessStderr
+        });
+        try {
+          return await runtime.observeSession({
+            ...input,
+            cwd
+          });
+        } finally {
+          await runtime.close();
+        }
+      };
+
       try {
         await runTui({
           store,
           cwd,
           runGoal,
+          onWorkerMessage,
+          onBtwObserve,
           managementController: management,
           fileController,
           terminalController,
