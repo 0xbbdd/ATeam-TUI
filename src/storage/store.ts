@@ -31,6 +31,39 @@ export interface StoredRun {
   plan: TeamPlan | null;
   createdAt: string;
   updatedAt: string;
+  deliveredAt?: string | null;
+}
+
+export type LedgerEntryKind = "constraint" | "correction" | "open_question";
+export type LedgerEntryStatus = "active" | "superseded" | "closed";
+
+export interface StoredLedgerEntry {
+  id: string;
+  sessionId: string;
+  kind: LedgerEntryKind;
+  status: LedgerEntryStatus;
+  content: string;
+  source: string | null;
+  expiresAt: string | null;
+  supersededBy: string | null;
+  closedReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SaveLedgerEntryInput {
+  id?: string;
+  sessionId: string;
+  kind: LedgerEntryKind;
+  content: string;
+  source?: string | null;
+  expiresAt?: string | null;
+  supersedesId?: string | null;
+}
+
+export interface CrashRecoveryReport {
+  readonly interruptedRuns: StoredRun[];
+  readonly undeliveredCompletedRuns: StoredRun[];
 }
 
 export interface StoredSession {
@@ -263,6 +296,27 @@ export class SqliteRunStore implements RunStore {
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
       ) STRICT;
 
+      CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
+        message_id UNINDEXED,
+        session_id UNINDEXED,
+        content
+      );
+
+      CREATE TABLE IF NOT EXISTS session_ledger (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source TEXT,
+        expires_at TEXT,
+        superseded_by TEXT,
+        closed_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS memories (
         id TEXT PRIMARY KEY,
         scope TEXT NOT NULL,
@@ -321,6 +375,8 @@ export class SqliteRunStore implements RunStore {
         ON sessions(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_session_messages_session_seq
         ON session_messages(session_id, seq ASC);
+      CREATE INDEX IF NOT EXISTS idx_session_ledger_session_status
+        ON session_ledger(session_id, status, updated_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_dedup
         ON memories(scope, scope_key, memory_key)
         WHERE memory_key IS NOT NULL;
@@ -342,6 +398,9 @@ export class SqliteRunStore implements RunStore {
         "ALTER TABLE runs ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL"
       );
     }
+    if (!runColumns.some((column) => column.name === "delivered_at")) {
+      this.#db.exec("ALTER TABLE runs ADD COLUMN delivered_at TEXT");
+    }
     const sessionColumns = this.#db
       .prepare("PRAGMA table_info(sessions)")
       .all() as Array<{ name?: unknown }>;
@@ -353,7 +412,16 @@ export class SqliteRunStore implements RunStore {
     this.#db.exec(
       "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at ASC)"
     );
-    this.#db.exec("PRAGMA user_version = 3");
+    // Backfill session_messages_fts for any existing messages not yet indexed.
+    this.#db.exec(`
+      INSERT INTO session_messages_fts (message_id, session_id, content)
+      SELECT m.id, m.session_id, m.content
+      FROM session_messages m
+      WHERE NOT EXISTS (
+        SELECT 1 FROM session_messages_fts f WHERE f.message_id = m.id
+      );
+    `);
+    this.#db.exec("PRAGMA user_version = 4");
   }
 
   #transaction<T>(operation: () => T): T {
@@ -774,6 +842,9 @@ export class SqliteRunStore implements RunStore {
       this.#db
         .prepare("DELETE FROM memories WHERE scope = 'session' AND scope_key = ?")
         .run(sessionId);
+      this.#db
+        .prepare("DELETE FROM session_messages_fts WHERE session_id = ?")
+        .run(sessionId);
       const result = this.#db
         .prepare("DELETE FROM sessions WHERE id = ?")
         .run(sessionId);
@@ -814,6 +885,12 @@ export class SqliteRunStore implements RunStore {
           input.content,
           timestamp
         );
+      this.#db
+        .prepare(
+          `INSERT INTO session_messages_fts (message_id, session_id, content)
+           VALUES (?, ?, ?)`
+        )
+        .run(id, input.sessionId, input.content);
       this.#db
         .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
         .run(timestamp, input.sessionId);
@@ -1121,7 +1198,11 @@ export class SqliteRunStore implements RunStore {
       summary: row.summary === null ? null : String(row.summary),
       plan: plan === null ? null : teamPlanSchema.parse(plan),
       createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
+      updatedAt: String(row.updated_at),
+      deliveredAt:
+        row.delivered_at === null || row.delivered_at === undefined
+          ? null
+          : String(row.delivered_at)
     };
   }
 
@@ -1199,6 +1280,234 @@ export class SqliteRunStore implements RunStore {
       runId: String(row.run_id),
       taskId: String(row.task_id),
       review: reviewResultSchema.parse(parseJson(row.review_json)),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    };
+  }
+
+  saveLedgerEntry(input: SaveLedgerEntryInput): StoredLedgerEntry {
+    this.#assertOpen();
+    const id = input.id ?? `led-${randomUUID()}`;
+    const timestamp = nowIso();
+    const content = input.content.trim();
+    if (content.length === 0) {
+      throw new RunStoreError("Ledger entry content cannot be empty");
+    }
+    return this.#transaction(() => {
+      const session = this.#db
+        .prepare("SELECT 1 AS present FROM sessions WHERE id = ?")
+        .get(input.sessionId);
+      if (session === undefined) {
+        throw new RunStoreError(`Session not found: ${input.sessionId}`);
+      }
+      this.#db
+        .prepare(
+          `INSERT INTO session_ledger
+             (id, session_id, kind, status, content, source, expires_at, superseded_by, closed_reason, created_at, updated_at)
+           VALUES (?, ?, ?, 'active', ?, ?, ?, NULL, NULL, ?, ?)`
+        )
+        .run(
+          id,
+          input.sessionId,
+          input.kind,
+          content,
+          input.source ?? null,
+          input.expiresAt ?? null,
+          timestamp,
+          timestamp
+        );
+      if (input.supersedesId) {
+        this.#db
+          .prepare(
+            `UPDATE session_ledger
+             SET status = 'superseded', superseded_by = ?, updated_at = ?
+             WHERE id = ? AND session_id = ?`
+          )
+          .run(id, timestamp, input.supersedesId, input.sessionId);
+      }
+      const row = this.#db
+        .prepare("SELECT * FROM session_ledger WHERE id = ?")
+        .get(id) as SqliteRow;
+      return this.#mapLedgerEntry(row);
+    });
+  }
+
+  closeLedgerEntry(entryId: string, reason = "resolved"): StoredLedgerEntry | null {
+    this.#assertOpen();
+    const timestamp = nowIso();
+    const result = this.#db
+      .prepare(
+        `UPDATE session_ledger
+         SET status = 'closed', closed_reason = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(reason, timestamp, entryId);
+    if (result.changes === 0n || result.changes === 0) return null;
+    const row = this.#db
+      .prepare("SELECT * FROM session_ledger WHERE id = ?")
+      .get(entryId) as SqliteRow | undefined;
+    return row ? this.#mapLedgerEntry(row) : null;
+  }
+
+  listLedgerEntries(
+    sessionId: string,
+    options: { status?: LedgerEntryStatus; kind?: LedgerEntryKind } = {}
+  ): StoredLedgerEntry[] {
+    this.#assertOpen();
+    const clauses = ["session_id = ?"];
+    const params: string[] = [sessionId];
+    if (options.status) {
+      clauses.push("status = ?");
+      params.push(options.status);
+    }
+    if (options.kind) {
+      clauses.push("kind = ?");
+      params.push(options.kind);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM session_ledger
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY updated_at DESC, rowid DESC`
+      )
+      .all(...params) as SqliteRow[];
+    return rows.map((row) => this.#mapLedgerEntry(row));
+  }
+
+  searchSessionMessages(
+    sessionId: string,
+    query: string,
+    limit = 8
+  ): StoredSessionMessage[] {
+    this.#assertOpen();
+    const trimmed = query.trim();
+    if (trimmed.length === 0) return [];
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const ftsQuery = buildFtsQuery(trimmed);
+    const seen = new Map<string, StoredSessionMessage>();
+
+    if (ftsQuery.length > 0) {
+      try {
+        const rows = this.#db
+          .prepare(
+            `SELECT m.*
+             FROM session_messages_fts f
+             JOIN session_messages m ON m.id = f.message_id
+             WHERE f.session_id = ? AND session_messages_fts MATCH ?
+             ORDER BY bm25(session_messages_fts), m.seq DESC
+             LIMIT ?`
+          )
+          .all(sessionId, ftsQuery, safeLimit) as SqliteRow[];
+        for (const row of rows) {
+          const msg = this.#mapSessionMessage(row);
+          seen.set(msg.id, msg);
+        }
+      } catch {
+        // Fallback to substring search below (e.g. CJK queries or special syntax).
+      }
+    }
+
+    if (seen.size < safeLimit) {
+      const terms = extractSearchTerms(trimmed);
+      if (terms.length > 0) {
+        const all = this.listSessionMessages(sessionId);
+        const scored: Array<{ msg: StoredSessionMessage; score: number }> = [];
+        for (const msg of all) {
+          if (seen.has(msg.id)) continue;
+          const lower = msg.content.toLowerCase();
+          let score = 0;
+          for (const term of terms) {
+            if (lower.includes(term)) score += 1;
+          }
+          if (score > 0) scored.push({ msg, score });
+        }
+        scored.sort((a, b) => b.score - a.score || b.msg.seq - a.msg.seq);
+        for (const item of scored.slice(0, safeLimit - seen.size)) {
+          seen.set(item.msg.id, item.msg);
+        }
+      }
+    }
+
+    return [...seen.values()].slice(0, safeLimit);
+  }
+
+  markRunDelivered(runId: string): boolean {
+    this.#assertOpen();
+    const timestamp = nowIso();
+    const result = this.#db
+      .prepare("UPDATE runs SET delivered_at = ?, updated_at = ? WHERE id = ?")
+      .run(timestamp, timestamp, runId);
+    return result.changes !== 0n && result.changes !== 0;
+  }
+
+  recoverInterruptedRuns(): CrashRecoveryReport {
+    this.#assertOpen();
+    const timestamp = nowIso();
+    return this.#transaction(() => {
+      const activeRows = this.#db
+        .prepare(
+          `SELECT * FROM runs
+           WHERE status IN ('planning', 'awaiting_approval', 'executing', 'reviewing', 'integrating')
+           ORDER BY created_at ASC`
+        )
+        .all() as SqliteRow[];
+      const interruptedRuns: StoredRun[] = [];
+      for (const row of activeRows) {
+        const id = String(row.id);
+        const reason = "Interrupted by previous process exit (not silently re-executed).";
+        this.#db
+          .prepare(
+            `UPDATE runs
+             SET status = 'failed', summary = COALESCE(summary, ?), updated_at = ?, delivered_at = ?
+             WHERE id = ?`
+          )
+          .run(reason, timestamp, timestamp, id);
+        this.#db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'failed', updated_at = ?
+             WHERE run_id = ? AND status IN ('queued', 'assigned', 'running', 'reviewing', 'waiting_input')`
+          )
+          .run(timestamp, id);
+        const updated = this.#db
+          .prepare("SELECT * FROM runs WHERE id = ?")
+          .get(id) as SqliteRow | undefined;
+        if (updated) interruptedRuns.push(this.#mapRun(updated));
+      }
+
+      const undeliveredRows = this.#db
+        .prepare(
+          `SELECT * FROM runs
+           WHERE status = 'completed' AND delivered_at IS NULL
+           ORDER BY created_at ASC`
+        )
+        .all() as SqliteRow[];
+      const undeliveredCompletedRuns = undeliveredRows.map((row) => this.#mapRun(row));
+
+      return { interruptedRuns, undeliveredCompletedRuns };
+    });
+  }
+
+  #mapLedgerEntry(row: SqliteRow): StoredLedgerEntry {
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      kind: String(row.kind) as LedgerEntryKind,
+      status: String(row.status) as LedgerEntryStatus,
+      content: String(row.content),
+      source: row.source === null || row.source === undefined ? null : String(row.source),
+      expiresAt:
+        row.expires_at === null || row.expires_at === undefined
+          ? null
+          : String(row.expires_at),
+      supersededBy:
+        row.superseded_by === null || row.superseded_by === undefined
+          ? null
+          : String(row.superseded_by),
+      closedReason:
+        row.closed_reason === null || row.closed_reason === undefined
+          ? null
+          : String(row.closed_reason),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at)
     };

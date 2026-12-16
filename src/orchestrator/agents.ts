@@ -10,6 +10,8 @@ import {
 import { extractJsonValues, parseWithSchema } from "../protocol/parse.js";
 import {
   buildCompactionPrompt,
+  estimateTokens,
+  truncateByTokens,
   type ContextSummarizerInput
 } from "../session/compaction.js";
 import { formatSessionContextForPrompt } from "../session/manager.js";
@@ -187,62 +189,18 @@ export class HarnessPlanner implements Planner {
     const sessionSection = formatSessionContextForPrompt(context);
     const memorySection = formatMemoriesForPrompt(context.memories);
     const routing = classifyGoalRouting(goal);
+    // Prefix-cache-friendly layout (MiniMax Code WindowFreeze principle):
+    // 1. Completely immutable static system rules + JSON schemas first (byte-identical across turns)
+    // 2. Frozen constraint ledger, session summary, and memories
+    // 3. Volatile per-turn routing hint and user goal at the very tail
     const prompt = [
-      "You are the ATeam planner. You are the only agent that talks to the user.",
-      "Do not modify files yourself.",
-      "First decide whether this request should be answered directly by you or delegated to worker tasks:",
-      '- Use mode "reply" (with "directReply" and "tasks": []) for greetings, identity/capability questions (e.g. "who are you" / "你是谁"), general knowledge/conceptual Q&A, explanations, advice, or simple conversational turns that do NOT require inspecting/modifying workspace files or running commands.',
-      '- Use mode "delegate" (with non-empty "tasks") ONLY when the request requires inspecting/modifying repository files, running commands/tests, debugging code, or multi-step execution. Keep the task graph minimal—do not split simple work into unnecessary subtasks.',
-      `Routing hint: suggestedMode="${routing.suggestedMode}" (${routing.reason}). Follow this unless workspace context clearly requires the other mode.`,
-      "Return exactly one JSON object inside a ```json fenced block.",
-      "When delegating, every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
-      "Allowed roles: worker, coder, researcher, tester, writer, integrator.",
-      "Use readonly workspace for investigation, isolated for parallel writes, shared only for a single serialized writer.",
+      PLANNER_STATIC_PREFIX,
+      ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
       ...(sessionSection ? ["", sessionSection] : []),
       ...(memorySection ? ["", memorySection] : []),
       "",
-      `Goal: ${goal}`,
-      "",
-      "Required JSON shape (choose ONE of the two modes):",
-      "1) Direct reply mode (no workers spawned):",
-      JSON.stringify(
-        {
-          version: 1,
-          mode: "reply",
-          intent: "short intent",
-          directReply: "Clear, helpful natural-language answer for the user (in the user's language).",
-          tasks: []
-        },
-        null,
-        2
-      ),
-      "",
-      "2) Delegate mode (spawn workers):",
-      JSON.stringify(
-        {
-          version: 1,
-          mode: "delegate",
-          intent: "short intent",
-          tasks: [
-            {
-              id: "t1",
-              role: "researcher",
-              title: "short title",
-              instruction: "bounded instruction",
-              dependsOn: [],
-              workspace: "readonly",
-              acceptance: ["observable acceptance criterion"],
-              priority: "high"
-            }
-          ],
-          finalization: {
-            instruction: "how to combine the results",
-            reviewerRequired: false
-          }
-        },
-        null,
-        2
-      )
+      `Routing hint: suggestedMode="${routing.suggestedMode}" (${routing.reason}). Follow this unless workspace context clearly requires the other mode.`,
+      `Goal: ${goal}`
     ].join("\n");
 
     const streamExtractor = new PlannerReplyStreamExtractor({
@@ -343,8 +301,9 @@ export class HarnessPlanner implements Planner {
     const memorySection = formatMemoriesForPrompt(context.memories);
     const prompt = [
       "You are the ATeam planner. Produce a concise final answer for the user.",
-      "Use the task results below. State what was completed, verification evidence, and any remaining risks.",
+      "Use the bounded task reports below. State what was completed, verification evidence, and any remaining risks.",
       "Do not claim work that was not performed. Do not modify files.",
+      ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
       ...(sessionSection ? ["", sessionSection] : []),
       ...(memorySection ? ["", memorySection] : []),
       "",
@@ -352,8 +311,8 @@ export class HarnessPlanner implements Planner {
       `Plan intent: ${plan.intent}`,
       `Finalization instruction: ${plan.finalization?.instruction ?? "Summarize the results."}`,
       "",
-      "Results:",
-      JSON.stringify(results, null, 2)
+      "Task reports:",
+      formatBoundedTaskReports(results)
     ].join("\n");
 
     const streamExtractor = new PlannerReplyStreamExtractor({
@@ -458,6 +417,7 @@ export class HarnessTaskExecutor implements TaskExecutor {
         : []),
       "Use the provided acceptance criteria as your definition of done.",
       "Return exactly one JSON object inside a ```json fenced block.",
+      ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
       ...(dependencySection ? ["", dependencySection] : []),
       ...(memorySection ? ["", memorySection] : []),
       "",
@@ -672,10 +632,11 @@ export class HarnessReviewer implements Reviewer {
     const prompt = [
       "You are the ATeam reviewer. Verify the task result against its acceptance criteria.",
       "Do not modify files. Return exactly one JSON object inside a ```json fenced block.",
+      ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
       ...(memorySection ? ["", memorySection] : []),
       "",
       `Task: ${JSON.stringify(task, null, 2)}`,
-      `Result: ${JSON.stringify(result, null, 2)}`,
+      `Result: ${formatBoundedTaskReports([result])}`,
       "",
       "Required JSON shape:",
       JSON.stringify(
@@ -740,6 +701,113 @@ function parseTaskResult(
     };
   }
 }
+
+export const MAX_TASK_REPORT_TOKENS = 4_000;
+export const TASK_REPORT_EDGE_TOKENS = 800;
+
+/**
+ * Formats worker TaskResults into bounded `<task-report>` blocks (MiniMax Code
+ * 4k-token cap + first/last 800-token excerpts) so giant worker dumps never
+ * flood the Planner or Reviewer context window.
+ */
+export function formatBoundedTaskReports(
+  results: readonly TaskResult[],
+  maxTokensPerTask = MAX_TASK_REPORT_TOKENS,
+  edgeTokens = TASK_REPORT_EDGE_TOKENS
+): string {
+  return results
+    .map((result) => {
+      const summaryTokens = estimateTokens(result.summary);
+      let boundedSummary = result.summary;
+      if (summaryTokens > maxTokensPerTask) {
+        const head = truncateByTokens(result.summary, edgeTokens);
+        const tailCharBudget = Math.max(200, edgeTokens * 3);
+        const tailSlice = result.summary.slice(-tailCharBudget);
+        const omittedTokens = Math.max(1, summaryTokens - edgeTokens * 2);
+        boundedSummary = [
+          head,
+          `\n... [omitted ~${omittedTokens} tokens; full output stored in task result ${result.taskId}] ...\n`,
+          tailSlice
+        ].join("");
+      }
+      const lines = [
+        `<task-report id="${result.taskId}" status="${result.status}">`,
+        `summary: ${boundedSummary}`,
+        ...(result.changedFiles.length > 0
+          ? [`changedFiles: ${result.changedFiles.join(", ")}`]
+          : []),
+        ...(result.artifacts.length > 0
+          ? [`artifacts: ${result.artifacts.join(", ")}`]
+          : []),
+        ...(result.tests.length > 0
+          ? [
+              `tests: ${result.tests
+                .map((t) => `${t.command} [${t.status}]`)
+                .join("; ")}`
+            ]
+          : []),
+        ...(result.blockers.length > 0
+          ? [`blockers: ${result.blockers.join(" | ")}`]
+          : []),
+        "</task-report>"
+      ];
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
+const PLANNER_STATIC_PREFIX = [
+  "You are the ATeam planner. You are the only agent that talks to the user.",
+  "Do not modify files yourself.",
+  "First decide whether this request should be answered directly by you or delegated to worker tasks:",
+  '- Use mode "reply" (with "directReply" and "tasks": []) for greetings, identity/capability questions (e.g. "who are you" / "你是谁"), general knowledge/conceptual Q&A, explanations, advice, or simple conversational turns that do NOT require inspecting/modifying workspace files or running commands.',
+  '- Use mode "delegate" (with non-empty "tasks") ONLY when the request requires inspecting/modifying repository files, running commands/tests, debugging code, or multi-step execution. Keep the task graph minimal—do not split simple work into unnecessary subtasks.',
+  "Return exactly one JSON object inside a ```json fenced block.",
+  "When delegating, every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
+  "Allowed roles: worker, coder, researcher, tester, writer, integrator.",
+  "Use readonly workspace for investigation, isolated for parallel writes, shared only for a single serialized writer.",
+  "",
+  "Required JSON shape (choose ONE of the two modes):",
+  "1) Direct reply mode (no workers spawned):",
+  JSON.stringify(
+    {
+      version: 1,
+      mode: "reply",
+      intent: "short intent",
+      directReply: "Clear, helpful natural-language answer for the user (in the user's language).",
+      tasks: []
+    },
+    null,
+    2
+  ),
+  "",
+  "2) Delegate mode (spawn workers):",
+  JSON.stringify(
+    {
+      version: 1,
+      mode: "delegate",
+      intent: "short intent",
+      tasks: [
+        {
+          id: "t1",
+          role: "researcher",
+          title: "short title",
+          instruction: "bounded instruction",
+          dependsOn: [],
+          workspace: "readonly",
+          acceptance: ["observable acceptance criterion"],
+          priority: "high"
+        }
+      ],
+      finalization: {
+        instruction: "how to combine the results",
+        reviewerRequired: false
+      }
+    },
+    null,
+    2
+  )
+].join("\n");
 
 function summarizeResults(results: TaskResult[]): string {
   return results

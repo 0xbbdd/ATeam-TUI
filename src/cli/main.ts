@@ -14,6 +14,7 @@ import {
   createBuiltinPlugins
 } from "../plugins/index.js";
 import { createRuntime } from "../runtime.js";
+import { SqliteRunStore } from "../storage/store.js";
 import { createTuiStore, runTui } from "../tui/index.js";
 import { createFileController } from "./file-controller.js";
 import { createManagementController } from "./management.js";
@@ -214,6 +215,31 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       });
       const fileController = createFileController(cwd);
       const terminalController = new TuiTerminalController({ cwd });
+
+      // Crash recovery on startup (delivery watermarks): mark previously
+      // interrupted runs cleanly as failed (never silently re-executing) and
+      // report any completed-but-undelivered runs once.
+      try {
+        const recoveryStore = new SqliteRunStore(globalDatabasePath());
+        try {
+          const recovered = recoveryStore.recoverInterruptedRuns();
+          if (recovered.interruptedRuns.length > 0) {
+            store.addSystemMessage(
+              `Recovered ${recovered.interruptedRuns.length} interrupted run(s) from a previous exit (marked failed, not auto-restarted).`
+            );
+          }
+          for (const run of recovered.undeliveredCompletedRuns) {
+            recoveryStore.markRunDelivered(run.id);
+            store.addSystemMessage(
+              `Delivered completed run ${run.id.slice(0, 8)} (${run.goal.slice(0, 60)}): ${run.summary?.slice(0, 180) ?? "completed"}`
+            );
+          }
+        } finally {
+          recoveryStore.close();
+        }
+      } catch {
+        // Non-fatal: startup recovery must never block launching the TUI.
+      }
 
       const harnessStderrLogPath = join(ateamHome(), "runs", "harness-stderr.log");
       let stderrDirReady = false;

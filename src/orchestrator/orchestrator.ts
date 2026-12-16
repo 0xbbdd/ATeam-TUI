@@ -51,6 +51,7 @@ export interface RunGoalOutput {
 
 const DEFAULT_MAX_CONCURRENCY = 4;
 const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_STALL_TIMEOUT_MS = 90_000;
 
 /**
  * Deterministic Planner -> Worker(s) -> Reviewer orchestration core.
@@ -68,6 +69,7 @@ export class Orchestrator {
   readonly #memories: MemoryManager | undefined;
   readonly #maxConcurrency: number;
   readonly #maxRetries: number;
+  readonly #stallTimeoutMs: number;
   readonly #now: () => Date;
 
   constructor(options: OrchestratorOptions) {
@@ -89,6 +91,7 @@ export class Orchestrator {
     this.#memories = options.memories;
     this.#maxConcurrency = maxConcurrency;
     this.#maxRetries = maxRetries;
+    this.#stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS);
     this.#now = options.now ?? (() => new Date());
   }
 
@@ -170,6 +173,23 @@ export class Orchestrator {
           .catch(() => [])
       : undefined;
 
+    let ledgerSummary: string | undefined;
+    if (this.#sessions && activeSessionId) {
+      const formattedLedger = this.#sessions.formatLedger(activeSessionId);
+      if (formattedLedger.length > 0) ledgerSummary = formattedLedger;
+      const compactionSchedule = this.#sessions.scheduleDualWatermarkCompaction(
+        activeSessionId,
+        {
+          ...(this.#planner.summarizeContext
+            ? { summarizer: (input) => this.#planner.summarizeContext!(input) }
+            : {})
+        }
+      );
+      if (compactionSchedule.mode === "blocking" && compactionSchedule.promise) {
+        await compactionSchedule.promise.catch(() => undefined);
+      }
+    }
+
     const context: RunContext = {
       runId,
       ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
@@ -188,6 +208,7 @@ export class Orchestrator {
       },
       now: () => this.#now(),
       ...(conversationSummary === undefined ? {} : { conversationSummary }),
+      ...(ledgerSummary === undefined ? {} : { ledgerSummary }),
       ...(recentMessages === undefined ? {} : { recentMessages }),
       ...(recalledMemories === undefined ? {} : { memories: recalledMemories }),
       ...(this.#memories
@@ -323,6 +344,17 @@ export class Orchestrator {
       status: runStatus,
       summary
     });
+    if (
+      this.#store &&
+      "markRunDelivered" in this.#store &&
+      typeof (this.#store as { markRunDelivered?: (id: string) => unknown }).markRunDelivered === "function"
+    ) {
+      try {
+        (this.#store as { markRunDelivered: (id: string) => unknown }).markRunDelivered(runId);
+      } catch {
+        // Watermark failure must not overwrite run outcome.
+      }
+    }
 
     return {
       runId,
@@ -512,22 +544,55 @@ export class Orchestrator {
 
       try {
         let reviewedInScope = false;
-        const executed = await this.#executor.executeTask(
-          attemptTask,
-          context,
-          (text) => {
-            void context.emit({
-              type: "task.output",
-              runId: parentContext.runId,
-              taskId: task.id,
-              text
-            }).catch(() => undefined);
-          },
-          async (candidate, scopedContext) => {
-            reviewedInScope = true;
-            return reviewInContext(candidate, scopedContext);
-          }
-        );
+        let lastActivityAt = Date.now();
+        let stallReported = false;
+        let stallTimer: ReturnType<typeof setInterval> | undefined;
+        if (this.#stallTimeoutMs > 0) {
+          const checkInterval = Math.max(25, Math.min(5_000, Math.floor(this.#stallTimeoutMs / 2)));
+          stallTimer = setInterval(() => {
+            if (taskSignal.aborted || stallReported) return;
+            const idleMs = Date.now() - lastActivityAt;
+            if (idleMs >= this.#stallTimeoutMs) {
+              stallReported = true;
+              void context
+                .emit({
+                  type: "task.stalled",
+                  runId: parentContext.runId,
+                  taskId: task.id,
+                  idleMs,
+                  reason: `No progress for ${Math.round(idleMs / 1000)}s`
+                })
+                .catch(() => undefined);
+            }
+          }, checkInterval);
+          stallTimer.unref?.();
+        }
+
+        let executed: TaskResult;
+        try {
+          executed = await this.#executor.executeTask(
+            attemptTask,
+            context,
+            (text) => {
+              lastActivityAt = Date.now();
+              stallReported = false;
+              void context
+                .emit({
+                  type: "task.output",
+                  runId: parentContext.runId,
+                  taskId: task.id,
+                  text
+                })
+                .catch(() => undefined);
+            },
+            async (candidate, scopedContext) => {
+              reviewedInScope = true;
+              return reviewInContext(candidate, scopedContext);
+            }
+          );
+        } finally {
+          if (stallTimer) clearInterval(stallTimer);
+        }
 
         if (taskSignal.aborted) {
           return cancelledTaskResult(task, taskSignal.reason);

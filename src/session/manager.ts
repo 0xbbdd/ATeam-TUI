@@ -15,6 +15,7 @@ import {
   truncateByTokens,
   type ContextSummarizer
 } from "./compaction.js";
+import { ConstraintLedger } from "./ledger.js";
 
 export interface SessionManagerOptions {
   /** Number of recent messages retained verbatim in prompt context. */
@@ -25,7 +26,9 @@ export interface SessionManagerOptions {
   maxSummaryChars?: number;
   /** Total token budget for injected conversation context (summary + recent messages). */
   contextBudgetTokens?: number;
-  /** Token count at which automatic compaction triggers. */
+  /** Token count at which background async compaction triggers (L_soft). */
+  softCompactionTriggerTokens?: number;
+  /** Token count at which synchronous compaction triggers (L_hard). */
   compactionTriggerTokens?: number;
   /** Maximum estimated tokens for the compacted semantic summary. */
   maxSummaryTokens?: number;
@@ -91,15 +94,19 @@ export const DEFAULT_MAX_SUMMARY_TOKENS = 1_200;
  */
 export class SessionManager {
   readonly #store: SqliteRunStore;
+  readonly #ledger: ConstraintLedger;
   readonly #recentWindow: number;
   readonly #compactionThreshold: number;
   readonly #contextBudgetTokens: number;
+  readonly #softTriggerTokens: number;
   readonly #compactionTriggerTokens: number;
   readonly #maxSummaryTokens: number;
   readonly #summarizer: ContextSummarizer | undefined;
+  readonly #inFlightCompactions = new Map<string, Promise<SessionCompactionResult>>();
 
   constructor(store: SqliteRunStore, options: SessionManagerOptions = {}) {
     this.#store = store;
+    this.#ledger = new ConstraintLedger(store);
     this.#recentWindow = Math.max(
       2,
       options.recentMessageWindow ?? DEFAULT_RECENT_WINDOW
@@ -117,7 +124,15 @@ export class SessionManager {
       Math.min(
         this.#contextBudgetTokens,
         options.compactionTriggerTokens ??
-          Math.floor(this.#contextBudgetTokens * 0.75)
+          Math.floor(this.#contextBudgetTokens * 0.85)
+      )
+    );
+    this.#softTriggerTokens = Math.max(
+      300,
+      Math.min(
+        this.#compactionTriggerTokens,
+        options.softCompactionTriggerTokens ??
+          Math.floor(this.#contextBudgetTokens * 0.65)
       )
     );
     const derivedSummaryTokens =
@@ -127,6 +142,75 @@ export class SessionManager {
         : DEFAULT_MAX_SUMMARY_TOKENS);
     this.#maxSummaryTokens = Math.max(120, derivedSummaryTokens);
     this.#summarizer = options.summarizer;
+  }
+
+  get ledger(): ConstraintLedger {
+    return this.#ledger;
+  }
+
+  formatLedger(sessionId: string): string {
+    return this.#ledger.formatForPrompt(sessionId);
+  }
+
+  searchHistory(
+    sessionId: string,
+    query: string,
+    limit = 8
+  ): StoredSessionMessage[] {
+    return this.#store.searchSessionMessages(sessionId, query, limit);
+  }
+
+  /**
+   * Dual-watermark compaction scheduler (MiniMax Code L_soft / L_hard):
+   * - Below L_soft: no-op.
+   * - Between L_soft and L_hard: triggers deduplicated non-blocking background
+   *   compaction so the current turn suffers zero latency and next turn picks
+   *   up the refreshed summary without losing Constraint Ledger entries.
+   * - Above L_hard: awaits compaction synchronously to protect context budget.
+   */
+  scheduleDualWatermarkCompaction(
+    sessionId: string,
+    options: Omit<SessionCompactionOptions, "force"> = {}
+  ): {
+    mode: "noop" | "background" | "blocking";
+    promise?: Promise<SessionCompactionResult>;
+  } {
+    const session = this.#store.getSession(sessionId);
+    if (!session) return { mode: "noop" };
+    const allMessages = this.#store.listSessionMessages(sessionId);
+    const uncompacted = this.#uncompactedMessages(session, allMessages);
+    if (uncompacted.length < 3) return { mode: "noop" };
+    const rawTokens = this.#rawContextTokens(session, uncompacted);
+
+    const hitHard =
+      rawTokens >= this.#compactionTriggerTokens ||
+      uncompacted.length > this.#compactionThreshold;
+    const hitSoft =
+      rawTokens >= this.#softTriggerTokens ||
+      uncompacted.length >= Math.max(4, Math.floor(this.#compactionThreshold * 0.75));
+
+    if (!hitHard && !hitSoft) return { mode: "noop" };
+
+    let task = this.#inFlightCompactions.get(sessionId);
+    if (!task) {
+      const created = this.compactSession(sessionId, {
+        ...options,
+        force: true
+      });
+      const wrapped = created.finally(() => {
+        if (this.#inFlightCompactions.get(sessionId) === wrapped) {
+          this.#inFlightCompactions.delete(sessionId);
+        }
+      });
+      this.#inFlightCompactions.set(sessionId, wrapped);
+      void wrapped.catch(() => undefined);
+      task = wrapped;
+    }
+
+    return {
+      mode: hitHard ? "blocking" : "background",
+      promise: task
+    };
   }
 
   createSession(cwd: string, title?: string, id?: string): StoredSession {

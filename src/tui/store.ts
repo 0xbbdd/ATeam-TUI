@@ -49,6 +49,8 @@ export interface TuiWorker {
   role: AgentRole;
   status: TaskStatus;
   recentOutput: string;
+  stalled?: boolean;
+  stallReason?: string;
   updatedAt: string;
 }
 
@@ -80,6 +82,8 @@ export interface WorkerSession {
   readonly kind: "worker" | "observer" | "reviewer";
   readonly messages: TranscriptEntry[];
   readonly busy: boolean;
+  readonly stalled?: boolean;
+  readonly stallReason?: string;
   readonly startedAt: number | null;
   readonly lastDurationMs: number | null;
   readonly updatedAt: string;
@@ -1004,6 +1008,7 @@ export class InkTuiStore implements TuiStore {
             ? {
                 ...worker,
                 status: worker.status === "queued" ? "running" : worker.status,
+                stalled: false,
                 recentOutput: cleaned
                   ? appendOutput(
                       worker.recentOutput,
@@ -1048,10 +1053,47 @@ export class InkTuiStore implements TuiStore {
           return {
             ...session,
             status: session.status === "queued" ? ("running" as const) : session.status,
+            stalled: false,
             updatedAt: updatedAt.toISOString(),
             messages: nextMessages
           };
         });
+        this.#state = { ...this.#state, workers, workerSessions };
+        this.#notify();
+        return;
+      }
+      case "task.stalled": {
+        const updatedAt = this.#now().toISOString();
+        const workers = this.#state.workers.map((worker) =>
+          worker.taskId === event.taskId
+            ? {
+                ...worker,
+                stalled: true,
+                stallReason: event.reason,
+                updatedAt
+              }
+            : worker
+        );
+        const workerSessions = this.#state.workerSessions.map((session) =>
+          session.taskId === event.taskId
+            ? {
+                ...session,
+                stalled: true,
+                stallReason: event.reason,
+                updatedAt,
+                messages: this.#limitTranscript([
+                  ...session.messages,
+                  {
+                    ...this.#makeEntry(
+                      "system",
+                      `⚠ Stalled: ${event.reason}`
+                    ),
+                    taskId: event.taskId
+                  }
+                ])
+              }
+            : session
+        );
         this.#state = { ...this.#state, workers, workerSessions };
         this.#notify();
         return;
@@ -1112,6 +1154,7 @@ export class InkTuiStore implements TuiStore {
           const summaryText = event.result.summary.trim();
           return {
             ...session,
+            stalled: false,
             startedAt: null,
             lastDurationMs: durationMs,
             messages: summaryText

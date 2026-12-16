@@ -20,6 +20,7 @@ export interface RunContext {
   emit(event: OrchestratorEvent): Promise<void>;
   now(): Date;
   conversationSummary?: string;
+  ledgerSummary?: string;
   recentMessages?: readonly StoredSessionMessage[];
   dependencyResults?: Readonly<Record<string, TaskResult>>;
   memories?: readonly StoredMemory[];
@@ -92,6 +93,7 @@ export interface OrchestratorOptions {
   memories?: MemoryManager;
   maxConcurrency?: number;
   maxRetries?: number;
+  stallTimeoutMs?: number;
   now?: () => Date;
 }
 

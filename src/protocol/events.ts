@@ -30,6 +30,13 @@ export type OrchestratorEvent =
   | { type: "task.status"; runId: string; taskId: string; status: TaskStatus }
   | { type: "task.started"; runId: string; taskId: string; role: AgentRole }
   | { type: "task.output"; runId: string; taskId: string; text: string }
+  | {
+      type: "task.stalled";
+      runId: string;
+      taskId: string;
+      idleMs: number;
+      reason: string;
+    }
   | { type: "task.finished"; runId: string; taskId: string; result: TaskResult }
   | {
       type: "tool.started";

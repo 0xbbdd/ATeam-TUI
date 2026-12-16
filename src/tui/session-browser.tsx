@@ -19,6 +19,7 @@ export interface SessionBrowserWorker {
   readonly status: string;
   readonly kind: "worker" | "observer" | "reviewer";
   readonly messageCount: number;
+  readonly stalled?: boolean;
   readonly durationLabel?: string;
 }
 
@@ -489,12 +490,16 @@ export function SessionBrowser({
               const presentation = runStatusPresentation(worker.status);
               const branch = isLast ? "└─" : "├─";
               const icon =
-                worker.kind === "observer"
-                  ? "◎"
-                  : worker.kind === "reviewer"
-                    ? "◈"
-                    : presentation.icon;
-              const durationText = worker.durationLabel ?? "";
+                worker.stalled
+                  ? "⚠"
+                  : worker.kind === "observer"
+                    ? "◎"
+                    : worker.kind === "reviewer"
+                      ? "◈"
+                      : presentation.icon;
+              const durationText = worker.stalled
+                ? `stalled${worker.durationLabel ? ` ${worker.durationLabel}` : ""}`
+                : (worker.durationLabel ?? "");
               const durationReserve = durationText.length > 0 ? durationText.length + 1 : 0;
               const baseLabel =
                 worker.kind === "observer"
@@ -505,11 +510,13 @@ export function SessionBrowser({
                 Math.max(4, innerWidth - 6 - durationReserve)
               );
               const iconColor =
-                worker.kind === "observer"
-                  ? "magenta"
-                  : worker.kind === "reviewer"
-                    ? "cyan"
-                    : presentation.color;
+                worker.stalled
+                  ? "yellow"
+                  : worker.kind === "observer"
+                    ? "magenta"
+                    : worker.kind === "reviewer"
+                      ? "cyan"
+                      : presentation.color;
               return (
                 <Box
                   key={item.key}
