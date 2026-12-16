@@ -275,28 +275,11 @@ ATEAM_WEB_TOKEN=change-me
 
 ---
 
-## 📊 Agent Capabilities & Benchmark Readiness
+## 📊 Benchmarks
 
-ATeam-TUI is a multi-agent orchestration workbench built on ACP v1/v2. Rather than replacing your favorite coding agent, it orchestrates heterogeneous harnesses (`agy`, `codex`, `claude`, `opencode`, or custom ACP agents) into a deterministic `Planner → Worker(s) → Reviewer` team, with a full non-interactive benchmark CLI (`ateam run`, incremental JSONL trajectory export, and ready-to-use adapters in [`benchmarks/README.md`](benchmarks/README.md)).
+ATeam-TUI includes a non-interactive headless runner (`ateam run`) with incremental JSONL trajectory export (`--trace`), ephemeral per-task isolation, forced shared workspace mode (`--workspace shared`), unified `git diff` capture (`--diff-out`), and benchmark adapters in [`benchmarks/README.md`](benchmarks/README.md).
 
-### Mainstream Agent Capabilities Comparison
-
-| Capability | **ATeam-TUI** | **Claude Code** | **Codex CLI** | **MiniMax Code** | **OpenCode** | **GitHub Copilot** | **Antigravity (AGY)** |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Planner → Worker(s) → Reviewer DAG** | ✅ Native | ◐ Subagents | ◐ Subagents | ◐ Multi-step | ◐ Subagents | ◐ Agent Mode | ✅ Native |
-| **Multi-Harness ACP v1/v2 Mixing** | ✅ Native | ❌ Single | ❌ Single | ❌ Single | ◐ Multi-LLM | ◐ Multi-LLM | ◐ ACP / MCP |
-| **Live Steer (`Enter`) / Queue (`Tab`) / `/btw`** | ✅ Native | ◐ Steer/Queue | ◐ Queue | ◐ Mid-turn | ◐ Queue | ◐ Chat | ✅ Native |
-| **Task Group & Direct Worker Chat** | ✅ Native | ◐ Subagent | ❌ | ❌ | ◐ Sessions | ❌ | ✅ Native |
-| **Integrated TUI Docks (Sessions / Files / Terminal)** | ✅ Native | ◐ TUI | ◐ TUI | ◐ TUI | ✅ TUI | ✅ IDE / CLI | ✅ IDE / CLI |
-| **Hot-Pluggable Plugins + Built-in Web UI** | ✅ Native | ◐ Plugins/MCP | ◐ MCP | ◐ MCP | ✅ Plugins | ✅ Extensions | ✅ Plugins/MCP |
-| **Cross-Session Memory & Semantic `/compact`** | ✅ Native | ✅ Native | ◐ Compact | ✅ Native | ◐ Compact | ◐ Memory | ✅ Native |
-| **Headless Benchmark CLI + JSONL Trace** | ✅ `ateam run` | ✅ `-p` | ✅ `exec` | ✅ Headless | ✅ Headless | ✅ CLI | ✅ Headless |
-
-> Legend: `✅` Native full support · `◐` Partial / single-harness / IDE-only · `❌` Not built-in.
-
-### Benchmark Evaluation (Full-Suite Comparison)
-
-> Full-suite evaluation of **ATeam-TUI** (`planner + worker + reviewer = codex / deepseek-v4.1-flash`) on **SWE-bench Verified (500 tasks)** and **Terminal-Bench Core (80 tasks)** will be published here upon completion alongside published public leaderboard baselines for Codex, Claude Code, MiniMax Code, OpenCode, GitHub Copilot, and Antigravity. See [`benchmarks/README.md`](benchmarks/README.md) for the exact runners and JSONL trajectory format.
+> Full-suite evaluation of **ATeam-TUI** (`planner + worker + reviewer = codex / deepseek-v4.1-flash`) on **SWE-bench Verified (500 tasks)** and **Terminal-Bench Core (80 tasks)** is currently running; final scores and comparisons against Codex, Claude Code, MiniMax Code, OpenCode, GitHub Copilot, and Antigravity will be published here upon completion.
 
 ---
 

@@ -275,28 +275,11 @@ ATEAM_WEB_TOKEN=change-me
 
 ---
 
-## 📊 主流 Agent 能力对比与 Benchmark 评测
+## 📊 Benchmark 评测
 
-ATeam-TUI 是基于 ACP v1/v2 的多 Agent 编排工作台，可将异构 Harness（`agy`、`codex`、`claude`、`opencode` 或自定义 ACP Agent）编排为确定性的 `Planner → Worker(s) → Reviewer` 协作团队，并内置非交互无头运行模式（`ateam run`）、增量 JSONL 轨迹导出与完整评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
+ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSONL 轨迹导出（`--trace`）、按题独立隔离（`ephemeral`）、强制共享工作区写入（`--workspace shared`）、完整 `git diff` 补丁捕获（`--diff-out`），并提供完整评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
 
-### 主流 Agent 核心能力对比
-
-| 能力维度 | **ATeam-TUI** | **Claude Code** | **Codex CLI** | **MiniMax Code** | **OpenCode** | **GitHub Copilot** | **Antigravity (AGY)** |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Planner → Worker(s) → Reviewer DAG 编排** | ✅ 原生 | ◐ 子代理 | ◐ 子代理 | ◐ 多步执行 | ◐ 子代理 | ◐ Agent 模式 | ✅ 原生 |
-| **多 Harness ACP v1/v2 异构混排** | ✅ 原生 | ❌ 单一 | ❌ 单一 | ❌ 单一 | ◐ 多模型 | ◐ 多模型 | ◐ ACP / MCP |
-| **运行中 Steer（`Enter`）/ Queue（`Tab`）/ `/btw`** | ✅ 原生 | ◐ 插话/排队 | ◐ 排队 | ◐ 中途干预 | ◐ 排队 | ◐ 对话 | ✅ 原生 |
-| **任务组与 Worker 直连频道** | ✅ 原生 | ◐ 子代理 | ❌ | ❌ | ◐ 多会话 | ❌ | ✅ 原生 |
-| **内置 TUI Docks（Sessions / Files / Terminal）** | ✅ 原生 | ◐ 终端 UI | ◐ 终端 UI | ◐ 终端 UI | ✅ TUI | ✅ IDE / CLI | ✅ IDE / CLI |
-| **热插拔插件系统 + 内置 Web UI** | ✅ 原生 | ◐ 插件/MCP | ◐ MCP | ◐ MCP | ✅ 插件 | ✅ 扩展生态 | ✅ 插件/MCP |
-| **跨会话记忆与语义压缩 `/compact`** | ✅ 原生 | ✅ 原生 | ◐ 压缩 | ✅ 原生 | ◐ 压缩 | ◐ 记忆 | ✅ 原生 |
-| **无头评测 CLI + JSONL 轨迹导出** | ✅ `ateam run` | ✅ `-p` | ✅ `exec` | ✅ 无头模式 | ✅ 无头模式 | ✅ CLI | ✅ 无头模式 |
-
-> 图例：`✅` 原生完整支持 · `◐` 部分支持 / 单一框架 / 依赖 IDE · `❌` 未内置。
-
-### Benchmark 全量评测
-
-> **ATeam-TUI**（`planner + worker + reviewer` 全量配置为 `codex` + `deepseek-v4.1-flash`）在 **SWE-bench Verified（500 题）** 与 **Terminal-Bench Core（80 题）** 的全量实测结果，将在全量跑完后与 Codex、Claude Code、MiniMax Code、OpenCode、GitHub Copilot、Antigravity 的公开榜单数据一并展示。完整评测脚本与 JSONL 轨迹格式见 [`benchmarks/README.md`](benchmarks/README.md)。
+> **ATeam-TUI**（`planner + worker + reviewer = codex / deepseek-v4.1-flash`）在 **SWE-bench Verified（500 题）** 与 **Terminal-Bench Core（80 题）** 上的全量评测正在运行中，完成后将在此公布最终全量分数及与 Codex、Claude Code、MiniMax Code、OpenCode、GitHub Copilot、Antigravity 的对比结果。
 
 ---
 
