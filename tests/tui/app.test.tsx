@@ -2659,4 +2659,55 @@ describe("ATeam TUI management workbench", () => {
     void rejectFirst;
   });
 
+  it("edits Chinese and emoji text cleanly with arrow movement, Backspace, Delete, and Ctrl+W", async () => {
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const receivedGoals: string[] = [];
+    const runGoal: TuiRunGoal = vi.fn(async (goal) => {
+      receivedGoals.push(goal);
+      return { status: "completed", summary: "收到" };
+    });
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        viewport={{ columns: 96, rows: 24 }}
+        runGoal={runGoal}
+      />
+    );
+    await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
+
+    // Type Chinese + emoji + punctuation + Chinese
+    app.stdin.write("你好🚀，测试代码");
+    await waitFor(() => expect(frame(app)).toContain("你好🚀，测试代码"));
+
+    // Ctrl+W deletes only the trailing CJK segment "测试代码" (not the whole line)
+    app.stdin.write("\u0017");
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("你好🚀，");
+      expect(output).not.toContain("测试代码");
+    });
+
+    // Move left twice (over '，' and over full surrogate pair '🚀') and forward-delete '🚀'
+    app.stdin.write("\u001B[D");
+    app.stdin.write("\u001B[D");
+    app.stdin.write("\u001B[3~"); // Delete key
+    await waitFor(() => {
+      const output = frame(app);
+      expect(output).toContain("你好，");
+      expect(output).not.toContain("🚀");
+    });
+
+    // Backspace deletes '好', then type '世界' in place
+    app.stdin.write("\u007F");
+    app.stdin.write("世界");
+    await waitFor(() => expect(frame(app)).toContain("你世界，"));
+
+    // Submit and verify exact edited Chinese prompt is delivered
+    app.stdin.write("\r");
+    await waitFor(() => {
+      expect(receivedGoals).toEqual(["你世界，"]);
+    });
+  });
+
 });

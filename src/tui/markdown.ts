@@ -38,6 +38,10 @@ export interface MarkdownRenderOptions {
 const DEFAULT_MAX_CODE_LINES = 24;
 const DEFAULT_MAX_TOTAL_LINES = 80;
 
+const markdownGraphemeSegmenter = new Intl.Segmenter(undefined, {
+  granularity: "grapheme"
+});
+
 /**
  * Computes terminal display column width for a single Unicode code point,
  * properly counting CJK / full-width characters as 2 columns so wrapping
@@ -59,7 +63,7 @@ export function unicodeCharWidth(char: string): number {
     (code >= 0xfe30 && code <= 0xfe6f) ||
     (code >= 0xff00 && code <= 0xff60) ||
     (code >= 0xffe0 && code <= 0xffe6) ||
-    (code >= 0x1f300 && code <= 0x1f9ff) ||
+    (code >= 0x1f300 && code <= 0x1faff) ||
     (code >= 0x20000 && code <= 0x3fffd)
   ) {
     return 2;
@@ -67,10 +71,24 @@ export function unicodeCharWidth(char: string): number {
   return 1;
 }
 
+export function graphemeDisplayWidth(segment: string): number {
+  if (segment.length === 0) return 0;
+  if (/^[\p{Control}\p{Mark}\p{Format}]+$/u.test(segment)) return 0;
+  if (segment.includes("\ufe0e")) return 1;
+  if (
+    /\p{Emoji_Presentation}/u.test(segment) ||
+    (/\p{Extended_Pictographic}/u.test(segment) && segment.includes("\ufe0f")) ||
+    /^[\u{1F1E6}-\u{1F1FF}]{2}$/u.test(segment)
+  ) {
+    return 2;
+  }
+  return unicodeCharWidth(segment);
+}
+
 export function stringDisplayWidth(value: string): number {
   let width = 0;
-  for (const ch of value) {
-    width += unicodeCharWidth(ch);
+  for (const { segment } of markdownGraphemeSegmenter.segment(value)) {
+    width += graphemeDisplayWidth(segment);
   }
   return width;
 }

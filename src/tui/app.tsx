@@ -69,6 +69,24 @@ import {
   type MarkdownLineVariant,
   type MarkdownSpan
 } from "./markdown.js";
+import {
+  type ComposerLayout,
+  type ComposerState,
+  deleteComposerGrapheme,
+  insertComposerText,
+  killComposerNextWord,
+  killComposerPreviousWord,
+  killComposerToLineEnd,
+  killComposerToLineStart,
+  layoutComposerLines,
+  moveComposerLeft,
+  moveComposerLineEnd,
+  moveComposerLineStart,
+  moveComposerRight,
+  moveComposerVertical,
+  moveComposerWordLeft,
+  moveComposerWordRight
+} from "./composer.js";
 import { getElementBounds, isPointInside } from "./workbench-chrome.js";
 import type { TuiFileController } from "../cli/file-controller.js";
 import type { TuiTerminalController } from "../cli/terminal-controller.js";
@@ -155,11 +173,6 @@ export interface RunTuiOptions {
   terminalController?: TuiTerminalController;
   initialPanels?: Partial<TuiWorkbenchPanelState>;
   pluginRegistry?: PluginRegistry;
-}
-
-interface ComposerState {
-  draft: string;
-  cursor: number;
 }
 
 interface SaveState {
@@ -465,6 +478,11 @@ export function ATeamApp({
   >(null);
   const [modelDraft, setModelDraft] = useState("");
   const [composer, setComposer] = useState<ComposerState>(EMPTY_COMPOSER);
+  const [composerBounds, setComposerBounds] = useState<{
+    x: number;
+    y: number;
+    width: number;
+  } | null>(null);
   const [scrollOffset, setScrollOffset] = useState(0);
   const composerRef = useRef(composer);
   const maxScrollOffsetRef = useRef(0);
@@ -529,7 +547,21 @@ export function ATeamApp({
   const workerBannerReserve = activeWorkerSession ? 2 : 0;
   const btwReserve = state.btwObserver ? 5 : 0;
   const queueReserve = state.queuedPrompts.length > 0 ? 2 : 0;
-  const composerReserve = 4;
+  const composerPrefixWidth = activeWorkerSession
+    ? activeWorkerSession.taskId.length + 4
+    : 2;
+  const composerWrapCols = Math.max(
+    4,
+    composerBounds?.width ??
+      Math.max(12, centralWidth - 4 - composerPrefixWidth)
+  );
+  const composerWrapColsRef = useRef(composerWrapCols);
+  composerWrapColsRef.current = composerWrapCols;
+  const composerLayout = useMemo(
+    () => layoutComposerLines(composer.draft, composer.cursor, composerWrapCols),
+    [composer.draft, composer.cursor, composerWrapCols]
+  );
+  const composerReserve = 3 + Math.max(1, composerLayout.lines.length);
   const transcriptViewportLines = Math.max(
     3,
     workbenchHeight -
@@ -611,45 +643,43 @@ export function ATeamApp({
     };
   }, [anyBackgroundActivity]);
 
-  // Synchronize the real terminal hardware cursor to the Chat composer caret so
-  // OS IME (Chinese/Japanese/Korean input methods) anchor their pre-edit popup
-  // directly inside the input box rather than at the bottom of the screen.
+  // Synchronize the real terminal hardware cursor to the Chat composer caret
+  // DURING RENDER (before Ink's useInsertionEffect pushes it into log-update),
+  // so every keystroke, deletion, and arrow move updates the hardware cursor &
+  // OS IME pre-edit anchor on the very same frame with zero lag.
   const chatComposerFocused =
     !viewportTooSmall &&
     activeTab === "chat" &&
     focusArea === "main" &&
     state.permissionModal === null;
 
-  useLayoutEffect(() => {
-    if (!chatComposerFocused) {
-      setCursorPosition(undefined);
-      return;
-    }
-    const bounds = getElementBounds(composerInputRef.current);
-    if (!bounds || bounds.width <= 0) {
-      setCursorPosition(undefined);
-      return;
-    }
-    const prefixBeforeCursor = composer.draft.slice(0, composer.cursor);
-    const { colOffset, rowOffset } = computeComposerCaretOffset(
-      prefixBeforeCursor,
-      Math.max(4, bounds.width)
-    );
+  if (chatComposerFocused && composerBounds && composerBounds.width > 0) {
     setCursorPosition({
-      x: bounds.x + Math.min(Math.max(0, bounds.width - 1), colOffset),
-      y: bounds.y + rowOffset
+      x:
+        composerBounds.x +
+        Math.min(
+          Math.max(0, composerBounds.width - 1),
+          composerLayout.caretCol
+        ),
+      y: composerBounds.y + composerLayout.caretRow
     });
-  }, [
-    chatComposerFocused,
-    columns,
-    composer.cursor,
-    composer.draft,
-    rows,
-    setCursorPosition,
-    state.btwObserver,
-    state.queuedPrompts.length,
-    state.activeTarget
-  ]);
+  } else {
+    setCursorPosition(undefined);
+  }
+
+  useLayoutEffect(() => {
+    if (!chatComposerFocused) return;
+    const bounds = getElementBounds(composerInputRef.current);
+    if (!bounds || bounds.width <= 0) return;
+    setComposerBounds((prev) =>
+      prev &&
+      prev.x === bounds.x &&
+      prev.y === bounds.y &&
+      prev.width === bounds.width
+        ? prev
+        : { x: bounds.x, y: bounds.y, width: bounds.width }
+    );
+  });
 
   useEffect(
     () => () => {
@@ -2172,7 +2202,7 @@ export function ATeamApp({
       }
       updateComposer((current) => {
         const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-        return insertText(current, normalized);
+        return insertComposerText(current, normalized);
       });
     },
     {
@@ -2518,45 +2548,42 @@ export function ATeamApp({
     if (activeTab !== "chat") return;
 
     if (key.ctrl && (input.toLowerCase() === "j" || input === "\n")) {
-      updateComposer((current) => insertText(current, "\n"));
+      updateComposer((current) => insertComposerText(current, "\n"));
       return;
     }
 
     if (key.ctrl) {
       const lower = input.toLowerCase();
       if (lower === "a") {
-        updateComposer(moveLineStart);
+        updateComposer(moveComposerLineStart);
         return;
       }
       if (lower === "e") {
-        updateComposer(moveLineEnd);
+        updateComposer(moveComposerLineEnd);
         return;
       }
       if (lower === "u") {
-        updateComposer(killToLineStart);
+        updateComposer(killComposerToLineStart);
         return;
       }
       if (lower === "k") {
-        updateComposer(killToLineEnd);
+        updateComposer(killComposerToLineEnd);
         return;
       }
       if (lower === "w") {
-        updateComposer(killPreviousWord);
+        updateComposer(killComposerPreviousWord);
         return;
       }
       if (lower === "h") {
-        updateComposer((current) => deleteText(current, true));
+        updateComposer((current) => deleteComposerGrapheme(current, true));
         return;
       }
       if (lower === "d") {
-        updateComposer((current) => deleteText(current, false));
+        updateComposer((current) => deleteComposerGrapheme(current, false));
         return;
       }
       if (lower === "f") {
-        updateComposer((current) => ({
-          ...current,
-          cursor: Math.min(current.draft.length, current.cursor + 1)
-        }));
+        updateComposer(moveComposerRight);
         return;
       }
       if (lower === "l") {
@@ -2564,11 +2591,11 @@ export function ATeamApp({
         return;
       }
       if (key.leftArrow) {
-        updateComposer(moveWordLeft);
+        updateComposer(moveComposerWordLeft);
         return;
       }
       if (key.rightArrow) {
-        updateComposer(moveWordRight);
+        updateComposer(moveComposerWordRight);
         return;
       }
     }
@@ -2584,19 +2611,19 @@ export function ATeamApp({
       }
       const lower = input.toLowerCase();
       if (lower === "b" || key.leftArrow) {
-        updateComposer(moveWordLeft);
+        updateComposer(moveComposerWordLeft);
         return;
       }
       if (lower === "f" || key.rightArrow) {
-        updateComposer(moveWordRight);
+        updateComposer(moveComposerWordRight);
         return;
       }
       if (key.backspace) {
-        updateComposer(killPreviousWord);
+        updateComposer(killComposerPreviousWord);
         return;
       }
       if (lower === "d") {
-        updateComposer(killNextWord);
+        updateComposer(killComposerNextWord);
         return;
       }
     }
@@ -2628,22 +2655,28 @@ export function ATeamApp({
     }
 
     if (key.backspace || key.delete) {
-      updateComposer((current) => deleteText(current, key.backspace));
+      updateComposer((current) => deleteComposerGrapheme(current, key.backspace));
       return;
     }
 
     if (key.leftArrow) {
-      updateComposer((current) => ({
-        ...current,
-        cursor: Math.max(0, current.cursor - 1)
-      }));
+      updateComposer(moveComposerLeft);
       return;
     }
     if (key.rightArrow) {
-      updateComposer((current) => ({
-        ...current,
-        cursor: Math.min(current.draft.length, current.cursor + 1)
-      }));
+      updateComposer(moveComposerRight);
+      return;
+    }
+    if (key.upArrow) {
+      updateComposer((current) =>
+        moveComposerVertical(current, composerWrapColsRef.current, -1)
+      );
+      return;
+    }
+    if (key.downArrow) {
+      updateComposer((current) =>
+        moveComposerVertical(current, composerWrapColsRef.current, 1)
+      );
       return;
     }
     if (key.home) {
@@ -2661,7 +2694,7 @@ export function ATeamApp({
     if (input.length > 0 && !key.ctrl && !key.meta) {
       const printable = input.replace(/[\u0000-\u001F\u007F]/g, "");
       if (printable.length > 0) {
-        updateComposer((current) => insertText(current, printable));
+        updateComposer((current) => insertComposerText(current, printable));
       }
     }
   });
@@ -2970,6 +3003,8 @@ export function ATeamApp({
               snapshot={management}
               cwd={displayCwd}
               composer={composer}
+              composerLayout={composerLayout}
+              showSoftwareCursor={process.stdout.isTTY !== true}
               visibleLines={visibleTranscriptLines}
               visibleStartIndex={visibleStartIndex}
               totalLines={transcriptLines.length}
@@ -3600,6 +3635,8 @@ function ChatPage({
   snapshot,
   cwd,
   composer,
+  composerLayout,
+  showSoftwareCursor,
   visibleLines,
   visibleStartIndex,
   totalLines,
@@ -3627,6 +3664,8 @@ function ChatPage({
   snapshot: TuiManagementSnapshot;
   cwd: string;
   composer: ComposerState;
+  composerLayout: ComposerLayout;
+  showSoftwareCursor: boolean;
   visibleLines: readonly TranscriptLine[];
   visibleStartIndex: number;
   totalLines: number;
@@ -3967,21 +4006,29 @@ function ChatPage({
           paddingX={1}
         >
           <Box>
-            <Text
-              bold
-              color={
-                activeWorkerSession
-                  ? palette.workerRole
-                  : state.busy
-                    ? palette.warning
-                    : palette.accent
-              }
+            <Box flexShrink={0}>
+              <Text
+                bold
+                color={
+                  activeWorkerSession
+                    ? palette.workerRole
+                    : state.busy
+                      ? palette.warning
+                      : palette.accent
+                }
+              >
+                {activeWorkerSession ? `@${activeWorkerSession.taskId} › ` : "› "}
+              </Text>
+            </Box>
+            <Box
+              ref={composerInputRef as React.Ref<never>}
+              flexDirection="column"
+              flexGrow={1}
             >
-              {activeWorkerSession ? `@${activeWorkerSession.taskId} › ` : "› "}
-            </Text>
-            <Box ref={composerInputRef as React.Ref<never>} flexGrow={1}>
               <ComposerView
                 composer={composer}
+                layout={composerLayout}
+                showSoftwareCursor={showSoftwareCursor}
                 placeholder={composerPlaceholder}
               />
             </Box>
@@ -5376,42 +5423,66 @@ function PermissionModal({
 
 function ComposerView({
   composer,
+  layout,
+  showSoftwareCursor,
   placeholder = "Describe a goal…"
 }: {
   composer: ComposerState;
+  layout: ComposerLayout;
+  showSoftwareCursor: boolean;
   placeholder?: string;
 }): React.JSX.Element {
   if (composer.draft.length === 0) {
+    if (!showSoftwareCursor) {
+      return (
+        <Text dimColor wrap="truncate-end">
+          {placeholder}
+        </Text>
+      );
+    }
     const firstChar = placeholder[0] ?? " ";
     const rest = placeholder.slice(1);
     return (
-      <Text>
+      <Text wrap="truncate-end">
         <Text inverse>{firstChar}</Text>
         <Text dimColor>{rest}</Text>
       </Text>
     );
   }
 
-  const before = composer.draft.slice(0, composer.cursor);
-  const currentChar = composer.draft[composer.cursor];
-  if (currentChar !== undefined && currentChar !== "\n") {
-    const after = composer.draft.slice(composer.cursor + 1);
-    return (
-      <Text wrap="wrap">
-        {before}
-        <Text inverse>{currentChar}</Text>
-        {after}
-      </Text>
-    );
-  }
-
-  const after = composer.draft.slice(composer.cursor);
   return (
-    <Text wrap="wrap">
-      {before}
-      <Text inverse> </Text>
-      {after}
-    </Text>
+    <Box flexDirection="column">
+      {layout.lines.map((line, rowIndex) => {
+        if (!showSoftwareCursor || rowIndex !== layout.caretRow) {
+          return (
+            <Text key={rowIndex} wrap="truncate-end">
+              {line.text.length > 0 ? line.text : " "}
+            </Text>
+          );
+        }
+        const before = line.text.slice(0, layout.caretIndexInLine);
+        if (layout.caretGrapheme.length > 0) {
+          const after = line.text.slice(
+            layout.caretIndexInLine + layout.caretGrapheme.length
+          );
+          return (
+            <Text key={rowIndex} wrap="truncate-end">
+              {before}
+              <Text inverse>{layout.caretGrapheme}</Text>
+              {after}
+            </Text>
+          );
+        }
+        const after = line.text.slice(layout.caretIndexInLine);
+        return (
+          <Text key={rowIndex} wrap="truncate-end">
+            {before}
+            <Text inverse> </Text>
+            {after}
+          </Text>
+        );
+      })}
+    </Box>
   );
 }
 
@@ -6105,24 +6176,15 @@ export function computeComposerCaretOffset(
   prefixBeforeCursor: string,
   maxCols: number
 ): { colOffset: number; rowOffset: number } {
-  const limit = Math.max(4, maxCols);
-  let rowOffset = 0;
-  let colOffset = 0;
-  for (const ch of prefixBeforeCursor) {
-    if (ch === "\n") {
-      rowOffset += 1;
-      colOffset = 0;
-      continue;
-    }
-    const width = stringDisplayWidth(ch);
-    if (colOffset + width >= limit) {
-      rowOffset += 1;
-      colOffset = colOffset + width === limit ? 0 : width;
-    } else {
-      colOffset += width;
-    }
-  }
-  return { colOffset, rowOffset };
+  const layout = layoutComposerLines(
+    prefixBeforeCursor,
+    prefixBeforeCursor.length,
+    maxCols
+  );
+  return {
+    colOffset: layout.caretCol,
+    rowOffset: layout.caretRow
+  };
 }
 
 function getVisibleLines(
@@ -6571,125 +6633,6 @@ function wrapIndex(index: number, length: number): number {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function insertText(current: ComposerState, text: string): ComposerState {
-  return {
-    draft:
-      current.draft.slice(0, current.cursor) +
-      text +
-      current.draft.slice(current.cursor),
-    cursor: current.cursor + text.length
-  };
-}
-
-function deleteText(current: ComposerState, backspace: boolean): ComposerState {
-  if (current.cursor === 0 && backspace) return current;
-  if (current.cursor === current.draft.length && !backspace) return current;
-  const from = backspace ? current.cursor - 1 : current.cursor;
-  const to = backspace ? current.cursor : current.cursor + 1;
-  return {
-    draft: current.draft.slice(0, from) + current.draft.slice(to),
-    cursor: backspace ? current.cursor - 1 : current.cursor
-  };
-}
-
-function moveLineStart(current: ComposerState): ComposerState {
-  if (current.cursor === 0) return current;
-  const prevNewline = current.draft.lastIndexOf("\n", current.cursor - 1);
-  return { ...current, cursor: prevNewline + 1 };
-}
-
-function moveLineEnd(current: ComposerState): ComposerState {
-  const nextNewline = current.draft.indexOf("\n", current.cursor);
-  return {
-    ...current,
-    cursor: nextNewline === -1 ? current.draft.length : nextNewline
-  };
-}
-
-function killToLineStart(current: ComposerState): ComposerState {
-  if (current.cursor === 0) return current;
-  const prevNewline = current.draft.lastIndexOf("\n", current.cursor - 1);
-  const lineStart = prevNewline + 1;
-  const cutFrom = current.cursor > lineStart ? lineStart : current.cursor - 1;
-  return {
-    draft: current.draft.slice(0, cutFrom) + current.draft.slice(current.cursor),
-    cursor: cutFrom
-  };
-}
-
-function killToLineEnd(current: ComposerState): ComposerState {
-  if (current.cursor >= current.draft.length) return current;
-  const nextNewline = current.draft.indexOf("\n", current.cursor);
-  const lineEnd = nextNewline === -1 ? current.draft.length : nextNewline;
-  const cutTo = current.cursor < lineEnd ? lineEnd : current.cursor + 1;
-  return {
-    draft: current.draft.slice(0, current.cursor) + current.draft.slice(cutTo),
-    cursor: current.cursor
-  };
-}
-
-function moveWordLeft(current: ComposerState): ComposerState {
-  let index = current.cursor;
-  while (index > 0 && /\s/.test(current.draft[index - 1] ?? "")) {
-    index -= 1;
-  }
-  while (index > 0 && !/\s/.test(current.draft[index - 1] ?? "")) {
-    index -= 1;
-  }
-  return { ...current, cursor: index };
-}
-
-function moveWordRight(current: ComposerState): ComposerState {
-  let index = current.cursor;
-  const len = current.draft.length;
-  while (index < len && /\s/.test(current.draft[index] ?? "")) {
-    index += 1;
-  }
-  while (index < len && !/\s/.test(current.draft[index] ?? "")) {
-    index += 1;
-  }
-  return { ...current, cursor: index };
-}
-
-function killPreviousWord(current: ComposerState): ComposerState {
-  if (current.cursor === 0) return current;
-  let index = current.cursor;
-  if (current.draft[index - 1] === "\n") {
-    index -= 1;
-  } else {
-    while (index > 0 && /[ \t]/.test(current.draft[index - 1] ?? "")) {
-      index -= 1;
-    }
-    while (index > 0 && !/\s/.test(current.draft[index - 1] ?? "")) {
-      index -= 1;
-    }
-  }
-  return {
-    draft: current.draft.slice(0, index) + current.draft.slice(current.cursor),
-    cursor: index
-  };
-}
-
-function killNextWord(current: ComposerState): ComposerState {
-  const len = current.draft.length;
-  if (current.cursor >= len) return current;
-  let index = current.cursor;
-  if (current.draft[index] === "\n") {
-    index += 1;
-  } else {
-    while (index < len && /[ \t]/.test(current.draft[index] ?? "")) {
-      index += 1;
-    }
-    while (index < len && !/\s/.test(current.draft[index] ?? "")) {
-      index += 1;
-    }
-  }
-  return {
-    draft: current.draft.slice(0, current.cursor) + current.draft.slice(index),
-    cursor: current.cursor
-  };
 }
 
 function oneLine(text: string): string {
