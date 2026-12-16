@@ -59,8 +59,9 @@ describe("ateam launcher", () => {
     expect(output).toContain("--cwd <path>");
     expect(output).toContain("--config <path>");
     expect(output).toContain("plugin");
+    expect(output).toContain("run");
     expect(output).not.toContain("ateam init");
-    for (const removed of ["run", "chat", "acp", "agent", "team", "runs", "task"]) {
+    for (const removed of ["chat", "acp", "agent", "team", "runs", "task"]) {
       expect(output).not.toMatch(new RegExp(`^  ${removed}\\b`, "m"));
     }
   });

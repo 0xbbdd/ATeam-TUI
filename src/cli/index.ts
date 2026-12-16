@@ -6,8 +6,10 @@ import { ateamHome } from "../config/home.js";
 import { runCli } from "./main.js";
 
 export * from "./events.js";
+export * from "./headless.js";
 export * from "./main.js";
 export * from "./permissions.js";
+export * from "./trace.js";
 
 if (isMainModule()) {
   runCli().catch((error: unknown) => {

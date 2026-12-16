@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
 import { checkHarness, mergeHarnesses } from "../adapters/index.js";
@@ -13,10 +13,12 @@ import {
   PluginHost,
   createBuiltinPlugins
 } from "../plugins/index.js";
+import type { WorkspaceMode } from "../protocol/team.js";
 import { createRuntime } from "../runtime.js";
 import { SqliteRunStore } from "../storage/store.js";
 import { createTuiStore, runTui } from "../tui/index.js";
 import { createFileController } from "./file-controller.js";
+import { runHeadlessGoal } from "./headless.js";
 import { createManagementController } from "./management.js";
 import {
   checkPluginUpdatesText,
@@ -145,6 +147,155 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         if (opts.apply) patch.autoApply = true;
         if (opts.notifyOnly) patch.autoApply = false;
         process.stdout.write(`${await setPluginAutoUpdateText(patch)}\n`);
+      }
+    );
+
+  program
+    .command("run")
+    .argument("[prompt]", "goal or task prompt to execute headlessly")
+    .description(
+      "run a single headless orchestration turn (benchmarks, CI, batch evaluation)"
+    )
+    .option("-p, --prompt <text>", "prompt text (overrides positional argument)")
+    .option("-f, --prompt-file <path>", "read prompt text from a UTF-8 file")
+    .option("--cwd <path>", "project working directory")
+    .option("--config <path>", "global config file")
+    .option(
+      "--permission <mode>",
+      "non-interactive permission policy: allow | safe | deny",
+      "allow"
+    )
+    .option(
+      "--workspace <mode>",
+      "forced workspace mode: shared | isolated | readonly",
+      "shared"
+    )
+    .option("--planner <harness>", "override planner harness id")
+    .option("--worker <harness>", "override worker harness id")
+    .option("--reviewer <harness>", "override reviewer harness id")
+    .option("--planner-model <model>", "override planner model")
+    .option("--worker-model <model>", "override worker model")
+    .option("--no-reviewer", "disable reviewer stage (useful for ablations)")
+    .option("--max-concurrency <n>", "override worker max concurrency")
+    .option("--max-retries <n>", "override task max retries")
+    .option("--timeout <seconds>", "hard run timeout in seconds", "1800")
+    .option("--trace <path>", "write incremental JSONL trajectory to file")
+    .option("--diff-out <path>", "write captured git diff patch to file")
+    .option("--include-diff", "embed git diff in --json output", false)
+    .option("--json", "print structured JSON result summary to stdout", false)
+    .option(
+      "--persist",
+      "use persistent ~/.ateam database and memory instead of ephemeral isolation",
+      false
+    )
+    .option(
+      "--plugins",
+      "load user plugins during headless run (disabled by default in ephemeral mode)",
+      false
+    )
+    .option("-v, --verbose", "stream concise progress updates to stderr", false)
+    .action(
+      async (
+        positionalPrompt: string | undefined,
+        opts: {
+          prompt?: string;
+          promptFile?: string;
+          cwd?: string;
+          config?: string;
+          permission: string;
+          workspace: string;
+          planner?: string;
+          worker?: string;
+          reviewer?: string | boolean;
+          plannerModel?: string;
+          workerModel?: string;
+          maxConcurrency?: string;
+          maxRetries?: string;
+          timeout: string;
+          trace?: string;
+          diffOut?: string;
+          includeDiff?: boolean;
+          json?: boolean;
+          persist?: boolean;
+          plugins?: boolean;
+          verbose?: boolean;
+        }
+      ) => {
+        const globalOpts = program.opts<{ cwd: string; config: string }>();
+        const cwd = resolve(opts.cwd ?? globalOpts.cwd ?? process.cwd());
+        const configPath = resolve(
+          opts.config ?? globalOpts.config ?? globalConfigPath()
+        );
+
+        const promptText = await resolveHeadlessPrompt(
+          opts.prompt ?? positionalPrompt,
+          opts.promptFile
+        );
+
+        const permissionMode = parseHeadlessPermission(opts.permission);
+        const workspaceMode = parseWorkspaceMode(opts.workspace);
+        const timeoutSeconds = parsePositiveInt(opts.timeout, "--timeout");
+        const maxConcurrency =
+          opts.maxConcurrency !== undefined
+            ? parsePositiveInt(opts.maxConcurrency, "--max-concurrency")
+            : undefined;
+        const maxRetries =
+          opts.maxRetries !== undefined
+            ? parseNonNegativeInt(opts.maxRetries, "--max-retries")
+            : undefined;
+        const disableReviewer = opts.reviewer === false;
+        const reviewerHarness =
+          typeof opts.reviewer === "string" ? opts.reviewer : undefined;
+
+        const controller = new AbortController();
+        const onSignal = (sig: NodeJS.Signals): void => {
+          controller.abort(new Error(`Interrupted by ${sig}`));
+        };
+        process.once("SIGINT", onSignal);
+        process.once("SIGTERM", onSignal);
+
+        try {
+          const result = await runHeadlessGoal({
+            prompt: promptText,
+            cwd,
+            configPath,
+            permissionMode,
+            workspaceMode,
+            ephemeral: opts.persist !== true,
+            loadPlugins: opts.plugins === true || opts.persist === true,
+            ...(opts.planner ? { plannerHarness: opts.planner } : {}),
+            ...(opts.worker ? { workerHarness: opts.worker } : {}),
+            ...(reviewerHarness ? { reviewerHarness } : {}),
+            ...(opts.plannerModel ? { plannerModel: opts.plannerModel } : {}),
+            ...(opts.workerModel ? { workerModel: opts.workerModel } : {}),
+            disableReviewer,
+            ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+            ...(maxRetries !== undefined ? { maxRetries } : {}),
+            timeoutSeconds,
+            ...(opts.trace ? { tracePath: opts.trace } : {}),
+            ...(opts.diffOut ? { diffOutPath: opts.diffOut } : {}),
+            captureDiff: Boolean(opts.diffOut || opts.includeDiff),
+            includeDiffInSummary: opts.includeDiff === true,
+            verbose: opts.verbose === true,
+            signal: controller.signal
+          });
+
+          if (opts.json) {
+            process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+          } else {
+            const output = result.summary.trim();
+            if (output.length > 0) {
+              process.stdout.write(`${output}\n`);
+            }
+            if (result.error && result.status !== "completed") {
+              process.stderr.write(`ateam run (${result.status}): ${result.error}\n`);
+            }
+          }
+          process.exitCode = result.exitCode;
+        } finally {
+          process.off("SIGINT", onSignal);
+          process.off("SIGTERM", onSignal);
+        }
       }
     );
 
@@ -399,4 +550,67 @@ export function plannerHealth(
       ? `${planner.name} is ready`
       : health.error ?? `${planner.name} is unavailable`
   };
+}
+
+async function resolveHeadlessPrompt(
+  inlinePrompt: string | undefined,
+  promptFile: string | undefined
+): Promise<string> {
+  if (promptFile !== undefined) {
+    const content = readFileSync(resolve(promptFile), "utf8").trim();
+    if (content.length === 0) {
+      throw new Error(`Prompt file is empty: ${promptFile}`);
+    }
+    return content;
+  }
+  if (inlinePrompt !== undefined && inlinePrompt.trim().length > 0) {
+    return inlinePrompt.trim();
+  }
+  if (!process.stdin.isTTY) {
+    const chunks: string[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    }
+    const stdinText = chunks.join("").trim();
+    if (stdinText.length > 0) {
+      return stdinText;
+    }
+  }
+  throw new Error(
+    "Missing prompt. Pass [prompt], --prompt <text>, --prompt-file <path>, or pipe via stdin."
+  );
+}
+
+function parseHeadlessPermission(value: string): "allow" | "safe" | "deny" {
+  if (value === "allow" || value === "safe" || value === "deny") {
+    return value;
+  }
+  throw new Error(
+    `Invalid --permission "${value}". Expected allow, safe, or deny.`
+  );
+}
+
+function parseWorkspaceMode(value: string): WorkspaceMode {
+  if (value === "shared" || value === "isolated" || value === "readonly") {
+    return value;
+  }
+  throw new Error(
+    `Invalid --workspace "${value}". Expected shared, isolated, or readonly.`
+  );
+}
+
+function parsePositiveInt(value: string, flag: string): number {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 1) {
+    throw new Error(`Invalid ${flag} "${value}". Expected a positive integer.`);
+  }
+  return num;
+}
+
+function parseNonNegativeInt(value: string, flag: string): number {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 0) {
+    throw new Error(`Invalid ${flag} "${value}". Expected a non-negative integer.`);
+  }
+  return num;
 }

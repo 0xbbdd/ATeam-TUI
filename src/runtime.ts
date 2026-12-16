@@ -9,7 +9,12 @@ import type {
   EventSink,
   OrchestratorEvent
 } from "./protocol/events.js";
-import type { AgentRole, TaskResult, TaskSpec } from "./protocol/team.js";
+import type {
+  AgentRole,
+  TaskResult,
+  TaskSpec,
+  WorkspaceMode
+} from "./protocol/team.js";
 import {
   HarnessPlanner,
   HarnessReviewer,
@@ -50,6 +55,12 @@ export interface RuntimeOptions {
   workspaceRoot?: string;
   pluginRegistry?: PluginRegistry;
   onHarnessStderr?: (harnessId: string, chunk: string) => void;
+  /** Override every task's workspace mode (e.g. "shared" for headless benchmark runs). */
+  forceWorkspaceMode?: WorkspaceMode;
+  /** Disable persistent memory injection/extraction for isolated benchmark runs. */
+  disableMemory?: boolean;
+  /** Skip constructing the reviewer agent even when configured (useful for ablations). */
+  disableReviewer?: boolean;
 }
 
 export interface ATeamRuntime {
@@ -140,9 +151,10 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     resolveHarness
   };
 
-  const reviewer = options.config.reviewer
-    ? new HarnessReviewer(agentOptions)
-    : undefined;
+  const reviewer =
+    !options.disableReviewer && options.config.reviewer
+      ? new HarnessReviewer(agentOptions)
+      : undefined;
   const baseExecutor = new HarnessTaskExecutor(agentOptions);
   const workspaceManagers = new Map<string, WorkspaceManager>();
   const getWorkspaceManager = (workspaceCwd: string): WorkspaceManager => {
@@ -163,7 +175,8 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   const workspaceExecutor = new WorkspaceTaskExecutor(
     baseExecutor,
     getWorkspaceManager,
-    options.config.orchestration.taskTimeoutSeconds
+    options.config.orchestration.taskTimeoutSeconds,
+    options.forceWorkspaceMode
   );
 
   const databasePath =
@@ -184,7 +197,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     events: options.events,
     store,
     sessions,
-    memories,
+    ...(options.disableMemory ? {} : { memories }),
     maxConcurrency: options.config.orchestration.maxConcurrency,
     maxRetries: options.config.orchestration.maxRetries
   };
@@ -245,15 +258,18 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
   readonly #inner: TaskExecutor;
   readonly #workspaces: WorkspaceManager | WorkspaceManagerProvider;
   readonly #defaultTimeoutSeconds: number;
+  readonly #forcedWorkspaceMode: WorkspaceMode | undefined;
 
   constructor(
     inner: TaskExecutor,
     workspaces: WorkspaceManager | WorkspaceManagerProvider,
-    defaultTimeoutSeconds = 1_800
+    defaultTimeoutSeconds = 1_800,
+    forcedWorkspaceMode?: WorkspaceMode
   ) {
     this.#inner = inner;
     this.#workspaces = workspaces;
     this.#defaultTimeoutSeconds = defaultTimeoutSeconds;
+    this.#forcedWorkspaceMode = forcedWorkspaceMode;
   }
 
   async executeTask(
@@ -288,7 +304,12 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
     let lease: Awaited<ReturnType<WorkspaceManager["acquire"]>> | undefined;
 
     try {
-      lease = await manager.acquire(task, { signal: controller.signal });
+      lease = await manager.acquire(task, {
+        signal: controller.signal,
+        ...(this.#forcedWorkspaceMode !== undefined
+          ? { mode: this.#forcedWorkspaceMode }
+          : {})
+      });
       leasePath = lease.path;
       const scopedContext: RunContext = {
         ...context,
