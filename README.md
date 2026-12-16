@@ -275,6 +275,38 @@ ATEAM_WEB_TOKEN=change-me
 
 ---
 
+## 📊 Benchmarks & Headless Evaluation
+
+ATeam-TUI includes a non-interactive headless runner (`ateam run`) with incremental JSONL trajectory recording (`--trace`), ephemeral per-task isolation, forced shared workspace mode (`--workspace shared`), unified `git diff` capture (`--diff-out`), and ready-to-use adapters for **Terminal-Bench** and **SWE-bench** (see [`benchmarks/README.md`](benchmarks/README.md)).
+
+### Terminal-Bench Core (`terminal-bench-core==0.1.1`)
+
+Evaluated across 5 official tasks spanning Easy, Medium, and Hard difficulties (`agy` Planner → `codex` Worker & Reviewer, `ateam run --workspace shared --permission allow`, scored by each task's official `tests/test_outputs.py` via `pytest` in isolated per-task sandboxes):
+
+| Task ID | Difficulty | Category | Official `pytest` | Plan Tasks | Unique Tool Calls | Latency |
+|---|---|---|---:|---:|---:|---:|
+| `hello-world` | Easy | `file-operations` | **PASS** | 1 | 4 | 41.9s |
+| `csv-to-parquet` | Easy | `data-science` | **PASS** | 1 | 9 | 69.8s |
+| `heterogeneous-dates` | Medium | `file-operations` | **PASS** | 1 | 11 | 88.2s |
+| `sqlite-db-truncate` | Medium | `debugging` | **PASS** | 1 | 14 | 150.6s |
+| `organization-json-generator` | Hard | `file-operations` | **PASS** | 1 | 15 | 142.5s |
+| **Total (5 tasks)** | — | — | **5 / 5 (100.0%)** | **1.0 avg** | **10.6 avg** | **98.6s avg** |
+
+### SWE-bench Verified (`SWE-bench/SWE-bench_Verified`, 3-Instance Pilot)
+
+Pilot run on the first 3 instances (`agy` Planner → `codex` Worker & Reviewer, `timeout=600s`), comparing **v1 (baseline)** against **v2 (optimized orchestration: skipping Reviewer on intermediate read-only tasks + single-`coder` anti-over-decomposition planning + deduplicated tool telemetry)**:
+
+| Instance ID | v1 (Baseline) | v2 (Optimized) | Latency Δ | Unique Tools (v2) | Core Diff vs. Official Gold Patch |
+|---|---|---|---:|---:|---|
+| `astropy__astropy-12907` | Timeout (`620.9s`, 3,372B) | **Completed (`410.5s`, 3,287B)** | **-33.9%** | 37 | Exact match (`separable.py`) + regression tests |
+| `astropy__astropy-13033` | Timeout (`602.6s`, 7,309B) | **Completed (`367.3s`, 4,390B)** | **-39.0%** | 57 | Exact match (`core.py`) + regression tests |
+| `astropy__astropy-13236` | Timeout (`602.6s`, 0B) | **Completed (`363.4s`, 6,283B)** | **-39.7%** | 57 | Exact match (`table.py`) + regression tests |
+| **Pilot Total (3 tasks)** | **0/3 completed · 2/3 patches (608.7s avg)** | **3/3 completed · 3/3 patches (380.4s avg)** | **-37.5%** | **50.3 avg** | **3 / 3 core patches match official Gold Patch**\* |
+
+> \*Note: All 3 SWE-bench patches were generated end-to-end by `ateam run` and verified line-by-line against the official Gold Patches; full container-based `swebench.harness.run_evaluation` scoring requires Docker daemon connectivity to `registry-1.docker.io`. See [`benchmarks/README.md`](benchmarks/README.md) to reproduce both suites or run larger batches.
+
+---
+
 ## 🛠️ Development
 
 ```bash

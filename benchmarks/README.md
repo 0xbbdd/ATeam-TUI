@@ -83,6 +83,15 @@ python3 benchmarks/terminal_bench/ateam_agent.py \
   --dry-run
 ```
 
+Run a multi-task `terminal-bench-core==0.1.1` local sandbox batch with official `tests/test_outputs.py` `pytest` verification:
+
+```bash
+python3 benchmarks/terminal_bench/run_local_tb.py \
+  --output-dir ~/.cache/ateam-tb/runs/tb-core-5 \
+  --timeout 360 \
+  --verbose
+```
+
 ---
 
 ## 4. SWE-bench (Verified / Lite) Integration
@@ -98,7 +107,7 @@ python3 benchmarks/swe_bench/run_swebench.py \
 
 # Run 20 instances from SWE-bench Verified (resumable, writes predictions.jsonl + JSONL traces)
 python3 benchmarks/swe_bench/run_swebench.py \
-  --dataset princeton-nlp/SWE-bench_Verified \
+  --dataset SWE-bench/SWE-bench_Verified \
   --output-dir ./eval-runs/verified-20 \
   --limit 20 \
   --planner codex \
@@ -108,7 +117,7 @@ python3 benchmarks/swe_bench/run_swebench.py \
 
 # Score predictions with official SWE-bench harness
 python -m swebench.harness.run_evaluation \
-  --dataset_name princeton-nlp/SWE-bench_Verified \
+  --dataset_name SWE-bench/SWE-bench_Verified \
   --predictions_path ./eval-runs/verified-20/predictions.jsonl \
   --max_workers 4 \
   --run_id verified-20
@@ -120,6 +129,6 @@ Compare full Planner + Workers + Reviewer against Planner + Workers only (`--no-
 
 ```bash
 python3 benchmarks/swe_bench/run_swebench.py \
-  --dataset princeton-nlp/SWE-bench_Verified --limit 20 \
+  --dataset SWE-bench/SWE-bench_Verified --limit 20 \
   --output-dir ./eval-runs/no-reviewer --no-reviewer --model-name ateam-no-reviewer
 ```
