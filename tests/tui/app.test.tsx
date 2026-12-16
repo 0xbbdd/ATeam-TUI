@@ -2056,4 +2056,77 @@ describe("ATeam TUI management workbench", () => {
     });
   });
 
+  it("displays live context token usage and supports manual /compact command", async () => {
+    const baseSnapshot = managementSnapshot({
+      sessions: [
+        {
+          id: "sess-compact",
+          title: "Refactor auth",
+          cwd: "/work/ateam",
+          status: "completed",
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:10:00.000Z",
+          messageCount: 6,
+          compactedUpToSeq: 0
+        }
+      ]
+    });
+    const { controller } = createManagementController(baseSnapshot);
+    const compactSession = vi.fn(async (input: { sessionId: string; focus?: string }) => ({
+      sessionId: input.sessionId,
+      strategy: "llm" as const,
+      compactedCount: 4,
+      retainedCount: 2,
+      tokensBefore: 1_800,
+      tokensAfter: 420,
+      savedTokens: 1_380,
+      summary: `### Goal & Context\n- Focused summary (${input.focus ?? "general"})`,
+      snapshot: {
+        ...baseSnapshot,
+        sessions: [
+          {
+            ...baseSnapshot.sessions![0]!,
+            summary: `### Goal & Context\n- Focused summary (${input.focus ?? "general"})`,
+            compactedUpToSeq: 4
+          }
+        ]
+      }
+    }));
+    controller.compactSession = compactSession;
+
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    store.setSession("sess-compact", "Refactor auth");
+    store.beginUserTurn("Inspect src/auth/jwt.ts and explain the verification flow");
+    store.completeRun("JWT verification checks issuer, expiry, and HS256 signature.", "completed");
+
+    const app = render(
+      <ATeamApp
+        store={store}
+        managementController={controller}
+        viewport={{ columns: 110, rows: 26 }}
+        runGoal={async () => ({ status: "completed", summary: "" })}
+      />
+    );
+
+    // Live token usage meter is visible in the Chat footer.
+    await waitFor(() => {
+      expect(frame(app)).toMatch(/ctx \d+(?:\.\dk)?\/12\.0k \(\d+%\)/);
+    });
+
+    // Run manual /compact with a focus hint.
+    app.stdin.write("/compact auth flow");
+    app.stdin.write("\r");
+
+    await waitFor(() => {
+      expect(compactSession).toHaveBeenCalledWith({
+        sessionId: "sess-compact",
+        focus: "auth flow"
+      });
+      const output = frame(app);
+      expect(output).toContain("Compacted 4 messages via LLM semantic summary");
+      expect(output).toContain("1.8k → 420 tokens");
+      expect(output).toContain("Focused summary (auth flow)");
+    });
+  });
+
 });

@@ -42,7 +42,26 @@ export interface TuiSessionSummary {
   updatedAt: string;
   createdAt: string;
   summary?: string;
+  compactedUpToSeq?: number;
   messageCount: number;
+}
+
+export interface TuiCompactSessionInput {
+  sessionId: string;
+  focus?: string;
+  keepRecent?: number;
+}
+
+export interface TuiCompactSessionResult {
+  sessionId: string;
+  strategy: "llm" | "fallback" | "noop";
+  compactedCount: number;
+  retainedCount: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  savedTokens: number;
+  summary: string;
+  snapshot: TuiManagementSnapshot;
 }
 
 export interface TuiSessionMessage {
@@ -168,6 +187,9 @@ export interface TuiManagementController {
   createSession?(cwd: string, title?: string): Promise<TuiSessionSummary>;
   loadSession?(sessionId: string): Promise<TuiSessionDetail | null>;
   deleteSession?(sessionId: string): Promise<TuiManagementSnapshot>;
+  compactSession?(
+    input: TuiCompactSessionInput
+  ): Promise<TuiCompactSessionResult>;
   addMemory?(input: TuiMemoryInput): Promise<TuiManagementSnapshot>;
   deleteMemory?(id: string): Promise<TuiManagementSnapshot>;
 }

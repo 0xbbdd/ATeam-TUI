@@ -193,7 +193,23 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       const management = createManagementController({
         configPath,
         databasePath: globalDatabasePath(),
-        pluginHost
+        pluginHost,
+        summarizeContext: async (input) => {
+          const config = readGlobalConfig(configPath);
+          const runtime = createRuntime({
+            cwd: input.cwd,
+            config,
+            events: { emit: () => undefined },
+            databasePath: globalDatabasePath(),
+            workspaceRoot: join(ateamHome(), "workspaces"),
+            pluginRegistry
+          });
+          try {
+            return await runtime.summarizeContext(input);
+          } finally {
+            await runtime.close();
+          }
+        }
       });
       const fileController = createFileController(cwd);
       const terminalController = new TuiTerminalController({ cwd });

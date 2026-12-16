@@ -12,7 +12,12 @@ import type {
   TaskExecutor
 } from "../../src/orchestrator/contracts.js";
 import { PLUGIN_API_VERSION, PluginRegistry } from "../../src/plugins/index.js";
-import { SessionManager } from "../../src/session/manager.js";
+import {
+  SessionManager,
+  compressHistoricalContent,
+  estimateTokens,
+  formatSessionContextForPrompt
+} from "../../src/session/index.js";
 import { SqliteRunStore } from "../../src/storage/store.js";
 
 const tempDirs: string[] = [];
@@ -316,5 +321,168 @@ describe("SessionManager and MemoryManager", () => {
     )).toBe(true);
 
     await registry.dispose();
+  });
+
+  it("estimates tokens accurately and compresses long code blocks, diffs, and tool payloads", () => {
+    const enTokens = estimateTokens("Implement authentication middleware with JWT verification");
+    const zhTokens = estimateTokens("实现基于 SQLite 的会话上下文语义压缩与记忆召回功能");
+    expect(enTokens).toBeGreaterThanOrEqual(8);
+    expect(enTokens).toBeLessThanOrEqual(24);
+    expect(zhTokens).toBeGreaterThanOrEqual(14);
+    expect(zhTokens).toBeLessThanOrEqual(36);
+
+    // Long fenced TypeScript block is compressed with head, tail, and omission count.
+    const bigCode = [
+      "Here is the file:",
+      "```ts",
+      ...Array.from({ length: 30 }, (_, i) => `export const line${i + 1} = ${i + 1};`),
+      "```"
+    ].join("\n");
+    const compressedCode = compressHistoricalContent(bigCode);
+    expect(compressedCode).toContain("```ts");
+    expect(compressedCode).toContain("export const line1 = 1;");
+    expect(compressedCode).toContain("export const line30 = 30;");
+    expect(compressedCode).toContain("omitted from ts block");
+    expect(estimateTokens(compressedCode)).toBeLessThan(estimateTokens(bigCode));
+
+    // Verbose XML tool output & large JSON payloads are compressed cleanly.
+    const bigToolPayload = `<tool_result>${Array.from({ length: 30 }, (_, i) => `row-${i}: ${"x".repeat(40)}`).join("\n")}</tool_result>`;
+    const compressedTool = compressHistoricalContent(bigToolPayload);
+    expect(compressedTool).toContain("tool output compressed");
+    expect(compressedTool.length).toBeLessThan(bigToolPayload.length / 2);
+
+    const bigJson = JSON.stringify(
+      Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`key_${i}`, "value_".repeat(10)]))
+    );
+    const compressedJson = compressHistoricalContent(bigJson);
+    expect(compressedJson).toContain("JSON object (40 keys:");
+    expect(compressedJson).toContain("tokens omitted");
+
+    // Raw git diff is collapsed to changed file headers + summary.
+    const bigDiff = [
+      "diff --git a/src/auth.ts b/src/auth.ts",
+      ...Array.from({ length: 40 }, (_, i) => `+const authLine${i} = true;`)
+    ].join("\n");
+    const compressedDiff = compressHistoricalContent(bigDiff);
+    expect(compressedDiff).toContain("diff --git a/src/auth.ts b/src/auth.ts");
+    expect(compressedDiff).toContain("git diff compressed");
+  });
+
+  it("runs LLM semantic compaction with watermark tracking, focus hint, and graceful fallback", async () => {
+    const dir = makeDir();
+    const store = makeStore(dir);
+    const summarizer = vi.fn(async (input) => {
+      expect(input.messages.length).toBeGreaterThan(0);
+      return [
+        "### Goal & Context",
+        `- Semantic summary (${input.focus ?? "auto"}) covering ${input.messages.length} turns`,
+        "### Key Files & Artifacts",
+        "- src/auth/jwt.ts"
+      ].join("\n");
+    });
+
+    const sessions = new SessionManager(store, {
+      recentMessageWindow: 3,
+      compactionThreshold: 6,
+      contextBudgetTokens: 2_000,
+      compactionTriggerTokens: 800,
+      summarizer
+    });
+    const session = sessions.createSession(dir, "Auth work");
+    for (let i = 1; i <= 8; i += 1) {
+      sessions.appendMessage({
+        sessionId: session.id,
+        kind: i % 2 === 1 ? "user" : "planner",
+        content: `Turn ${i}: discuss src/auth/jwt.ts ${"detail ".repeat(40)}`
+      });
+    }
+
+    // Auto-compaction via prepareContext uses LLM summarizer and persists watermark.
+    const prepared = await sessions.prepareContext(session.id);
+    expect(summarizer).toHaveBeenCalledTimes(1);
+    expect(prepared?.summary).toContain("Semantic summary (auto)");
+    expect(prepared?.session.compactedUpToSeq).toBe(5);
+    expect(prepared?.recentMessages).toHaveLength(3);
+    expect(prepared?.recentMessages[0]?.seq).toBe(6);
+    expect(prepared?.usage.compactedMessages).toBe(5);
+
+    // Calling prepareContext again immediately does NOT re-invoke the LLM.
+    await sessions.prepareContext(session.id);
+    expect(summarizer).toHaveBeenCalledTimes(1);
+
+    // Manual force compaction with focus hint compacts remaining turns and reduces tokens.
+    const manual = await sessions.compactSession(session.id, {
+      force: true,
+      keepRecent: 1,
+      focus: "JWT verification"
+    });
+    expect(summarizer).toHaveBeenCalledTimes(2);
+    expect(manual.strategy).toBe("llm");
+    expect(manual.summary).toContain("JWT verification");
+    expect(manual.compactedCount).toBe(2);
+    expect(manual.retainedCount).toBe(1);
+    expect(manual.tokensAfter).toBeLessThan(manual.tokensBefore);
+    expect(manual.savedTokens).toBeGreaterThan(0);
+
+    // Fallback path when LLM summarizer throws still succeeds with structured summary.
+    sessions.appendMessage({
+      sessionId: session.id,
+      kind: "user",
+      content: "Check src/session/manager.ts compaction"
+    });
+    sessions.appendMessage({
+      sessionId: session.id,
+      kind: "planner",
+      content: "Updated src/session/manager.ts cleanly"
+    });
+    const fallbackResult = await sessions.compactSession(session.id, {
+      force: true,
+      keepRecent: 1,
+      summarizer: async () => {
+        throw new Error("LLM offline");
+      }
+    });
+    expect(fallbackResult.strategy).toBe("fallback");
+    expect(fallbackResult.summary).toContain("### Key Files & Artifacts");
+    expect(fallbackResult.summary).toContain("src/session/manager.ts");
+
+    // Prompt formatter compresses verbose blocks in historical recentMessages.
+    const formatted = formatSessionContextForPrompt({
+      conversationSummary: fallbackResult.summary,
+      recentMessages: [
+        {
+          id: "m1",
+          sessionId: session.id,
+          runId: null,
+          seq: 1,
+          kind: "planner",
+          taskId: null,
+          content: `\`\`\`ts\n${Array.from({ length: 25 }, (_, i) => `const v${i} = ${i};`).join("\n")}\n\`\`\``,
+          createdAt: new Date().toISOString()
+        },
+        {
+          id: "m2",
+          sessionId: session.id,
+          runId: null,
+          seq: 2,
+          kind: "user",
+          taskId: null,
+          content: "Latest question",
+          createdAt: new Date().toISOString()
+        },
+        {
+          id: "m3",
+          sessionId: session.id,
+          runId: null,
+          seq: 3,
+          kind: "planner",
+          taskId: null,
+          content: "Latest reply",
+          createdAt: new Date().toISOString()
+        }
+      ]
+    });
+    expect(formatted).toContain("Earlier session summary:");
+    expect(formatted).toContain("omitted from ts block");
   });
 });

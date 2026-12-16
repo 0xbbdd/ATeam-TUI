@@ -8,6 +8,10 @@ import {
   formatMemoriesForPrompt
 } from "../memory/manager.js";
 import { extractJsonValues, parseWithSchema } from "../protocol/parse.js";
+import {
+  buildCompactionPrompt,
+  type ContextSummarizerInput
+} from "../session/compaction.js";
 import { formatSessionContextForPrompt } from "../session/manager.js";
 import type {
   PlanMode,
@@ -359,6 +363,14 @@ export class HarnessPlanner implements Planner {
         }
       }
     );
+    return unwrapFinalAnswerText(text);
+  }
+
+  async summarizeContext(input: ContextSummarizerInput): Promise<string> {
+    const binding = this.#options.bindings.planner;
+    const prompt = buildCompactionPrompt(input);
+    const signal = input.signal ?? new AbortController().signal;
+    const text = await this.#run(binding, input.cwd, prompt, signal);
     return unwrapFinalAnswerText(text);
   }
 

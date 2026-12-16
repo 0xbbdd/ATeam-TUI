@@ -64,6 +64,8 @@ export interface TuiState {
   runId: string | null;
   sessionId: string | null;
   sessionTitle: string | null;
+  contextSummary: string | null;
+  compactedMessages: number;
   tasks: TuiTask[];
   workers: TuiWorker[];
   busy: boolean;
@@ -88,6 +90,8 @@ export interface LoadTuiSessionInput {
   id: string;
   title: string;
   cwd?: string;
+  summary?: string | null;
+  compactedUpToSeq?: number;
   messages: ReadonlyArray<{
     id: string;
     kind: TranscriptKind;
@@ -115,6 +119,7 @@ export interface TuiStore {
   cancelActiveRun(reason?: string): void;
   resetConversation(): void;
   setSession(sessionId: string | null, title?: string | null): void;
+  setContextCompaction(summary: string | null, compactedMessages: number): void;
   loadSession(session: LoadTuiSessionInput): void;
   addSystemMessage(text: string): void;
   requestPermission(
@@ -177,6 +182,8 @@ export class InkTuiStore implements TuiStore {
       runId: null,
       sessionId: null,
       sessionTitle: null,
+      contextSummary: null,
+      compactedMessages: 0,
       tasks: [],
       workers: [],
       busy: false,
@@ -262,6 +269,8 @@ export class InkTuiStore implements TuiStore {
       runId: null,
       sessionId: null,
       sessionTitle: null,
+      contextSummary: null,
+      compactedMessages: 0,
       tasks: [],
       workers: [],
       busy: false,
@@ -278,6 +287,18 @@ export class InkTuiStore implements TuiStore {
       sessionId,
       sessionTitle:
         title !== undefined ? title : sessionId === null ? null : this.#state.sessionTitle
+    };
+    this.#notify();
+  }
+
+  setContextCompaction(
+    summary: string | null,
+    compactedMessages: number
+  ): void {
+    this.#state = {
+      ...this.#state,
+      contextSummary: summary,
+      compactedMessages: Math.max(0, Math.floor(compactedMessages))
     };
     this.#notify();
   }
@@ -307,6 +328,8 @@ export class InkTuiStore implements TuiStore {
       runId: session.latestRun?.id ?? null,
       sessionId: session.id,
       sessionTitle: session.title,
+      contextSummary: session.summary ?? null,
+      compactedMessages: session.compactedUpToSeq ?? 0,
       tasks: [],
       workers: [],
       busy: false,

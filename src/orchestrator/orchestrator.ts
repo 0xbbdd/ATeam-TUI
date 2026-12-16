@@ -146,7 +146,13 @@ export class Orchestrator {
     if (this.#sessions && requestedSessionId) {
       const session = this.#sessions.ensureSession(requestedSessionId, cwd, goal);
       activeSessionId = session.id;
-      const snapshot = this.#sessions.buildContext(session.id);
+      const summarizer = this.#planner.summarizeContext
+        ? this.#planner.summarizeContext.bind(this.#planner)
+        : undefined;
+      const snapshot = await this.#sessions.prepareContext(session.id, {
+        signal,
+        ...(summarizer ? { summarizer } : {})
+      });
       if (snapshot?.summary) conversationSummary = snapshot.summary;
       if (snapshot && snapshot.recentMessages.length > 0) {
         recentMessages = snapshot.recentMessages;

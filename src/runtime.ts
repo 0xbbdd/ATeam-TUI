@@ -30,7 +30,10 @@ import {
   type ToolExecutionContext
 } from "./plugins/index.js";
 import { MemoryManager } from "./memory/manager.js";
-import { SessionManager } from "./session/manager.js";
+import {
+  SessionManager,
+  type ContextSummarizerInput
+} from "./session/index.js";
 import { SqliteRunStore } from "./storage/store.js";
 import { WorkspaceManager } from "./workspace/manager.js";
 
@@ -58,6 +61,7 @@ export interface ATeamRuntime {
     args: unknown,
     context?: ToolExecutionContext
   ): Promise<unknown>;
+  summarizeContext(input: ContextSummarizerInput): Promise<string>;
   close(): Promise<void>;
 }
 
@@ -154,14 +158,17 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   const databasePath =
     options.databasePath ?? join(cwd, ".ateam", "state.sqlite");
   const store = new SqliteRunStore(databasePath);
-  const sessions = new SessionManager(store);
+  const planner = new HarnessPlanner(agentOptions);
+  const sessions = new SessionManager(store, {
+    summarizer: (input) => planner.summarizeContext(input)
+  });
   const memories = new MemoryManager(
     store,
     options.pluginRegistry ? { pluginRegistry: options.pluginRegistry } : {}
   );
 
   const orchestratorOptions: ConstructorParameters<typeof Orchestrator>[0] = {
-    planner: new HarnessPlanner(agentOptions),
+    planner,
     executor: workspaceExecutor,
     events: options.events,
     store,
@@ -197,6 +204,9 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
         throw new Error(`Unknown plugin tool: ${name}`);
       }
       return tool.execute(args, context);
+    },
+    async summarizeContext(input: ContextSummarizerInput): Promise<string> {
+      return planner.summarizeContext(input);
     },
     async close() {
       await Promise.all(

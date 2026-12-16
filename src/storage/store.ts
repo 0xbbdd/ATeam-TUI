@@ -38,6 +38,7 @@ export interface StoredSession {
   title: string;
   cwd: string;
   summary: string | null;
+  compactedUpToSeq: number;
   createdAt: string;
   updatedAt: string;
   archivedAt: string | null;
@@ -231,6 +232,7 @@ export class SqliteRunStore implements RunStore {
         title TEXT NOT NULL,
         cwd TEXT NOT NULL,
         summary TEXT,
+        compacted_up_to_seq INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         archived_at TEXT
@@ -340,10 +342,18 @@ export class SqliteRunStore implements RunStore {
         "ALTER TABLE runs ADD COLUMN session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL"
       );
     }
+    const sessionColumns = this.#db
+      .prepare("PRAGMA table_info(sessions)")
+      .all() as Array<{ name?: unknown }>;
+    if (!sessionColumns.some((column) => column.name === "compacted_up_to_seq")) {
+      this.#db.exec(
+        "ALTER TABLE sessions ADD COLUMN compacted_up_to_seq INTEGER NOT NULL DEFAULT 0"
+      );
+    }
     this.#db.exec(
       "CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at ASC)"
     );
-    this.#db.exec("PRAGMA user_version = 2");
+    this.#db.exec("PRAGMA user_version = 3");
   }
 
   #transaction<T>(operation: () => T): T {
@@ -706,7 +716,12 @@ export class SqliteRunStore implements RunStore {
 
   updateSession(
     sessionId: string,
-    patch: { title?: string; summary?: string | null; archivedAt?: string | null }
+    patch: {
+      title?: string;
+      summary?: string | null;
+      compactedUpToSeq?: number;
+      archivedAt?: string | null;
+    }
   ): StoredSession {
     this.#assertOpen();
     const existing = this.getSession(sessionId);
@@ -720,15 +735,26 @@ export class SqliteRunStore implements RunStore {
         : existing.title;
     const nextSummary =
       patch.summary !== undefined ? patch.summary : existing.summary;
+    const nextCompactedSeq =
+      patch.compactedUpToSeq !== undefined
+        ? Math.max(0, Math.floor(patch.compactedUpToSeq))
+        : existing.compactedUpToSeq;
     const nextArchived =
       patch.archivedAt !== undefined ? patch.archivedAt : existing.archivedAt;
     this.#db
       .prepare(
         `UPDATE sessions
-         SET title = ?, summary = ?, archived_at = ?, updated_at = ?
+         SET title = ?, summary = ?, compacted_up_to_seq = ?, archived_at = ?, updated_at = ?
          WHERE id = ?`
       )
-      .run(nextTitle, nextSummary, nextArchived, timestamp, sessionId);
+      .run(
+        nextTitle,
+        nextSummary,
+        nextCompactedSeq,
+        nextArchived,
+        timestamp,
+        sessionId
+      );
     return this.getSession(sessionId)!;
   }
 
@@ -1105,6 +1131,7 @@ export class SqliteRunStore implements RunStore {
       title: String(row.title),
       cwd: String(row.cwd),
       summary: row.summary == null ? null : String(row.summary),
+      compactedUpToSeq: Number(row.compacted_up_to_seq ?? 0),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       archivedAt: row.archived_at == null ? null : String(row.archived_at)

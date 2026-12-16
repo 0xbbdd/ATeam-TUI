@@ -59,6 +59,14 @@ import type {
   PluginRegistry,
   TuiWebBridge
 } from "../plugins/index.js";
+import {
+  DEFAULT_CONTEXT_BUDGET_TOKENS,
+  buildFallbackSemanticSummary,
+  compressHistoricalContent,
+  estimateMessageTokens,
+  estimateTokens,
+  formatTokenCount
+} from "../session/index.js";
 
 export interface TuiRunResult {
   status: "completed" | "failed" | "cancelled";
@@ -833,6 +841,12 @@ export function ATeamApp({
               id: detail.session.id,
               title: detail.session.title,
               cwd: detail.session.cwd,
+              ...(detail.session.summary !== undefined
+                ? { summary: detail.session.summary }
+                : {}),
+              ...(detail.session.compactedUpToSeq !== undefined
+                ? { compactedUpToSeq: detail.session.compactedUpToSeq }
+                : {}),
               messages: detail.messages,
               ...(detail.latestRun
                 ? {
@@ -2175,6 +2189,64 @@ export function ATeamApp({
     );
   }
 
+  const contextUsage = useMemo(() => {
+    const activeSessionMeta = state.sessionId
+      ? management.sessions?.find((item) => item.id === state.sessionId)
+      : undefined;
+    const summaryText = state.contextSummary ?? activeSessionMeta?.summary ?? null;
+    const compactedCount = Math.max(
+      state.compactedMessages,
+      activeSessionMeta?.compactedUpToSeq ?? 0
+    );
+    const conversational = state.transcript.filter(
+      (entry) =>
+        entry.kind === "user" ||
+        entry.kind === "planner" ||
+        entry.kind === "error"
+    );
+    const uncompacted =
+      compactedCount > 0
+        ? conversational.slice(Math.min(compactedCount, conversational.length))
+        : conversational;
+    const summaryTokens = summaryText ? estimateTokens(summaryText) : 0;
+    const recentTokens = uncompacted.reduce((sum, entry, index) => {
+      const isRecent = index >= uncompacted.length - 2;
+      const prepared = compressHistoricalContent(entry.text, {
+        maxCodeLines: isRecent ? 20 : 8,
+        maxCodeChars: isRecent ? 1_200 : 420,
+        maxToolChars: isRecent ? 900 : 360,
+        ...(isRecent ? {} : { maxTokens: 240 })
+      });
+      return (
+        sum +
+        estimateMessageTokens({
+          kind: entry.kind,
+          content: prepared,
+          ...(entry.taskId ? { taskId: entry.taskId } : {})
+        })
+      );
+    }, 0);
+    const totalTokens = summaryTokens + recentTokens;
+    const budgetTokens = DEFAULT_CONTEXT_BUDGET_TOKENS;
+    const utilizationPct = Math.min(
+      100,
+      Math.round((totalTokens / Math.max(1, budgetTokens)) * 100)
+    );
+    return {
+      summaryTokens,
+      recentTokens,
+      totalTokens,
+      budgetTokens,
+      utilizationPct
+    };
+  }, [
+    management.sessions,
+    state.compactedMessages,
+    state.contextSummary,
+    state.sessionId,
+    state.transcript
+  ]);
+
   const statusColor = runStatusColor(state.runStatus);
   const activeActor = describeActiveActor(state);
   const spinnerIcon = SPINNER_FRAMES[spinnerFrame % SPINNER_FRAMES.length] ?? "⠋";
@@ -2487,6 +2559,7 @@ export function ATeamApp({
         spinnerIcon={spinnerIcon}
         elapsedLabel={elapsedLabel}
         copyNotice={copyNotice}
+        contextUsage={contextUsage}
         palette={palette}
         registerClick={registerClick}
         onQuit={quit}
@@ -3744,6 +3817,7 @@ function Footer({
   spinnerIcon,
   elapsedLabel,
   copyNotice,
+  contextUsage,
   palette,
   registerClick,
   onQuit
@@ -3758,6 +3832,11 @@ function Footer({
   spinnerIcon: string;
   elapsedLabel: string;
   copyNotice: string | null;
+  contextUsage: {
+    totalTokens: number;
+    budgetTokens: number;
+    utilizationPct: number;
+  };
   palette: TuiThemePalette;
   registerClick: RegisterClick;
   onQuit: () => void;
@@ -3812,6 +3891,17 @@ function Footer({
         {footerText}
       </Text>
       <Box flexShrink={0}>
+        {activeTab === "chat" && contextUsage.totalTokens > 0 ? (
+          <Text
+            {...(contextUsage.utilizationPct >= 70
+              ? { color: palette.warning, bold: true }
+              : { dimColor: true })}
+          >
+            {contextUsage.utilizationPct >= 70 ? "⚠ " : ""}
+            ctx {formatTokenCount(contextUsage.totalTokens)}/
+            {formatTokenCount(contextUsage.budgetTokens)} ({contextUsage.utilizationPct}%) ·{" "}
+          </Text>
+        ) : null}
         <Text dimColor>
           {columns > 0 ? `${columns} cols · ` : ""}
           {activeTab === "chat" ? `${openCount} docks · ` : ""}
@@ -4458,6 +4548,133 @@ async function executeSlashCommand(
       store.resetConversation();
       store.addSystemMessage("Started a new conversation.");
       return;
+    case "/compact": {
+      if (state.busy) {
+        store.addSystemMessage(
+          "Cannot compact context while a run is active. Wait for it to finish or press Ctrl+C."
+        );
+        return;
+      }
+      const focus = args.join(" ").trim() || undefined;
+      if (managementController?.compactSession && state.sessionId) {
+        store.addSystemMessage(
+          focus
+            ? `Compacting session context (focus: ${focus})…`
+            : "Compacting session context…"
+        );
+        try {
+          const result = await managementController.compactSession({
+            sessionId: state.sessionId,
+            ...(focus ? { focus } : {})
+          });
+          onManagementUpdate?.(result.snapshot);
+          const updatedMeta = result.snapshot.sessions?.find(
+            (item) => item.id === result.sessionId
+          );
+          store.setContextCompaction(
+            result.summary || null,
+            updatedMeta?.compactedUpToSeq ??
+              state.compactedMessages + result.compactedCount
+          );
+          if (result.strategy === "noop") {
+            store.addSystemMessage(
+              `Context is already compact (~${formatTokenCount(result.tokensAfter)} tokens).`
+            );
+            return;
+          }
+          const savedPct =
+            result.tokensBefore > 0
+              ? Math.round((result.savedTokens / result.tokensBefore) * 100)
+              : 0;
+          const modeLabel =
+            result.strategy === "llm" ? "LLM semantic summary" : "structured summary";
+          const preview = result.summary
+            .split("\n")
+            .slice(0, 6)
+            .join("\n");
+          store.addSystemMessage(
+            [
+              `Compacted ${result.compactedCount} messages via ${modeLabel}: ${formatTokenCount(result.tokensBefore)} → ${formatTokenCount(result.tokensAfter)} tokens (saved ${formatTokenCount(result.savedTokens)}, ${savedPct}%).`,
+              ...(preview ? ["", preview] : [])
+            ].join("\n")
+          );
+        } catch (error: unknown) {
+          store.addSystemMessage(
+            `Context compaction failed: ${errorMessage(error)}`
+          );
+        }
+        return;
+      }
+
+      // In-memory compaction when no persisted session is active yet.
+      const conversational = state.transcript.filter(
+        (entry) =>
+          entry.kind === "user" ||
+          entry.kind === "planner" ||
+          entry.kind === "error"
+      );
+      const alreadyCompacted = Math.min(
+        state.compactedMessages,
+        conversational.length
+      );
+      const uncompacted = conversational.slice(alreadyCompacted);
+      if (uncompacted.length === 0) {
+        store.addSystemMessage("No conversation messages to compact yet.");
+        return;
+      }
+      const keepRecent = Math.min(2, Math.max(1, Math.floor(uncompacted.length / 3)));
+      const toCompact =
+        uncompacted.length > keepRecent
+          ? uncompacted.slice(0, uncompacted.length - keepRecent)
+          : uncompacted;
+      const tokensBefore =
+        (state.contextSummary ? estimateTokens(state.contextSummary) : 0) +
+        uncompacted.reduce(
+          (sum, entry) =>
+            sum +
+            estimateMessageTokens({
+              kind: entry.kind,
+              content: entry.text,
+              ...(entry.taskId ? { taskId: entry.taskId } : {})
+            }),
+          0
+        );
+      const nextSummary = buildFallbackSemanticSummary(
+        state.contextSummary,
+        toCompact.map((entry, idx) => ({
+          id: entry.id,
+          sessionId: state.sessionId ?? "memory",
+          runId: state.runId,
+          seq: alreadyCompacted + idx + 1,
+          kind: entry.kind,
+          taskId: entry.taskId ?? null,
+          content: entry.text,
+          createdAt: entry.createdAt
+        })),
+        1_200
+      );
+      const retained = uncompacted.slice(toCompact.length);
+      const tokensAfter =
+        estimateTokens(nextSummary) +
+        retained.reduce(
+          (sum, entry) =>
+            sum +
+            estimateMessageTokens({
+              kind: entry.kind,
+              content: entry.text,
+              ...(entry.taskId ? { taskId: entry.taskId } : {})
+            }),
+          0
+        );
+      const savedTokens = Math.max(0, tokensBefore - tokensAfter);
+      const savedPct =
+        tokensBefore > 0 ? Math.round((savedTokens / tokensBefore) * 100) : 0;
+      store.setContextCompaction(nextSummary, alreadyCompacted + toCompact.length);
+      store.addSystemMessage(
+        `Compacted ${toCompact.length} messages via structured summary: ${formatTokenCount(tokensBefore)} → ${formatTokenCount(tokensAfter)} tokens (saved ${formatTokenCount(savedTokens)}, ${savedPct}%).`
+      );
+      return;
+    }
     case "/sessions":
       togglePanel("sessions");
       return;
@@ -4656,7 +4873,7 @@ function workersText(state: TuiState): string {
 function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /status, /workers, /remember, /forget, /sessions, /files, /terminal, /theme, /settings, /help, /quit",
+    "Commands: /new, /compact [focus], /status, /workers, /remember, /forget, /sessions, /files, /terminal, /theme, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [`Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`]
       : []),

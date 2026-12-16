@@ -31,10 +31,15 @@ import {
 } from "../config/index.js";
 import type { AgentBinding, TeamConfig } from "../config/schema.js";
 import { MemoryManager } from "../memory/manager.js";
-import { SessionManager } from "../session/manager.js";
+import {
+  SessionManager,
+  type ContextSummarizer
+} from "../session/index.js";
 import { SqliteRunStore } from "../storage/store.js";
 import type {
   TuiAgentStatus,
+  TuiCompactSessionInput,
+  TuiCompactSessionResult,
   TuiManagementController,
   TuiManagementSnapshot,
   TuiManagementUpdate,
@@ -56,6 +61,7 @@ export interface ManagementControllerOptions {
   pluginRoot?: string;
   install?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
   update?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
+  summarizeContext?: ContextSummarizer;
 }
 
 export function createManagementController(
@@ -208,6 +214,7 @@ export function createManagementController(
           createdAt: session.createdAt,
           updatedAt: session.updatedAt,
           ...(session.summary === null ? {} : { summary: session.summary }),
+          compactedUpToSeq: session.compactedUpToSeq,
           messageCount: messages.length
         };
       });
@@ -483,6 +490,7 @@ export function createManagementController(
             ...(detail.session.summary === null
               ? {}
               : { summary: detail.session.summary }),
+            compactedUpToSeq: detail.session.compactedUpToSeq,
             messageCount: detail.messages.length
           },
           messages: detail.messages.map((message) => ({
@@ -507,6 +515,41 @@ export function createManagementController(
         store.close();
       }
       return refresh();
+    },
+    async compactSession(
+      input: TuiCompactSessionInput
+    ): Promise<TuiCompactSessionResult> {
+      const store = new SqliteRunStore(databasePath);
+      let result;
+      try {
+        const manager = new SessionManager(
+          store,
+          options.summarizeContext
+            ? { summarizer: options.summarizeContext }
+            : {}
+        );
+        result = await manager.compactSession(input.sessionId, {
+          force: true,
+          ...(input.focus ? { focus: input.focus } : {}),
+          ...(input.keepRecent !== undefined
+            ? { keepRecent: input.keepRecent }
+            : {})
+        });
+      } finally {
+        store.close();
+      }
+      const snapshot = await refresh();
+      return {
+        sessionId: result.sessionId,
+        strategy: result.strategy,
+        compactedCount: result.compactedCount,
+        retainedCount: result.retainedCount,
+        tokensBefore: result.tokensBefore,
+        tokensAfter: result.tokensAfter,
+        savedTokens: result.savedTokens,
+        summary: result.summary,
+        snapshot
+      };
     },
     async addMemory(input: TuiMemoryInput): Promise<TuiManagementSnapshot> {
       const store = new SqliteRunStore(databasePath);
