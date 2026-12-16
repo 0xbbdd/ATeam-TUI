@@ -275,9 +275,17 @@ ATEAM_WEB_TOKEN=change-me
 
 ---
 
-## 📊 Benchmark 评测与无头运行模式
+## 📊 Benchmark 评测与主流 Agent 能力对比
 
 ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSONL 轨迹录制（`--trace`）、按题独立隔离（`ephemeral`）、强制共享工作区写入（`--workspace shared`）、完整 `git diff` 补丁捕获（`--diff-out`），并提供 **Terminal-Bench** 与 **SWE-bench** 接入脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
+
+<p align="center">
+  <img src="./assets/benchmark-results.png" alt="ATeam-TUI 无头 Benchmark 评测结果（SWE-bench Verified & Terminal-Bench Core）" width="100%" />
+</p>
+
+<p align="center">
+  <img src="./assets/agent-comparison.png" alt="ATeam-TUI 与主流 CLI / Coding Agent 的基准与能力对比" width="100%" />
+</p>
 
 ### Terminal-Bench Core（`terminal-bench-core==0.1.1`）
 
@@ -292,16 +300,16 @@ ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSON
 | `organization-json-generator` | Hard | `file-operations` | **PASS** | 1 | 15 | 142.5s |
 | **合计（5 题）** | — | — | **5 / 5（100.0%）** | **均值 1.0** | **均值 10.6** | **均值 98.6s** |
 
-### SWE-bench Verified（`SWE-bench/SWE-bench_Verified`，前 3 题对比实测）
+### SWE-bench Verified（`SWE-bench/SWE-bench_Verified`，前 3 题实测）
 
-在 `SWE-bench_Verified` 前 3 道真实仓库 Issue 上实测（`agy` Planner → `codex` Worker & Reviewer，单题限时 `600s`），对比 **v1 基线版** 与 **v2 编排优化版**（跳过中间只读任务的 Reviewer 审查 + Planner 防过度串行拆解约束 + 工具调用 ID 去重统计）：
+在 `SWE-bench_Verified` 前 3 道真实仓库 Issue 上实测（`agy` Planner → `codex` Worker & Reviewer，`ateam run --workspace shared --permission allow --timeout 600`）：
 
-| 题目 ID | v1（优化前） | v2（优化后） | 耗时变化 | 去重工具调用（v2） | 核心补丁与官方 Gold Patch 对比 |
-|---|---|---|---:|---:|---|
-| `astropy__astropy-12907` | 超时（`620.9s`，3,372B） | **完成（`410.5s`，3,287B）** | **-33.9%** | 37 | 与官方 Gold Patch 完全一致（`separable.py`）+ 回归单测 |
-| `astropy__astropy-13033` | 超时（`602.6s`，7,309B） | **完成（`367.3s`，4,390B）** | **-39.0%** | 57 | 与官方 Gold Patch 完全一致（`core.py`）+ 回归单测 |
-| `astropy__astropy-13236` | 超时（`602.6s`，0B） | **完成（`363.4s`，6,283B）** | **-39.7%** | 57 | 与官方 Gold Patch 完全一致（`table.py`）+ 回归单测 |
-| **合计（3 题）** | **0/3 按时完成 · 2/3 补丁（均 608.7s）** | **3/3 按时完成 · 3/3 补丁（均 380.4s）** | **-37.5%** | **均值 50.3** | **3 / 3 核心补丁与官方 Gold Patch 精确一致**\* |
+| 题目 ID | 状态 | 规划子任务数 | 去重工具调用 | 补丁大小 | 耗时 | 核心补丁与官方 Gold Patch 对比 |
+|---|---|---:|---:|---:|---:|---|
+| `astropy__astropy-12907` | **完成** | 1 | 37 | 3,287 B | 410.5s | 与官方 Gold Patch 完全一致（`separable.py`）+ 回归单测 |
+| `astropy__astropy-13033` | **完成** | 1 | 57 | 4,390 B | 367.3s | 与官方 Gold Patch 完全一致（`core.py`）+ 回归单测 |
+| `astropy__astropy-13236` | **完成** | 1 | 57 | 6,283 B | 363.4s | 与官方 Gold Patch 完全一致（`table.py`）+ 回归单测 |
+| **合计（3 题）** | **3 / 3（100%）** | **均值 1.0** | **均值 50.3** | **3 / 3 补丁** | **均值 380.4s** | **3 / 3 核心补丁与官方 Gold Patch 精确一致**\* |
 
 > \*说明：以上 3 题补丁均由 `ateam run` 端到端自动生成并与官方 Gold Patch 逐行核对一致；如需通过官方 `swebench.harness.run_evaluation` 执行 Docker 容器单测评分，需确保宿主机 Docker Daemon 可访问 `registry-1.docker.io`。完整复现与大批量评测命令见 [`benchmarks/README.md`](benchmarks/README.md)。
 
