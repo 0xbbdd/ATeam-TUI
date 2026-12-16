@@ -15,7 +15,7 @@ Examples:
 
     # 2. Run 10 instances from SWE-bench Verified locally with git worktrees:
     python3 benchmarks/swe_bench/run_swebench.py \\
-      --dataset princeton-nlp/SWE-bench_Verified \\
+      --dataset SWE-bench/SWE-bench_Verified \\
       --output-dir ./eval-runs/swebench-verified-10 \\
       --limit 10 \\
       --planner codex --worker codex \\
@@ -24,7 +24,7 @@ Examples:
 
     # 3. Run inside official SWE-bench Docker images:
     python3 benchmarks/swe_bench/run_swebench.py \\
-      --dataset princeton-nlp/SWE-bench_Verified \\
+      --dataset SWE-bench/SWE-bench_Verified \\
       --mode docker \\
       --output-dir ./eval-runs/swebench-docker \\
       --limit 5
@@ -317,7 +317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run ATeam-TUI on SWE-bench instances")
     parser.add_argument(
         "--dataset",
-        default="princeton-nlp/SWE-bench_Verified",
+        default="SWE-bench/SWE-bench_Verified",
         help="Local .jsonl/.json path or HuggingFace dataset id",
     )
     parser.add_argument("--split", default="test", help="HuggingFace dataset split")

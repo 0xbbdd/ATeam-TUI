@@ -141,6 +141,8 @@ export class JsonlTraceRecorder implements EventSink {
   #toolCallsStarted = 0;
   #toolCallsCompleted = 0;
   #toolCallsFailed = 0;
+  readonly #startedToolCallIds = new Set<string>();
+  readonly #finishedToolCallIds = new Set<string>();
   #plannerOutputChars = 0;
   #workerOutputChars = 0;
   #eventCount = 0;
@@ -215,13 +217,23 @@ export class JsonlTraceRecorder implements EventSink {
           `task ${event.taskId} ${event.result.status}: ${event.result.summary.slice(0, 100)}`
         );
         break;
-      case "tool.started":
-        this.#toolCallsStarted += 1;
+      case "tool.started": {
+        const key = `${event.taskId ?? "planner"}:${event.toolCallId}`;
+        if (!this.#startedToolCallIds.has(key)) {
+          this.#startedToolCallIds.add(key);
+          this.#toolCallsStarted += 1;
+        }
         break;
-      case "tool.finished":
-        if (event.status === "completed") this.#toolCallsCompleted += 1;
-        else this.#toolCallsFailed += 1;
+      }
+      case "tool.finished": {
+        const key = `${event.taskId ?? "planner"}:${event.toolCallId}`;
+        if (!this.#finishedToolCallIds.has(key)) {
+          this.#finishedToolCallIds.add(key);
+          if (event.status === "completed") this.#toolCallsCompleted += 1;
+          else this.#toolCallsFailed += 1;
+        }
         break;
+      }
       case "review.finished":
         this.#reviewsTotal += 1;
         if (event.approved) this.#reviewsApproved += 1;

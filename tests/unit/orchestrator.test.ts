@@ -426,4 +426,80 @@ describe("Orchestrator", () => {
       )
     ).toBe(true);
   });
+
+  it("skips reviewer on intermediate read-only researcher tasks that feed downstream coder tasks", async () => {
+    const events: OrchestratorEvent[] = [];
+    const reviewedTaskIds: string[] = [];
+
+    const orchestrator = new Orchestrator({
+      planner: {
+        async createPlan() {
+          return {
+            version: 1,
+            intent: "investigate then fix",
+            tasks: [
+              {
+                id: "t1",
+                role: "researcher",
+                title: "Investigate bug",
+                instruction: "Inspect code",
+                dependsOn: [],
+                workspace: "readonly",
+                acceptance: ["root cause found"],
+                priority: "high"
+              },
+              {
+                id: "t2",
+                role: "coder",
+                title: "Apply fix",
+                instruction: "Fix bug",
+                dependsOn: ["t1"],
+                workspace: "shared",
+                acceptance: ["tests pass"],
+                priority: "high"
+              }
+            ]
+          };
+        },
+        async finalize() {
+          return "done";
+        }
+      },
+      executor: {
+        async executeTask(task) {
+          return {
+            taskId: task.id,
+            status: "done",
+            summary: `completed ${task.id}`,
+            changedFiles: task.id === "t2" ? ["src/fix.ts"] : [],
+            artifacts: [],
+            tests: [],
+            blockers: []
+          };
+        }
+      },
+      reviewer: {
+        async reviewTask(task) {
+          reviewedTaskIds.push(task.id);
+          return {
+            taskId: task.id,
+            approved: true,
+            summary: "approved",
+            issues: []
+          };
+        }
+      },
+      events: {
+        emit(event) {
+          events.push(event);
+        }
+      },
+      maxRetries: 0
+    });
+
+    const result = await orchestrator.run("fix bug", "/tmp");
+    expect(result.status).toBe("completed");
+    expect(reviewedTaskIds).toEqual(["t2"]);
+    expect(events.filter((e) => e.type === "review.finished")).toHaveLength(1);
+  });
 });

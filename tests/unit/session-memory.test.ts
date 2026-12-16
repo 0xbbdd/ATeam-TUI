@@ -251,14 +251,16 @@ describe("SessionManager and MemoryManager", () => {
 
     const reviewer: Reviewer = {
       reviewTask: vi.fn(async (task) => {
-        reviewCount += 1;
-        if (task.id === "t2" && reviewCount === 2) {
-          return {
-            taskId: task.id,
-            approved: false,
-            summary: "Missing edge-case test",
-            issues: ["Add unit test for null input"]
-          };
+        if (task.id === "t2") {
+          reviewCount += 1;
+          if (reviewCount === 1) {
+            return {
+              taskId: task.id,
+              approved: false,
+              summary: "Missing edge-case test",
+              issues: ["Add unit test for null input"]
+            };
+          }
         }
         return {
           taskId: task.id,

@@ -93,7 +93,10 @@ describe("headless benchmark mode (ateam run + JSONL trace + git diff capture)",
       ]
     });
     recorder.emit({ type: "task.started", runId: "run-12345678", taskId: "t1", role: "coder" });
+    // Duplicate streaming tool.started / tool.finished updates for the same toolCallId must deduplicate
     recorder.emit({ type: "tool.started", runId: "run-12345678", taskId: "t1", toolCallId: "tc1", title: "edit" });
+    recorder.emit({ type: "tool.started", runId: "run-12345678", taskId: "t1", toolCallId: "tc1" });
+    recorder.emit({ type: "tool.finished", runId: "run-12345678", taskId: "t1", toolCallId: "tc1", status: "completed" });
     recorder.emit({ type: "tool.finished", runId: "run-12345678", taskId: "t1", toolCallId: "tc1", status: "completed" });
     recorder.emit({ type: "task.output", runId: "run-12345678", taskId: "t1", text: "Patched parser.ts cleanly." });
     recorder.emit({

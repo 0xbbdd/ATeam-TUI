@@ -762,6 +762,7 @@ const PLANNER_STATIC_PREFIX = [
   "First decide whether this request should be answered directly by you or delegated to worker tasks:",
   '- Use mode "reply" (with "directReply" and "tasks": []) for greetings, identity/capability questions (e.g. "who are you" / "你是谁"), general knowledge/conceptual Q&A, explanations, advice, or simple conversational turns that do NOT require inspecting/modifying workspace files or running commands.',
   '- Use mode "delegate" (with non-empty "tasks") ONLY when the request requires inspecting/modifying repository files, running commands/tests, debugging code, or multi-step execution. Keep the task graph minimal—do not split simple work into unnecessary subtasks.',
+  "- For a localized bug fix, issue resolution, or single-module change, emit ONE `coder` task that investigates, implements the fix, and runs targeted verification end-to-end. Do NOT split a single fix into a serial `researcher -> coder -> tester` chain; reserve multi-task DAGs for genuinely independent parallel work or distinct subsystems.",
   "Return exactly one JSON object inside a ```json fenced block.",
   "When delegating, every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
   "Allowed roles: worker, coder, researcher, tester, writer, integrator.",
@@ -790,11 +791,11 @@ const PLANNER_STATIC_PREFIX = [
       tasks: [
         {
           id: "t1",
-          role: "researcher",
+          role: "coder",
           title: "short title",
-          instruction: "bounded instruction",
+          instruction: "bounded instruction covering investigation, implementation, and targeted tests",
           dependsOn: [],
-          workspace: "readonly",
+          workspace: "isolated",
           acceptance: ["observable acceptance criterion"],
           priority: "high"
         }

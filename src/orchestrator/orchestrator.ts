@@ -390,6 +390,7 @@ export class Orchestrator {
             : context;
         return this.#executeTaskWithRetries(
           task,
+          plan,
           taskContext,
           taskSignal,
           reviewCounter,
@@ -446,6 +447,7 @@ export class Orchestrator {
 
   async #executeTaskWithRetries(
     task: TaskSpec,
+    plan: TeamPlan,
     parentContext: RunContext,
     taskSignal: AbortSignal,
     reviewCounter: { active: number },
@@ -466,7 +468,11 @@ export class Orchestrator {
       }
 
       const normalized = normalizeResult(task, candidate);
-      if (normalized.status !== "done" || !this.#reviewer) {
+      if (
+        normalized.status !== "done" ||
+        !this.#reviewer ||
+        shouldSkipReadOnlyReview(task, normalized, plan)
+      ) {
         return normalized;
       }
 
@@ -683,6 +689,23 @@ function taskStatusFromResult(result: TaskResult): TaskStatus {
     case "cancelled":
       return "cancelled";
   }
+}
+
+function shouldSkipReadOnlyReview(
+  task: TaskSpec,
+  result: TaskResult,
+  plan: TeamPlan
+): boolean {
+  const isReadOnlyTask =
+    task.role === "researcher" || task.workspace === "readonly";
+  if (!isReadOnlyTask || result.changedFiles.length > 0) {
+    return false;
+  }
+  // Skip expensive Reviewer turns on intermediate read-only investigation tasks
+  // that feed downstream implementation/verification tasks.
+  return plan.tasks.some(
+    (other) => other.id !== task.id && other.dependsOn.includes(task.id)
+  );
 }
 
 function normalizeResult(task: TaskSpec, result: TaskResult): TaskResult {
