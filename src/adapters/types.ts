@@ -46,10 +46,18 @@ export interface HarnessPromptOptions {
   onUpdate?: (update: unknown) => void;
 }
 
+export interface HarnessUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  costUSD?: number;
+}
+
 export interface HarnessPromptResult {
   text: string;
   sessionId: string;
   stopReason: string;
+  usage?: HarnessUsage;
 }
 
 export interface Harness {

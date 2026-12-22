@@ -54,6 +54,16 @@ export type OrchestratorEvent =
     }
   | { type: "review.started"; runId: string; taskId: string }
   | { type: "review.finished"; runId: string; taskId: string; approved: boolean; summary: string; issues?: string[] }
+  | {
+      type: "run.budget";
+      runId: string;
+      spentUSD: number;
+      limitUSD?: number;
+      inputTokens: number;
+      outputTokens: number;
+      warning?: boolean;
+      exceeded?: boolean;
+    }
   | { type: "run.finished"; runId: string; status: RunStatus; summary: string }
   | { type: "run.error"; runId: string; message: string };
 

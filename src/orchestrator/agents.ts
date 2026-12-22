@@ -1,7 +1,8 @@
 import type {
   Harness,
   HarnessDescriptor,
-  HarnessPromptOptions
+  HarnessPromptOptions,
+  HarnessPromptResult
 } from "../adapters/types.js";
 import {
   formatDependencyResultsForPrompt,
@@ -223,7 +224,9 @@ export class HarnessPlanner implements Planner {
       },
       (update) => {
         forwardToolCallUpdate(update, context.emit, context.runId);
-      }
+      },
+      context,
+      "planner:plan"
     );
     return parsePlannerOutput(text, goal);
   }
@@ -282,7 +285,9 @@ export class HarnessPlanner implements Planner {
       undefined,
       (update) => {
         forwardToolCallUpdate(update, context.emit, context.runId);
-      }
+      },
+      context,
+      "planner:revise"
     );
     return parseWithSchema(text, teamPlanSchema);
   }
@@ -335,7 +340,9 @@ export class HarnessPlanner implements Planner {
       },
       (update) => {
         forwardToolCallUpdate(update, context.emit, context.runId);
-      }
+      },
+      context,
+      "planner:finalize"
     );
     return unwrapFinalAnswerText(text);
   }
@@ -354,21 +361,27 @@ export class HarnessPlanner implements Planner {
     prompt: string,
     signal: AbortSignal,
     onText?: (text: string) => void,
-    onUpdate?: (update: unknown) => void
+    onUpdate?: (update: unknown) => void,
+    context?: RunContext,
+    label?: string
   ): Promise<string> {
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, cwd);
     await harness.initialize();
     try {
+      const effectivePrompt = binding.prompt
+        ? `${binding.prompt}\n\n${prompt}`
+        : prompt;
       const options: HarnessPromptOptions = {
         cwd,
-        prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
+        prompt: effectivePrompt,
         signal,
         ...(onText ? { onText } : {}),
         ...(onUpdate ? { onUpdate } : {})
       };
       applyModelBinding(options, binding);
       const result = await harness.prompt(options);
+      recordPromptUsage(context, binding, effectivePrompt, result, label ?? "planner");
       return result.text;
     } finally {
       await harness.close();
@@ -443,9 +456,12 @@ export class HarnessTaskExecutor implements TaskExecutor {
     ].join("\n");
 
     try {
+      const effectivePrompt = binding.prompt
+        ? `${binding.prompt}\n\n${prompt}`
+        : prompt;
       const options: HarnessPromptOptions = {
         cwd: context.cwd,
-        prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
+        prompt: effectivePrompt,
         signal: context.signal,
         onUpdate: (update) => {
           forwardToolCallUpdate(update, context.emit, context.runId, task.id);
@@ -456,6 +472,7 @@ export class HarnessTaskExecutor implements TaskExecutor {
         options.onText = onProgress;
       }
       const output = await harness.prompt(options);
+      recordPromptUsage(context, binding, effectivePrompt, output, `worker:${task.role}`);
       return parseTaskResult(task.id, output.text, output.stopReason);
     } finally {
       await harness.close();
@@ -652,13 +669,17 @@ export class HarnessReviewer implements Reviewer {
     ].join("\n");
 
     try {
+      const effectivePrompt = binding.prompt
+        ? `${binding.prompt}\n\n${prompt}`
+        : prompt;
       const reviewOptions: HarnessPromptOptions = {
         cwd: context.cwd,
-        prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
+        prompt: effectivePrompt,
         signal: context.signal
       };
       applyModelBinding(reviewOptions, binding);
       const output = await harness.prompt(reviewOptions);
+      recordPromptUsage(context, binding, effectivePrompt, output, "reviewer");
       return parseWithSchema(output.text, reviewResultSchema);
     } finally {
       await harness.close();
@@ -824,6 +845,23 @@ function applyModelBinding(
   if (binding.modelConfigId !== undefined) {
     options.modelConfigId = binding.modelConfigId;
   }
+}
+
+function recordPromptUsage(
+  context: RunContext | undefined,
+  binding: RoleBinding,
+  prompt: string,
+  result: HarnessPromptResult,
+  label: string
+): void {
+  if (!context?.recordUsage) return;
+  context.recordUsage({
+    ...result.usage,
+    ...(binding.model ? { model: binding.model } : {}),
+    promptText: prompt,
+    responseText: result.text,
+    label
+  });
 }
 
 function deriveIntent(goal: string): string {

@@ -199,7 +199,10 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     sessions,
     ...(options.disableMemory ? {} : { memories }),
     maxConcurrency: options.config.orchestration.maxConcurrency,
-    maxRetries: options.config.orchestration.maxRetries
+    maxRetries: options.config.orchestration.maxRetries,
+    ...(options.config.orchestration.runBudgetUSD === undefined
+      ? {}
+      : { runBudgetUSD: options.config.orchestration.runBudgetUSD })
   };
   if (reviewer !== undefined) {
     orchestratorOptions.reviewer = reviewer;

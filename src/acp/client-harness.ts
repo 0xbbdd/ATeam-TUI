@@ -12,13 +12,20 @@ import type {
   HarnessFactory,
   HarnessLaunchOptions,
   HarnessPromptOptions,
-  HarnessPromptResult
+  HarnessPromptResult,
+  HarnessUsage
 } from "../adapters/types.js";
 import {
   resolvePermissionRequest,
   type AcpPermissionHandler,
   type AcpPermissionRequest
 } from "./permission.js";
+import {
+  extractCumulativeCostUSD,
+  extractUsage,
+  mergeUsage,
+  overlayUsage
+} from "./usage.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
@@ -92,6 +99,7 @@ export interface AcpHarnessOptions extends HarnessLaunchOptions {
 
 interface PromptState {
   text: string;
+  usage?: HarnessUsage;
   onText?: (text: string) => void;
   onUpdate?: (update: unknown) => void;
   onToolUpdate?: (update: acp.SessionUpdate) => void;
@@ -101,6 +109,12 @@ interface PromptState {
 
 interface ActivePromptState extends PromptState {
   sessionId: string;
+}
+
+function usageResult(
+  usage: HarnessUsage | undefined
+): { usage?: HarnessUsage } {
+  return usage === undefined ? {} : { usage };
 }
 
 function errorFrom(value: unknown): Error {
@@ -194,6 +208,7 @@ export class AcpHarness implements Harness {
   #stderrText = "";
   #keepAlive: NodeJS.Timeout | undefined;
   #lastSessionId?: string;
+  #lastCumulativeCostUSD = 0;
 
   constructor(descriptor: HarnessDescriptor, options: AcpHarnessOptions) {
     this.descriptor = descriptor;
@@ -338,7 +353,8 @@ export class AcpHarness implements Harness {
         return {
           text: promptState.text,
           sessionId,
-          stopReason: "cancelled"
+          stopReason: "cancelled",
+          ...usageResult(promptState.usage)
         };
       }
 
@@ -351,7 +367,10 @@ export class AcpHarness implements Harness {
       return {
         text: promptState.text,
         sessionId,
-        stopReason: raced.value.stopReason
+        stopReason: raced.value.stopReason,
+        ...usageResult(
+          overlayUsage(promptState.usage, extractUsage(raced.value))
+        )
       };
     } catch (error) {
       if (error instanceof AcpHarnessTimeoutError) {
@@ -592,6 +611,10 @@ export class AcpHarness implements Harness {
       }
     }
 
+    if (state && update.sessionUpdate === "usage_update") {
+      this.#captureUsage(state, update);
+    }
+
     if (state?.onUpdate) {
       try {
         state.onUpdate(update);
@@ -611,6 +634,18 @@ export class AcpHarness implements Harness {
         );
       }
     }
+  }
+
+  #captureUsage(state: PromptState, update: unknown): void {
+    const usage = extractUsage(update);
+    if (!usage) return;
+    const cumulative = extractCumulativeCostUSD(update);
+    if (cumulative !== undefined) {
+      usage.costUSD = Math.max(0, cumulative - this.#lastCumulativeCostUSD);
+      this.#lastCumulativeCostUSD = cumulative;
+    }
+    const merged = mergeUsage(state.usage, usage);
+    if (merged) state.usage = merged;
   }
 
   async #withTimeout<T>(
