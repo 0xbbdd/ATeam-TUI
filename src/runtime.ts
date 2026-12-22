@@ -176,7 +176,8 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     baseExecutor,
     getWorkspaceManager,
     options.config.orchestration.taskTimeoutSeconds,
-    options.forceWorkspaceMode
+    options.forceWorkspaceMode,
+    options.config.workspace.autoMerge
   );
 
   const databasePath =
@@ -259,17 +260,20 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
   readonly #workspaces: WorkspaceManager | WorkspaceManagerProvider;
   readonly #defaultTimeoutSeconds: number;
   readonly #forcedWorkspaceMode: WorkspaceMode | undefined;
+  readonly #autoMerge: boolean;
 
   constructor(
     inner: TaskExecutor,
     workspaces: WorkspaceManager | WorkspaceManagerProvider,
     defaultTimeoutSeconds = 1_800,
-    forcedWorkspaceMode?: WorkspaceMode
+    forcedWorkspaceMode?: WorkspaceMode,
+    autoMerge = false
   ) {
     this.#inner = inner;
     this.#workspaces = workspaces;
     this.#defaultTimeoutSeconds = defaultTimeoutSeconds;
     this.#forcedWorkspaceMode = forcedWorkspaceMode;
+    this.#autoMerge = autoMerge;
   }
 
   async executeTask(
@@ -302,6 +306,7 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
         : this.#workspaces;
     let leasePath: string | undefined;
     let lease: Awaited<ReturnType<WorkspaceManager["acquire"]>> | undefined;
+    let preserveWorktree = false;
 
     try {
       lease = await manager.acquire(task, {
@@ -363,15 +368,56 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
         ...outcome.value,
         artifacts: [...outcome.value.artifacts, `workspace:${lease.path}`]
       };
+      let finalResult = completed;
       if (afterExecute) {
         clearTimeout(timer);
         const reviewContext: RunContext = {
           ...context,
           cwd: lease.path
         };
-        return await afterExecute(completed, reviewContext);
+        finalResult = await afterExecute(completed, reviewContext);
       }
-      return completed;
+
+      if (
+        this.#autoMerge &&
+        isCompletedTaskResult(finalResult) &&
+        lease.kind === "git-worktree"
+      ) {
+        const mergeResult = await manager.merge(lease, {
+          commitMessage: `ateam(${task.id}): ${task.title}`,
+          signal: context.signal
+        });
+        finalResult = {
+          ...finalResult,
+          artifacts: [
+            ...finalResult.artifacts,
+            `merge:${mergeResult.status}${
+              mergeResult.branch ? `:${mergeResult.branch}` : ""
+            }`
+          ]
+        };
+        if (
+          mergeResult.status === "conflict" ||
+          mergeResult.status === "dirty_target"
+        ) {
+          preserveWorktree = true;
+          finalResult = {
+            ...finalResult,
+            blockers: [
+              ...finalResult.blockers,
+              `Auto-merge failed: ${mergeResult.message}`
+            ]
+          };
+          await context
+            .emit({
+              type: "run.error",
+              runId: context.runId,
+              message: `Auto-merge failed for task ${task.id}: ${mergeResult.message}`
+            })
+            .catch(() => undefined);
+        }
+      }
+      return finalResult;
     } catch (error) {
       if (timedOut) {
         return {
@@ -400,7 +446,10 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
       clearTimeout(timer);
       context.signal.removeEventListener("abort", onAbort);
       if (lease) {
-        await lease.release().catch((error: unknown) => {
+        const release = preserveWorktree
+          ? manager.release(lease, { cleanup: false })
+          : lease.release();
+        await release.catch((error: unknown) => {
           void context.emit({
             type: "run.error",
             runId: context.runId,
@@ -525,6 +574,10 @@ async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promi
     })
   ]);
   if (timer) clearTimeout(timer);
+}
+
+function isCompletedTaskResult(result: TaskResult): boolean {
+  return result.status === "done" || (result.status as string) === "completed";
 }
 
 function abortMessage(reason: unknown): string {
