@@ -6,6 +6,15 @@ Generates official SWE-bench `predictions.jsonl` alongside per-instance JSONL
 trajectories (`traces/<instance_id>.jsonl`), raw `.patch` files, and an
 aggregate `summary.json` report.
 
+Leak-free isolation:
+    - Both `--mode local` and `--mode sandbox` export ONLY the single-commit tree
+      snapshot at `base_commit` via `git archive` + fresh `git init` (zero future
+      commits, zero branches/tags/remotes, zero `.git` link to the bare repo).
+    - `--mode sandbox` additionally runs `ateam run` inside a disposable Docker
+      container mounting ONLY `/testbed` (the single-commit snapshot), `/ateam-io`,
+      a read-only `/opt/ateam-runtime`, and an ephemeral sanitized `CODEX_HOME`
+      with `web_search = "disabled"` and no host proxy leakage.
+
 Examples:
     # 1. Dry-run on a local JSONL file to validate setup:
     python3 benchmarks/swe_bench/run_swebench.py \\
@@ -13,38 +22,43 @@ Examples:
       --output-dir ./eval-runs/smoke \\
       --dry-run
 
-    # 2. Run 10 instances from SWE-bench Verified locally with git worktrees:
+    # 2. Run SWE-bench Verified inside an airtight single-commit Docker sandbox:
     python3 benchmarks/swe_bench/run_swebench.py \\
       --dataset SWE-bench/SWE-bench_Verified \\
-      --output-dir ./eval-runs/swebench-verified-10 \\
-      --limit 10 \\
-      --planner codex --worker codex \\
-      --timeout 1200 \\
-      --resume
-
-    # 3. Run inside official SWE-bench Docker images:
-    python3 benchmarks/swe_bench/run_swebench.py \\
-      --dataset SWE-bench/SWE-bench_Verified \\
-      --mode docker \\
-      --output-dir ./eval-runs/swebench-docker \\
-      --limit 5
+      --mode sandbox \\
+      --sandbox-image python:3.12-bookworm \\
+      --output-dir ./eval-runs/swebench-verified-500 \\
+      --planner codex --worker codex --reviewer codex \\
+      --workers 4 --timeout 600 --resume --verbose
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
+
+GITHUB_SINKHOLE_HOSTS: tuple[str, ...] = (
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "gist.github.com",
+    "codeload.github.com",
+)
 
 
 DEFAULT_PROMPT_TEMPLATE = """You are solving a real software engineering issue in a Git repository.
@@ -170,6 +184,38 @@ def build_ateam_command(
 
 _REPO_LOCKS_GUARD = threading.Lock()
 _REPO_LOCKS: dict[str, threading.Lock] = {}
+_RUNTIME_EXTRACT_LOCK = threading.Lock()
+_DOCKER_PULL_SEMAPHORE = threading.Semaphore(1)
+
+
+def ensure_docker_image(image: str, max_attempts: int = 4, pull_timeout: int = 900) -> None:
+    """Ensure Docker image is available locally, serializing pulls to maximize proxy/HDD throughput with 15-min timeout."""
+    inspect = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True)
+    if inspect.returncode == 0:
+        return
+    backoff = 5
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        with _DOCKER_PULL_SEMAPHORE:
+            inspect = subprocess.run(["docker", "image", "inspect", image], capture_output=True, text=True)
+            if inspect.returncode == 0:
+                return
+            try:
+                pull = subprocess.run(
+                    ["docker", "pull", image],
+                    capture_output=True,
+                    text=True,
+                    timeout=pull_timeout,
+                )
+                if pull.returncode == 0:
+                    return
+                last_err = (pull.stderr or pull.stdout).strip()[-500:]
+            except subprocess.TimeoutExpired:
+                last_err = f"docker pull timed out after {pull_timeout}s"
+        if attempt < max_attempts:
+            time.sleep(min(backoff, 45))
+            backoff = min(backoff * 2, 45)
+    raise RuntimeError(f"Failed to pull Docker image {image} after {max_attempts} attempts: {last_err}")
 
 
 def _repo_lock(repo: str) -> threading.Lock:
@@ -195,6 +241,159 @@ def ensure_repo_cache(repo: str, repo_cache: Path) -> Path:
     return bare_dir
 
 
+def prepare_clean_repo_snapshot(bare_repo: Path, base_commit: str, dest_dir: Path) -> None:
+    """
+    Export ONLY the tree snapshot at `base_commit` into `dest_dir` and initialize
+    a fresh single-commit git repository with ZERO future commits, tags, branches,
+    remotes, or pointers back to `bare_repo`.
+    """
+    archive = subprocess.Popen(
+        ["git", "--git-dir", str(bare_repo), "archive", "--format=tar", base_commit],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    extract = subprocess.Popen(
+        ["tar", "-xf", "-", "-C", str(dest_dir)],
+        stdin=archive.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert archive.stdout is not None
+    archive.stdout.close()
+    _, ext_err = extract.communicate()
+    _, arc_err = archive.communicate()
+    if archive.returncode != 0:
+        raise RuntimeError(f"git archive failed for {base_commit}: {arc_err.decode('utf-8', errors='replace')}")
+    if extract.returncode != 0:
+        raise RuntimeError(f"tar extract failed for {base_commit}: {ext_err.decode('utf-8', errors='replace')}")
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "SWE-bench",
+        "GIT_AUTHOR_EMAIL": "swebench@example.com",
+        "GIT_COMMITTER_NAME": "SWE-bench",
+        "GIT_COMMITTER_EMAIL": "swebench@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=str(dest_dir), check=True, env=git_env)
+    subprocess.run(["git", "add", "-f", "-A"], cwd=str(dest_dir), check=True, env=git_env)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "base", "--no-verify"],
+        cwd=str(dest_dir),
+        check=True,
+        env=git_env,
+    )
+
+
+def ensure_extracted_runtime_dir(cache_dir: Path | None = None) -> Path:
+    """
+    Build (or reuse) an extracted read-only ATeam + Node + codex-acp runtime
+    directory on the host for zero-copy `-v <dir>:/opt/ateam-runtime:ro` mounts
+    in `--mode sandbox`. Contains NO secrets or user config files.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from benchmarks.terminal_bench.ateam_agent import ensure_runtime_bundle
+
+    resolved_cache = (cache_dir or (Path.home() / ".cache" / "ateam-tb")).expanduser().resolve()
+    bundle_path = ensure_runtime_bundle(cache_dir=resolved_cache, include_codex_acp=True)
+    bundle_meta_path = resolved_cache / "ateam-runtime-bundle.meta.json"
+    extract_dir = resolved_cache / "ateam-runtime-extracted"
+    extract_meta = resolved_cache / "ateam-runtime-extracted.meta.json"
+    lock_path = resolved_cache / "ateam-runtime-extracted.lock"
+
+    expected_meta = bundle_meta_path.read_text(encoding="utf-8") if bundle_meta_path.exists() else ""
+
+    with _RUNTIME_EXTRACT_LOCK:
+        with lock_path.open("w", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                if (
+                    extract_dir.exists()
+                    and (extract_dir / "bin" / "ateam").exists()
+                    and extract_meta.exists()
+                    and extract_meta.read_text(encoding="utf-8") == expected_meta
+                ):
+                    return extract_dir
+
+                tmp_dir = resolved_cache / f".ateam-runtime-extracted.{os.getpid()}.tmp"
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(bundle_path, "r") as tf:
+                    tf.extractall(path=tmp_dir)
+                if extract_dir.exists():
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                os.replace(tmp_dir, extract_dir)
+                extract_meta.write_text(expected_meta, encoding="utf-8")
+                return extract_dir
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def write_sanitized_codex_home(
+    dest_dir: Path,
+    source_codex_home: Path | None = None,
+    disable_web_search: bool = True,
+) -> bool:
+    """
+    Write an ephemeral sanitized Codex config directory for container execution.
+    Strips host-only `[mcp_servers.*]`, `[projects.*]`, `[tui]`, enforces
+    `web_search = "disabled"`, `sandbox_mode = "danger-full-access"`, and
+    `approval_policy = "never"`.
+    """
+    if source_codex_home is None:
+        env_home = os.environ.get("CODEX_HOME")
+        source_codex_home = Path(env_home).expanduser() if env_home else (Path.home() / ".codex")
+
+    config_src = source_codex_home / "config.toml"
+    if not config_src.exists():
+        return False
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_dir, 0o700)
+
+    raw = config_src.read_text(encoding="utf-8")
+    out_lines: list[str] = []
+    if disable_web_search:
+        out_lines.append('web_search = "disabled"')
+    out_lines.append('sandbox_mode = "danger-full-access"')
+    out_lines.append('approval_policy = "never"')
+
+    skip_section = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            sec = stripped[1:-1].strip()
+            skip_section = (
+                sec.startswith("mcp_servers")
+                or sec.startswith("projects")
+                or sec == "tui"
+            )
+        if skip_section:
+            continue
+        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy)\s*=", line):
+            continue
+        out_lines.append(line)
+
+    cfg_dst = dest_dir / "config.toml"
+    cfg_dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    os.chmod(cfg_dst, 0o600)
+
+    for fname in ("cc-switch-model-catalog.json", "auth.json", "models.json"):
+        src = source_codex_home / fname
+        if src.exists() and src.is_file():
+            dst = dest_dir / fname
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o600)
+    return True
+
+
+def _is_localhost_url(value: str) -> bool:
+    lowered = value.strip().lower()
+    return any(host in lowered for host in ("127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"))
+
+
 def run_instance_local(
     instance: dict[str, Any],
     *,
@@ -211,12 +410,7 @@ def run_instance_local(
     work_dir = Path(tempfile.mkdtemp(prefix=f"swebench-{instance['instance_id']}-"))
     try:
         with _repo_lock(repo):
-            subprocess.run(
-                ["git", "--git-dir", str(bare_repo), "worktree", "add", "--detach", str(work_dir), base_commit],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            prepare_clean_repo_snapshot(bare_repo, base_commit, work_dir)
         cmd = build_ateam_command(
             ateam_bin=args.ateam_bin,
             prompt_file=prompt_file,
@@ -229,13 +423,138 @@ def run_instance_local(
         patch = diff_file.read_text(encoding="utf-8") if diff_file.exists() else ""
         return proc.returncode, proc.stdout, proc.stderr, patch
     finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def run_instance_sandbox(
+    instance: dict[str, Any],
+    *,
+    prompt_file: Path,
+    trace_file: Path,
+    diff_file: Path,
+    repo_cache: Path,
+    runtime_dir: Path,
+    args: argparse.Namespace,
+) -> tuple[int, str, str, str]:
+    """
+    Run ATeam inside a disposable Docker sandbox container mounting ONLY:
+      - `/testbed`: clean single-commit snapshot of `base_commit`
+      - `/ateam-io`: per-instance prompt/trace/patch I/O
+      - `/opt/ateam-runtime`: read-only ATeam + Node + codex-acp runtime
+      - `/opt/ateam-codex-home`: ephemeral sanitized CODEX_HOME (web_search disabled)
+    Host filesystem, bare git repos, other instances, and host localhost proxies are
+    completely invisible inside the sandbox.
+    """
+    instance_id = str(instance["instance_id"])
+    repo = str(instance["repo"])
+    base_commit = str(instance["base_commit"])
+    bare_repo = ensure_repo_cache(repo, repo_cache)
+
+    work_dir = Path(tempfile.mkdtemp(prefix=f"swebench-sbx-repo-{instance_id}-"))
+    io_dir = Path(tempfile.mkdtemp(prefix=f"swebench-sbx-io-{instance_id}-"))
+    try:
         with _repo_lock(repo):
-            subprocess.run(
-                ["git", "--git-dir", str(bare_repo), "worktree", "remove", "--force", str(work_dir)],
+            prepare_clean_repo_snapshot(bare_repo, base_commit, work_dir)
+
+        shutil.copy2(prompt_file, io_dir / "prompt.txt")
+        codex_dir = io_dir / "codex-home"
+        has_codex = write_sanitized_codex_home(
+            codex_dir,
+            source_codex_home=Path(args.codex_home).expanduser() if args.codex_home else None,
+            disable_web_search=True,
+        )
+        ateam_home_dir = io_dir / "ateam-home"
+        ateam_home_dir.mkdir(parents=True, exist_ok=True)
+
+        container_cmd = build_ateam_command(
+            ateam_bin="/opt/ateam-runtime/bin/ateam",
+            prompt_file=Path("/ateam-io/prompt.txt"),
+            cwd=Path("/testbed"),
+            trace_file=Path("/ateam-io/trace.jsonl"),
+            diff_file=Path("/ateam-io/patch.diff"),
+            args=args,
+        )
+        inner_shell = (
+            "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; "
+            'export PATH="/opt/ateam-runtime/bin:$PATH"; '
+            'export HOME="/ateam-io/ateam-home"; '
+            'export ATEAM_HOME="/ateam-io/ateam-home"; '
+            + ('export CODEX_HOME="/opt/ateam-codex-home"; ' if has_codex else "")
+            + "git config --global --add safe.directory /testbed >/dev/null 2>&1 || true; "
+            + " ".join(shlex.quote(c) for c in container_cmd)
+        )
+
+        safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", instance_id)[:40]
+        container_name = f"ateam-swebench-sbx-{safe_name}-{uuid.uuid4().hex[:8]}"
+        docker_cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "-v",
+            f"{work_dir}:/testbed",
+            "-v",
+            f"{io_dir}:/ateam-io",
+            "-v",
+            f"{runtime_dir}:/opt/ateam-runtime:ro",
+            "-w",
+            "/testbed",
+        ]
+        for host in GITHUB_SINKHOLE_HOSTS:
+            docker_cmd.extend(["--add-host", f"{host}:127.0.0.1"])
+        if has_codex:
+            docker_cmd.extend(["-v", f"{codex_dir}:/opt/ateam-codex-home"])
+
+        for env_key in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "NO_PROXY",
+        ):
+            val = os.environ.get(env_key)
+            if val and not _is_localhost_url(val):
+                docker_cmd.extend(["-e", env_key])
+
+        docker_cmd.extend([args.sandbox_image, "bash", "-lc", inner_shell])
+
+        try:
+            proc = subprocess.run(
+                docker_cmd,
                 capture_output=True,
                 text=True,
+                timeout=max(60, int(args.timeout) + 120),
             )
+            rc, stdout_text, stderr_text = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
+            rc = 124
+            stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr_text = (
+                (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+                + f"\n[sandbox-runner] Container hard timeout after {args.timeout + 120}s\n"
+            )
+        if (io_dir / "trace.jsonl").exists():
+            shutil.copy2(io_dir / "trace.jsonl", trace_file)
+        patch = ""
+        if (io_dir / "patch.diff").exists():
+            patch = (io_dir / "patch.diff").read_text(encoding="utf-8")
+        if not patch.strip():
+            fallback = subprocess.run(["git", "diff", "HEAD"], cwd=str(work_dir), capture_output=True, text=True)
+            if fallback.returncode == 0 and fallback.stdout.strip():
+                patch = fallback.stdout
+        diff_file.write_text(patch, encoding="utf-8")
+        return rc, stdout_text, stderr_text, patch
+    finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(io_dir, ignore_errors=True)
 
 
 def run_instance_docker(
@@ -244,33 +563,76 @@ def run_instance_docker(
     prompt_file: Path,
     trace_file: Path,
     diff_file: Path,
+    runtime_dir: Path | None,
     args: argparse.Namespace,
 ) -> tuple[int, str, str, str]:
     instance_id = str(instance["instance_id"])
+    instance_id_docker = instance_id.replace("__", "_1776_").lower()
     image = args.docker_image_template.format(
         instance_id=instance_id,
         instance_id_lower=instance_id.lower(),
+        instance_id_docker=instance_id_docker,
     )
+    ensure_docker_image(image)
     io_dir = Path(tempfile.mkdtemp(prefix=f"swebench-docker-{instance_id}-"))
     try:
         shutil.copy2(prompt_file, io_dir / "prompt.txt")
+        codex_dir = io_dir / "codex-home"
+        has_codex = write_sanitized_codex_home(
+            codex_dir,
+            source_codex_home=Path(args.codex_home).expanduser() if args.codex_home else None,
+            disable_web_search=True,
+        )
+        ateam_bin = "/opt/ateam-runtime/bin/ateam" if runtime_dir is not None else args.docker_ateam_bin
         container_cmd = build_ateam_command(
-            ateam_bin=args.docker_ateam_bin,
+            ateam_bin=ateam_bin,
             prompt_file=Path("/ateam-io/prompt.txt"),
             cwd=Path("/testbed"),
             trace_file=Path("/ateam-io/trace.jsonl"),
             diff_file=Path("/ateam-io/patch.diff"),
             args=args,
         )
+        inner_parts = [
+            "set -e",
+            "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy",
+            'export CONDA_DEFAULT_ENV="testbed"',
+            'export PATH="/opt/miniconda3/envs/testbed/bin:/opt/miniconda3/bin:/opt/ateam-runtime/bin:$PATH"',
+            'export ATEAM_HOME="/tmp/ateam-home"',
+            "mkdir -p /tmp/ateam-home",
+            "git config --global --add safe.directory /testbed >/dev/null 2>&1 || true",
+            "git -C /testbed for-each-ref --no-merged=HEAD --format='%(refname)' | xargs -r -n1 git -C /testbed update-ref -d >/dev/null 2>&1 || true",
+            "git -C /testbed reflog expire --expire=now --all >/dev/null 2>&1 || true",
+            'if [ "$(git -C /testbed rev-list --all --not HEAD | wc -l)" -ne 0 ]; then echo "[ERROR] Non-HEAD commits detected in /testbed" >&2; exit 97; fi',
+        ]
+        if has_codex:
+            inner_parts.append('export CODEX_HOME="/opt/ateam-codex-home"')
+        inner_shell = (
+            "; ".join(inner_parts)
+            + "; set +e; "
+            + " ".join(shlex.quote(c) for c in container_cmd)
+            + '; RC=$?; if [ ! -s /ateam-io/patch.diff ]; then git -C /testbed diff HEAD > /ateam-io/patch.diff 2>/dev/null || true; fi'
+            + "; rm -rf /opt/ateam-codex-home/* >/dev/null 2>&1 || true; chmod -R a+rwx /ateam-io >/dev/null 2>&1 || true; exit $RC"
+        )
+
+        safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", instance_id)[:40]
+        container_name = f"ateam-swebench-official-{safe_name}-{uuid.uuid4().hex[:8]}"
         docker_cmd = [
             "docker",
             "run",
             "--rm",
+            "--name",
+            container_name,
             "-v",
             f"{io_dir}:/ateam-io",
             "-w",
             "/testbed",
         ]
+        for host in GITHUB_SINKHOLE_HOSTS:
+            docker_cmd.extend(["--add-host", f"{host}:127.0.0.1"])
+        if runtime_dir is not None:
+            docker_cmd.extend(["-v", f"{runtime_dir}:/opt/ateam-runtime:ro"])
+        if has_codex:
+            docker_cmd.extend(["-v", f"{codex_dir}:/opt/ateam-codex-home"])
         if args.docker_ateam_mount:
             docker_cmd.extend(["-v", f"{Path(args.docker_ateam_mount).resolve()}:/opt/ateam:ro"])
         for env_key in (
@@ -282,24 +644,38 @@ def run_instance_docker(
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "OPENROUTER_API_KEY",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
             "NO_PROXY",
         ):
-            if os.environ.get(env_key):
+            val = os.environ.get(env_key)
+            if val and not _is_localhost_url(val):
                 docker_cmd.extend(["-e", env_key])
-        docker_cmd.append(image)
-        docker_cmd.extend(container_cmd)
+        docker_cmd.extend([image, "bash", "-lc", inner_shell])
 
-        proc = subprocess.run(docker_cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                docker_cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(60, int(args.timeout) + 120),
+            )
+            rc, stdout_text, stderr_text = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
+            rc = 124
+            stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr_text = (
+                (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+                + f"\n[docker-runner] Container hard timeout after {args.timeout + 120}s\n"
+            )
         if (io_dir / "trace.jsonl").exists():
             shutil.copy2(io_dir / "trace.jsonl", trace_file)
         patch = ""
         if (io_dir / "patch.diff").exists():
             patch = (io_dir / "patch.diff").read_text(encoding="utf-8")
             diff_file.write_text(patch, encoding="utf-8")
-        return proc.returncode, proc.stdout, proc.stderr, patch
+        return rc, stdout_text, stderr_text, patch
     finally:
+        subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
         shutil.rmtree(io_dir, ignore_errors=True)
 
 
@@ -340,14 +716,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--split", default="test", help="HuggingFace dataset split")
     parser.add_argument("--output-dir", required=True, help="Directory for predictions, traces, patches")
-    parser.add_argument("--mode", choices=("local", "docker"), default="local", help="Execution mode")
+    parser.add_argument(
+        "--mode",
+        choices=("local", "sandbox", "docker"),
+        default="local",
+        help="Execution mode: local (single-commit snapshot), sandbox (airtight Docker container), docker (per-instance SWE image)",
+    )
+    parser.add_argument(
+        "--sandbox-image",
+        default="docker.1ms.run/library/python:3.12.5-bookworm",
+        help="Base Docker image for --mode sandbox (must include git, bash, python3)",
+    )
+    parser.add_argument("--codex-home", default=None, help="Source CODEX_HOME for --mode sandbox/docker (default: $CODEX_HOME or ~/.codex)")
     parser.add_argument("--repo-cache", default="~/.cache/ateam-swebench/repos", help="Bare git repo cache")
+    parser.add_argument("--runtime-cache", default="~/.cache/ateam-tb", help="Cache dir for extracted ATeam sandbox/docker runtime")
     parser.add_argument("--ateam-bin", default="ateam", help="Local ateam CLI command (e.g. 'ateam' or 'node dist/cli/index.js')")
     parser.add_argument("--docker-ateam-bin", default="ateam", help="ateam CLI command inside Docker container")
     parser.add_argument("--docker-ateam-mount", default=None, help="Host ATeam repo path mounted to /opt/ateam")
     parser.add_argument(
         "--docker-image-template",
-        default="swebench/sweb.eval.x86_64.{instance_id_lower}:latest",
+        default="swebench/sweb.eval.x86_64.{instance_id_docker}:latest",
         help="SWE-bench Docker image template",
     )
     parser.add_argument("--model-name", default="ateam-tui", help="model_name_or_path recorded in predictions.jsonl")
@@ -381,7 +769,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     instances = load_instances(args.dataset, split=args.split, instance_ids=filter_ids, limit=args.limit)
 
     repo_cache = Path(args.repo_cache).expanduser().resolve()
+    runtime_cache = Path(args.runtime_cache).expanduser().resolve()
+    runtime_dir: Path | None = None
+    if args.mode in ("sandbox", "docker") and not args.dry_run:
+        runtime_dir = ensure_extracted_runtime_dir(cache_dir=runtime_cache)
+
     results_summary: list[dict[str, Any]] = []
+    if args.resume and (out_dir / "summary.json").exists():
+        try:
+            prev = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            if isinstance(prev, dict) and isinstance(prev.get("instances"), list):
+                results_summary = [
+                    r for r in prev["instances"]
+                    if isinstance(r, dict) and str(r.get("instance_id", "")) in completed_ids
+                ]
+        except json.JSONDecodeError:
+            pass
+
     write_lock = threading.Lock()
     total_instances = len(instances)
 
@@ -419,12 +823,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         prompt_file.write_text(build_prompt(instance), encoding="utf-8")
 
         if args.dry_run:
+            preview_bin = (
+                "/opt/ateam-runtime/bin/ateam"
+                if args.mode == "sandbox"
+                else (args.ateam_bin if args.mode == "local" else args.docker_ateam_bin)
+            )
             preview_cmd = build_ateam_command(
-                ateam_bin=args.ateam_bin if args.mode == "local" else args.docker_ateam_bin,
-                prompt_file=prompt_file,
-                cwd=Path("<worktree>" if args.mode == "local" else "/testbed"),
-                trace_file=trace_file,
-                diff_file=diff_file,
+                ateam_bin=preview_bin,
+                prompt_file=prompt_file if args.mode == "local" else Path("/ateam-io/prompt.txt"),
+                cwd=Path("<clean-snapshot>" if args.mode == "local" else "/testbed"),
+                trace_file=trace_file if args.mode == "local" else Path("/ateam-io/trace.jsonl"),
+                diff_file=diff_file if args.mode == "local" else Path("/ateam-io/patch.diff"),
                 args=args,
             )
             with write_lock:
@@ -454,12 +863,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_cache=repo_cache,
                 args=args,
             )
+        elif args.mode == "sandbox":
+            assert runtime_dir is not None
+            exit_code, stdout_text, stderr_text, patch = run_instance_sandbox(
+                instance,
+                prompt_file=prompt_file,
+                trace_file=trace_file,
+                diff_file=diff_file,
+                repo_cache=repo_cache,
+                runtime_dir=runtime_dir,
+                args=args,
+            )
         else:
             exit_code, stdout_text, stderr_text, patch = run_instance_docker(
                 instance,
                 prompt_file=prompt_file,
                 trace_file=trace_file,
                 diff_file=diff_file,
+                runtime_dir=runtime_dir,
                 args=args,
             )
 
@@ -499,14 +920,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
     worker_count = max(1, int(args.workers))
-    if worker_count == 1 or args.dry_run:
-        for idx, instance in pending:
-            process_one(idx, instance)
-    else:
-        with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            futures = [pool.submit(process_one, idx, inst) for idx, inst in pending]
-            for fut in as_completed(futures):
-                fut.result()
+    remaining_queue = list(pending)
+    for pass_num in range(1, 4):
+        if not remaining_queue:
+            break
+        if pass_num > 1:
+            print(
+                f"\n[retry pass {pass_num}] Retrying {len(remaining_queue)} instance(s) that hit transient errors...",
+                flush=True,
+            )
+            time.sleep(15)
+        failed_in_pass: list[tuple[int, dict[str, Any]]] = []
+        if worker_count == 1 or args.dry_run:
+            for idx, instance in remaining_queue:
+                try:
+                    process_one(idx, instance)
+                except Exception as exc:
+                    print(
+                        f"[{idx}/{total_instances}] {instance['instance_id']}: ERROR ({exc}); will retry",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    failed_in_pass.append((idx, instance))
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                future_map = {
+                    pool.submit(process_one, idx, inst): (idx, inst)
+                    for idx, inst in remaining_queue
+                }
+                for fut in as_completed(future_map):
+                    idx, inst = future_map[fut]
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        print(
+                            f"[{idx}/{total_instances}] {inst['instance_id']}: ERROR ({exc}); will retry",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        failed_in_pass.append((idx, inst))
+        remaining_queue = failed_in_pass
+
+    if remaining_queue:
+        print(
+            f"\n[ERROR] {len(remaining_queue)} instance(s) still failed after 3 passes: "
+            f"{[inst['instance_id'] for _, inst in remaining_queue]}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     flush_summary()
 
@@ -516,7 +977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"  python -m swebench.harness.run_evaluation \\\n"
             f"    --dataset_name {args.dataset} \\\n"
             f"    --predictions_path {predictions_path} \\\n"
-            f"    --max_workers 4 \\\n"
+            f"    --max_workers 2 \\\n"
             f"    --run_id {out_dir.name}"
         )
     return 0

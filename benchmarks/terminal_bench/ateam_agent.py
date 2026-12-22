@@ -3,12 +3,13 @@
 Terminal-Bench / Harbor adapter for ATeam-TUI (`ateam run`).
 
 Usage with Terminal-Bench:
-    tb run \\
+    PYTHONPATH=. tb run \\
       --dataset terminal-bench-core==0.1.1 \\
       --agent-import-path benchmarks.terminal_bench.ateam_agent:ATeamTerminalBenchAgent \\
       --agent-kwarg planner=codex \\
       --agent-kwarg worker=codex \\
-      --agent-kwarg timeout_seconds=900
+      --agent-kwarg reviewer=codex \\
+      --agent-kwarg timeout_seconds=600
 
 Standalone smoke test (no Docker required):
     python3 benchmarks/terminal_bench/ateam_agent.py \\
@@ -22,15 +23,21 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
+import io
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
-import sys
+import tarfile
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 # Optional Terminal-Bench imports so this module works both inside `tb run`
 # and standalone without installing `terminal-bench`.
@@ -68,6 +75,318 @@ DEFAULT_PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
     "HTTPS_PROXY",
     "NO_PROXY",
 )
+
+PROXY_ENV_KEYS: frozenset[str] = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+)
+
+CONTAINER_RUNTIME_DIR = "/opt/ateam-runtime"
+CONTAINER_ATEAM_HOME = "/opt/ateam-home"
+CONTAINER_CODEX_HOME = "/opt/ateam-codex-home"
+
+_BUNDLE_THREAD_LOCK = threading.Lock()
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "off", ""}:
+        return False
+    return default
+
+
+def _parse_optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
+
+
+def _is_localhost_url(value: str) -> bool:
+    lowered = value.strip().lower()
+    return any(
+        host in lowered
+        for host in ("127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0")
+    )
+
+
+def _resolve_repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _resolve_host_node() -> Path:
+    found = shutil.which("node")
+    if found:
+        return Path(found).resolve()
+    raise FileNotFoundError("Could not locate host `node` binary on PATH")
+
+
+def _resolve_host_codex_acp_dir() -> Path | None:
+    found = shutil.which("codex-acp")
+    if not found:
+        return None
+    resolved = Path(found).resolve()
+    # Expected layout: .../@agentclientprotocol/codex-acp/dist/index.js
+    candidate = resolved.parent.parent
+    if (candidate / "package.json").exists() and (candidate / "dist" / "index.js").exists():
+        return candidate
+    return None
+
+
+def _resolve_host_libatomic() -> Path | None:
+    for candidate in (
+        Path("/lib/x86_64-linux-gnu/libatomic.so.1"),
+        Path("/usr/lib/x86_64-linux-gnu/libatomic.so.1"),
+        Path("/lib/aarch64-linux-gnu/libatomic.so.1"),
+        Path("/usr/lib/aarch64-linux-gnu/libatomic.so.1"),
+    ):
+        if candidate.exists():
+            return candidate.resolve()
+    return None
+
+
+def _tar_add_bytes(
+    tf: tarfile.TarFile,
+    arcname: str,
+    data: bytes,
+    mode: int = 0o644,
+) -> None:
+    info = tarfile.TarInfo(name=arcname)
+    info.size = len(data)
+    info.mode = mode
+    info.mtime = int(time.time())
+    tf.addfile(info, io.BytesIO(data))
+
+
+def _tar_add_file_deref(
+    tf: tarfile.TarFile,
+    src: Path,
+    arcname: str,
+    mode: int | None = None,
+) -> None:
+    real = src.resolve()
+    st = real.stat()
+    info = tarfile.TarInfo(name=arcname)
+    info.size = st.st_size
+    info.mode = mode if mode is not None else (st.st_mode & 0o777)
+    info.mtime = int(st.st_mtime)
+    with real.open("rb") as fp:
+        tf.addfile(info, fp)
+
+
+def _tar_add_tree_preserve_symlinks(
+    tf: tarfile.TarFile,
+    src_root: Path,
+    arc_prefix: str,
+    exclude_names: frozenset[str] = frozenset({".cache", "__pycache__"}),
+) -> None:
+    for root, dirs, files in os.walk(src_root, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in exclude_names]
+        rel_root = Path(root).relative_to(src_root)
+        arc_dir = arc_prefix if str(rel_root) == "." else f"{arc_prefix}/{rel_root.as_posix()}"
+
+        # Add symlinked directories as symlink entries instead of descending.
+        non_link_dirs: list[str] = []
+        for d in dirs:
+            dpath = Path(root) / d
+            if dpath.is_symlink():
+                info = tf.gettarinfo(str(dpath), arcname=f"{arc_dir}/{d}")
+                tf.addfile(info)
+            else:
+                non_link_dirs.append(d)
+        dirs[:] = non_link_dirs
+
+        for fname in files:
+            if fname in exclude_names:
+                continue
+            fpath = Path(root) / fname
+            arcname = f"{arc_dir}/{fname}"
+            if fpath.is_symlink():
+                info = tf.gettarinfo(str(fpath), arcname=arcname)
+                tf.addfile(info)
+            elif fpath.is_file():
+                info = tf.gettarinfo(str(fpath), arcname=arcname)
+                with fpath.open("rb") as fp:
+                    tf.addfile(info, fp)
+
+
+def _runtime_bundle_fingerprint(
+    repo_root: Path,
+    node_bin: Path,
+    codex_acp_dir: Path | None,
+) -> dict[str, Any]:
+    ateam_entry = repo_root / "dist" / "cli" / "index.js"
+    fp: dict[str, Any] = {
+        "schema": 2,
+        "node_path": str(node_bin),
+        "node_size": node_bin.stat().st_size,
+        "node_mtime": int(node_bin.stat().st_mtime),
+        "ateam_entry_size": ateam_entry.stat().st_size,
+        "ateam_entry_mtime": int(ateam_entry.stat().st_mtime),
+        "codex_acp_dir": str(codex_acp_dir) if codex_acp_dir else None,
+    }
+    if codex_acp_dir is not None:
+        entry = codex_acp_dir / "dist" / "index.js"
+        fp["codex_acp_size"] = entry.stat().st_size
+        fp["codex_acp_mtime"] = int(entry.stat().st_mtime)
+    return fp
+
+
+def ensure_runtime_bundle(
+    cache_dir: Path | None = None,
+    include_codex_acp: bool = True,
+) -> Path:
+    """
+    Build (or reuse) a self-contained runtime tar archive containing Node,
+    ATeam-TUI (`dist/` + `node_modules/`), and `@agentclientprotocol/codex-acp`
+    for fast `put_archive` injection into Terminal-Bench containers.
+
+    Contains NO secrets or user config files.
+    """
+    repo_root = _resolve_repo_root()
+    if not (repo_root / "dist" / "cli" / "index.js").exists():
+        raise FileNotFoundError(
+            f"ATeam build output missing at {repo_root / 'dist' / 'cli' / 'index.js'}. Run `pnpm build` first."
+        )
+    node_bin = _resolve_host_node()
+    codex_acp_dir = _resolve_host_codex_acp_dir() if include_codex_acp else None
+    libatomic = _resolve_host_libatomic()
+
+    resolved_cache = (cache_dir or (Path.home() / ".cache" / "ateam-tb")).expanduser().resolve()
+    resolved_cache.mkdir(parents=True, exist_ok=True)
+    bundle_path = resolved_cache / "ateam-runtime-bundle.tar"
+    meta_path = resolved_cache / "ateam-runtime-bundle.meta.json"
+    lock_path = resolved_cache / "ateam-runtime-bundle.lock"
+
+    expected_fp = _runtime_bundle_fingerprint(repo_root, node_bin, codex_acp_dir)
+
+    with _BUNDLE_THREAD_LOCK:
+        with lock_path.open("w", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                if bundle_path.exists() and meta_path.exists():
+                    try:
+                        existing_fp = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if existing_fp == expected_fp:
+                            return bundle_path
+                    except json.JSONDecodeError:
+                        pass
+
+                tmp_bundle = resolved_cache / f".ateam-runtime-bundle.{os.getpid()}.tmp.tar"
+                ateam_wrapper = (
+                    "#!/bin/sh\n"
+                    f'export PATH="{CONTAINER_RUNTIME_DIR}/bin:$PATH"\n'
+                    f'if ! "{CONTAINER_RUNTIME_DIR}/bin/node" -v >/dev/null 2>&1; then\n'
+                    f'  export LD_LIBRARY_PATH="{CONTAINER_RUNTIME_DIR}/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n'
+                    "fi\n"
+                    f'exec "{CONTAINER_RUNTIME_DIR}/bin/node" "{CONTAINER_RUNTIME_DIR}/ateam/dist/cli/index.js" "$@"\n'
+                ).encode("utf-8")
+                codex_acp_wrapper = (
+                    "#!/bin/sh\n"
+                    f'export PATH="{CONTAINER_RUNTIME_DIR}/bin:$PATH"\n'
+                    f'if ! "{CONTAINER_RUNTIME_DIR}/bin/node" -v >/dev/null 2>&1; then\n'
+                    f'  export LD_LIBRARY_PATH="{CONTAINER_RUNTIME_DIR}/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n'
+                    "fi\n"
+                    f'exec "{CONTAINER_RUNTIME_DIR}/bin/node" "{CONTAINER_RUNTIME_DIR}/codex-acp/dist/index.js" "$@"\n'
+                ).encode("utf-8")
+
+                with tarfile.open(tmp_bundle, "w") as tf:
+                    _tar_add_file_deref(tf, node_bin, "bin/node", mode=0o755)
+                    _tar_add_bytes(tf, "bin/ateam", ateam_wrapper, mode=0o755)
+                    if libatomic is not None:
+                        _tar_add_file_deref(tf, libatomic, "lib/libatomic.so.1", mode=0o644)
+
+                    _tar_add_file_deref(tf, repo_root / "package.json", "ateam/package.json", mode=0o644)
+                    _tar_add_tree_preserve_symlinks(tf, repo_root / "dist", "ateam/dist")
+                    _tar_add_tree_preserve_symlinks(tf, repo_root / "node_modules", "ateam/node_modules")
+
+                    if codex_acp_dir is not None:
+                        _tar_add_bytes(tf, "bin/codex-acp", codex_acp_wrapper, mode=0o755)
+                        _tar_add_file_deref(
+                            tf,
+                            codex_acp_dir / "package.json",
+                            "codex-acp/package.json",
+                            mode=0o644,
+                        )
+                        _tar_add_tree_preserve_symlinks(tf, codex_acp_dir / "dist", "codex-acp/dist")
+                        if (codex_acp_dir / "node_modules").exists():
+                            _tar_add_tree_preserve_symlinks(
+                                tf,
+                                codex_acp_dir / "node_modules",
+                                "codex-acp/node_modules",
+                            )
+
+                os.replace(tmp_bundle, bundle_path)
+                meta_path.write_text(json.dumps(expected_fp, indent=2) + "\n", encoding="utf-8")
+                return bundle_path
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def build_sanitized_codex_home_tar(
+    source_codex_home: Path | None = None,
+    disable_web_search: bool = True,
+) -> bytes | None:
+    """
+    Build an in-memory tar archive of sanitized Codex configuration for container
+    injection. Strips host-specific `[mcp_servers.*]`, `[projects.*]`, and `[tui]`
+    sections, sets container-safe `sandbox_mode = "danger-full-access"` and
+    `approval_policy = "never"`, and optionally disables web search.
+
+    Returns None if no source `~/.codex/config.toml` exists.
+    """
+    if source_codex_home is None:
+        env_home = os.environ.get("CODEX_HOME")
+        source_codex_home = Path(env_home).expanduser() if env_home else (Path.home() / ".codex")
+
+    config_src = source_codex_home / "config.toml"
+    if not config_src.exists():
+        return None
+
+    raw = config_src.read_text(encoding="utf-8")
+    out_lines: list[str] = []
+    if disable_web_search:
+        out_lines.append('web_search = "disabled"')
+    out_lines.append('sandbox_mode = "danger-full-access"')
+    out_lines.append('approval_policy = "never"')
+
+    skip_section = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            sec = stripped[1:-1].strip()
+            skip_section = (
+                sec.startswith("mcp_servers")
+                or sec.startswith("projects")
+                or sec == "tui"
+            )
+        if skip_section:
+            continue
+        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy)\s*=", line):
+            continue
+        out_lines.append(line)
+
+    sanitized_config = ("\n".join(out_lines) + "\n").encode("utf-8")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        _tar_add_bytes(tf, "config.toml", sanitized_config, mode=0o600)
+        for fname in ("cc-switch-model-catalog.json", "auth.json", "models.json"):
+            src = source_codex_home / fname
+            if src.exists() and src.is_file():
+                _tar_add_bytes(tf, fname, src.read_bytes(), mode=0o600)
+    return buf.getvalue()
+
+
+def _single_file_tar(filename: str, data: bytes, mode: int = 0o644) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        _tar_add_bytes(tf, filename, data, mode=mode)
+    return buf.getvalue()
 
 
 def build_ateam_run_command(
@@ -200,12 +519,17 @@ class ATeamTerminalBenchAgent(BaseAgent):
         reviewer: str | None = None,
         planner_model: str | None = None,
         worker_model: str | None = None,
-        disable_reviewer: bool = False,
-        max_concurrency: int | None = None,
-        max_retries: int | None = None,
-        timeout_seconds: int = 900,
+        disable_reviewer: bool | str = False,
+        max_concurrency: int | str | None = None,
+        max_retries: int | str | None = None,
+        timeout_seconds: int | str = 600,
         permission: str = "allow",
         workspace: str = "shared",
+        bootstrap_runtime: bool | str = True,
+        disable_web_search: bool | str = True,
+        codex_home: str | None = None,
+        runtime_cache_dir: str | None = None,
+        verbose: bool | str = False,
         env_vars: Sequence[str] = DEFAULT_PASSTHROUGH_ENV_VARS,
         **kwargs: Any,
     ) -> None:
@@ -216,25 +540,95 @@ class ATeamTerminalBenchAgent(BaseAgent):
         self.reviewer = reviewer
         self.planner_model = planner_model
         self.worker_model = worker_model
-        self.disable_reviewer = bool(disable_reviewer)
-        self.max_concurrency = max_concurrency
-        self.max_retries = max_retries
+        self.disable_reviewer = _parse_bool(disable_reviewer, default=False)
+        self.max_concurrency = _parse_optional_int(max_concurrency)
+        self.max_retries = _parse_optional_int(max_retries)
         self.timeout_seconds = int(timeout_seconds)
         self.permission = permission
         self.workspace = workspace
+        self.bootstrap_runtime = _parse_bool(bootstrap_runtime, default=True)
+        self.disable_web_search = _parse_bool(disable_web_search, default=True)
+        self.codex_home = Path(codex_home).expanduser() if codex_home else None
+        self.runtime_cache_dir = Path(runtime_cache_dir).expanduser() if runtime_cache_dir else None
+        self.verbose = _parse_bool(verbose, default=False)
         self.env_vars = tuple(env_vars)
 
     @staticmethod
     def name() -> str:
         return "ateam-tui"
 
-    def _collect_env_exports(self) -> str:
+    def _uses_codex(self) -> bool:
+        roles = (self.planner, self.worker, None if self.disable_reviewer else self.reviewer)
+        # Default worker/reviewer in ATeam is codex, so assume codex unless all explicit roles are non-codex.
+        return any(role in (None, "codex") for role in roles)
+
+    def _collect_env_exports(self, for_container: bool = False) -> str:
         exports: list[str] = []
         for var in self.env_vars:
             val = os.environ.get(var)
-            if val:
-                exports.append(f"export {var}={shlex.quote(val)}")
+            if not val:
+                continue
+            if for_container and var in PROXY_ENV_KEYS and _is_localhost_url(val):
+                # Host localhost proxies (e.g. 127.0.0.1:7897) are unreachable inside Docker containers.
+                continue
+            exports.append(f"export {var}={shlex.quote(val)}")
         return "; ".join(exports)
+
+    def _bootstrap_container(self, session: Any) -> tuple[str, bool]:
+        """
+        Ensure `ateam`, `node`, `codex-acp`, and sanitized Codex config are present
+        inside the container. Returns `(ateam_bin_in_container, injected_codex_home)`.
+        """
+        container = session.container
+        uses_codex = self._uses_codex()
+        user = str(getattr(session, "_user", "") or "").strip()
+
+        ateam_bin_in_container = self.ateam_bin
+        injected_codex_home = False
+
+        # Check if container already has ateam (and codex-acp if needed).
+        need_runtime = False
+        if self.bootstrap_runtime:
+            check_cmd = f"command -v {shlex.quote(self.ateam_bin)} >/dev/null 2>&1"
+            if uses_codex:
+                check_cmd += " && command -v codex-acp >/dev/null 2>&1"
+            probe = container.exec_run(["sh", "-c", check_cmd])
+            need_runtime = int(getattr(probe, "exit_code", 1)) != 0
+
+        mkdir_res = container.exec_run(
+            ["mkdir", "-p", CONTAINER_RUNTIME_DIR, CONTAINER_ATEAM_HOME, CONTAINER_CODEX_HOME]
+        )
+        if int(getattr(mkdir_res, "exit_code", 1)) != 0:
+            raise RuntimeError(f"Failed to create runtime directories in container: {mkdir_res.output!r}")
+
+        if need_runtime:
+            bundle_path = ensure_runtime_bundle(
+                cache_dir=self.runtime_cache_dir,
+                include_codex_acp=uses_codex,
+            )
+            with bundle_path.open("rb") as fp:
+                ok = container.put_archive(CONTAINER_RUNTIME_DIR, fp)
+            if not ok:
+                raise RuntimeError("Failed to upload ATeam runtime bundle into container")
+            container.exec_run(["chmod", "-R", "a+rX", CONTAINER_RUNTIME_DIR])
+            ateam_bin_in_container = f"{CONTAINER_RUNTIME_DIR}/bin/ateam"
+
+        if uses_codex:
+            codex_tar = build_sanitized_codex_home_tar(
+                source_codex_home=self.codex_home,
+                disable_web_search=self.disable_web_search,
+            )
+            if codex_tar is not None:
+                ok = container.put_archive(CONTAINER_CODEX_HOME, codex_tar)
+                if not ok:
+                    raise RuntimeError("Failed to upload sanitized Codex configuration into container")
+                injected_codex_home = True
+
+        if user:
+            container.exec_run(["chown", "-R", user, CONTAINER_ATEAM_HOME, CONTAINER_CODEX_HOME])
+        container.exec_run(["chmod", "700", CONTAINER_CODEX_HOME])
+
+        return ateam_bin_in_container, injected_codex_home
 
     def perform_task(
         self,
@@ -245,8 +639,8 @@ class ATeamTerminalBenchAgent(BaseAgent):
         """
         Execute a Terminal-Bench task inside the provided container `session`.
 
-        Supports both tmux-based `TerminalSession` (`send_keys`) and
-        container-exec sessions (`exec` / `execute_command`).
+        Supports container-exec sessions (`session.container.exec_run`) with
+        automatic runtime + config bootstrapping, and falls back to tmux `send_keys`.
         """
         log_dir = Path(logging_dir) if logging_dir else Path(tempfile.mkdtemp(prefix="ateam-tb-"))
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -254,60 +648,96 @@ class ATeamTerminalBenchAgent(BaseAgent):
         container_prompt = "/tmp/ateam-tb-prompt.txt"
         container_trace = "/tmp/ateam-tb-trace.jsonl"
         container_summary = "/tmp/ateam-tb-summary.json"
-        encoded_prompt = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
+        has_container_exec = hasattr(session, "container") and hasattr(session.container, "exec_run")
 
-        ateam_argv = build_ateam_run_command(
-            prompt_file=container_prompt,
-            cwd=".",
-            trace_file=container_trace,
-            ateam_bin=self.ateam_bin,
-            planner=self.planner,
-            worker=self.worker,
-            reviewer=self.reviewer,
-            planner_model=self.planner_model,
-            worker_model=self.worker_model,
-            disable_reviewer=self.disable_reviewer,
-            max_concurrency=self.max_concurrency,
-            max_retries=self.max_retries,
-            timeout_seconds=self.timeout_seconds,
-            permission=self.permission,
-            workspace=self.workspace,
-        )
-        ateam_cmd = " ".join(shlex.quote(part) for part in ateam_argv)
-        env_prefix = self._collect_env_exports()
-        shell_script = (
-            f"printf %s {shlex.quote(encoded_prompt)} | base64 -d > {container_prompt} && "
-            f"{(env_prefix + '; ') if env_prefix else ''}"
-            f"{ateam_cmd} > {container_summary}"
-        )
+        ateam_bin_to_use = self.ateam_bin
+        injected_codex_home = False
 
-        # Dispatch via session API (container exec preferred, fallback to tmux send_keys).
-        if hasattr(session, "container") and hasattr(session.container, "exec_run"):
-            exec_res = session.container.exec_run(["bash", "-lc", shell_script], demux=True)
-            exit_code = int(getattr(exec_res, "exit_code", 1))
-            output = getattr(exec_res, "output", (b"", b""))
-            stdout_bytes, stderr_bytes = output if isinstance(output, tuple) else (output or b"", b"")
-            if stderr_bytes:
-                (log_dir / "ateam-stderr.log").write_bytes(stderr_bytes)
-            summary_raw = self._read_container_file(session, container_summary) or stdout_bytes.decode(
-                "utf-8", errors="replace"
+        try:
+            if has_container_exec:
+                ateam_bin_to_use, injected_codex_home = self._bootstrap_container(session)
+                prompt_tar = _single_file_tar("ateam-tb-prompt.txt", instruction.encode("utf-8"), mode=0o644)
+                session.container.put_archive("/tmp", prompt_tar)
+
+            ateam_argv = build_ateam_run_command(
+                prompt_file=container_prompt,
+                cwd=".",
+                trace_file=container_trace,
+                ateam_bin=ateam_bin_to_use,
+                planner=self.planner,
+                worker=self.worker,
+                reviewer=self.reviewer,
+                planner_model=self.planner_model,
+                worker_model=self.worker_model,
+                disable_reviewer=self.disable_reviewer,
+                max_concurrency=self.max_concurrency,
+                max_retries=self.max_retries,
+                timeout_seconds=self.timeout_seconds,
+                permission=self.permission,
+                workspace=self.workspace,
+                verbose=self.verbose,
             )
-            trace_raw = self._read_container_file(session, container_trace)
-        elif hasattr(session, "send_keys"):
-            session.send_keys([shell_script, "Enter"], block=True, max_timeout_sec=self.timeout_seconds + 30)
-            summary_raw = self._read_container_file(session, container_summary) or ""
-            trace_raw = self._read_container_file(session, container_trace)
-            exit_code = 0
-        else:
-            raise TypeError(f"Unsupported Terminal-Bench session object: {type(session)!r}")
+            ateam_cmd = " ".join(shlex.quote(part) for part in ateam_argv)
+            env_prefix = self._collect_env_exports(for_container=has_container_exec)
 
-        trace_path = log_dir / "ateam-trajectory.jsonl"
-        if trace_raw is not None:
-            trace_path.write_text(trace_raw, encoding="utf-8")
-        if summary_raw:
-            (log_dir / "ateam-summary.json").write_text(summary_raw, encoding="utf-8")
+            if has_container_exec:
+                env_setup = [
+                    "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy",
+                    f'export PATH="{CONTAINER_RUNTIME_DIR}/bin:$PATH"',
+                    f'export ATEAM_HOME="{CONTAINER_ATEAM_HOME}"',
+                ]
+                if injected_codex_home:
+                    env_setup.append(f'export CODEX_HOME="{CONTAINER_CODEX_HOME}"')
+                if env_prefix:
+                    env_setup.append(env_prefix)
 
-        return self._build_agent_result(summary_raw, trace_path, exit_code)
+                shell_script = "; ".join(env_setup) + f"; {ateam_cmd} > {container_summary}"
+                exec_kwargs: dict[str, Any] = {"demux": True}
+                user = str(getattr(session, "_user", "") or "").strip()
+                if user:
+                    exec_kwargs["user"] = user
+                exec_res = session.container.exec_run(["bash", "-lc", shell_script], **exec_kwargs)
+                exit_code = int(getattr(exec_res, "exit_code", 1))
+                output = getattr(exec_res, "output", (b"", b""))
+                stdout_bytes, stderr_bytes = output if isinstance(output, tuple) else (output or b"", b"")
+                if stderr_bytes:
+                    (log_dir / "ateam-stderr.log").write_bytes(stderr_bytes)
+                summary_raw = self._read_container_file(session, container_summary) or stdout_bytes.decode(
+                    "utf-8", errors="replace"
+                )
+                trace_raw = self._read_container_file(session, container_trace)
+            elif hasattr(session, "send_keys"):
+                encoded_prompt = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
+                shell_script = (
+                    f"printf %s {shlex.quote(encoded_prompt)} | base64 -d > {container_prompt} && "
+                    f"{(env_prefix + '; ') if env_prefix else ''}"
+                    f"{ateam_cmd} > {container_summary}"
+                )
+                session.send_keys(
+                    [shell_script, "Enter"],
+                    block=True,
+                    max_timeout_sec=self.timeout_seconds + 30,
+                )
+                summary_raw = self._read_container_file(session, container_summary) or ""
+                trace_raw = self._read_container_file(session, container_trace)
+                exit_code = 0
+            else:
+                raise TypeError(f"Unsupported Terminal-Bench session object: {type(session)!r}")
+
+            trace_path = log_dir / "ateam-trajectory.jsonl"
+            if trace_raw is not None:
+                trace_path.write_text(trace_raw, encoding="utf-8")
+            if summary_raw:
+                (log_dir / "ateam-summary.json").write_text(summary_raw, encoding="utf-8")
+
+            return self._build_agent_result(summary_raw, trace_path, exit_code)
+        finally:
+            # Remove injected credentials from the container once the task finishes.
+            if has_container_exec and injected_codex_home:
+                try:
+                    session.container.exec_run(["rm", "-rf", CONTAINER_CODEX_HOME])
+                except Exception:
+                    pass
 
     @staticmethod
     def _read_container_file(session: Any, path: str) -> str | None:
@@ -360,6 +790,7 @@ def run_local_smoke(args: argparse.Namespace) -> int:
         ateam_bin=args.ateam_bin,
         planner=args.planner,
         worker=args.worker,
+        reviewer=args.reviewer,
         planner_model=args.planner_model,
         worker_model=args.worker_model,
         disable_reviewer=args.no_reviewer,
@@ -400,6 +831,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ateam-bin", default="ateam", help="Path or command for ateam CLI")
     parser.add_argument("--planner", default=None, help="Override planner harness")
     parser.add_argument("--worker", default=None, help="Override worker harness")
+    parser.add_argument("--reviewer", default=None, help="Override reviewer harness")
     parser.add_argument("--planner-model", default=None, help="Override planner model")
     parser.add_argument("--worker-model", default=None, help="Override worker model")
     parser.add_argument("--no-reviewer", action="store_true", help="Disable reviewer stage")
