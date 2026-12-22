@@ -45,7 +45,8 @@ export const orchestrationConfigSchema = z
     taskTimeoutSeconds: z.number().int().min(1).max(86_400).default(1_800),
     runBudgetUSD: z.number().finite().positive().optional(),
     reviewPolicy: reviewPolicySchema.optional(),
-    fastPath: z.boolean().optional()
+    fastPath: z.boolean().optional(),
+    harnessPool: z.boolean().optional()
   })
   .strict();
 

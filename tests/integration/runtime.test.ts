@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -136,8 +136,111 @@ describe("ATeam runtime", () => {
       expect(events.some((event) => event.type === "plan.created")).toBe(true);
       expect(events.some((event) => event.type === "review.finished")).toBe(true);
       expect(runtime.store.listRuns()).toHaveLength(1);
+      const poolStats = runtime.harnessPoolStats?.();
+      expect(poolStats).toBeDefined();
+      expect(poolStats?.misses).toBe(1);
+      expect(poolStats?.hits).toBeGreaterThanOrEqual(2);
+      expect(poolStats?.active).toBe(0);
+      expect(poolStats?.idle).toBe(1);
     } finally {
       await runtime.close();
+    }
+    expect(runtime.harnessPoolStats?.().idle).toBe(0);
+    expect(runtime.harnessPoolStats?.().active).toBe(0);
+  });
+
+  it("reuses one pooled ACP process across turns and terminates it cleanly on runtime.close()", async () => {
+    const cwd = await createTempDir();
+    const traceFile = join(cwd, "fake-agent-trace.jsonl");
+    const tsxCli = resolve(process.cwd(), "node_modules/tsx/dist/cli.mjs");
+    const fakeAgent = resolve(process.cwd(), "src/testing/fake-acp-agent.ts");
+    const fake: HarnessDescriptor = {
+      id: "fake-pooled",
+      name: "Fake pooled team agent",
+      command: process.execPath,
+      args: [tsxCli, fakeAgent],
+      env: {
+        FAKE_ACP_TEAM_MODE: "1",
+        FAKE_ACP_AGENT_TRACE_FILE: traceFile
+      },
+      roles: ["planner", "worker", "researcher", "coder", "reviewer"],
+      protocol: "acp-v1"
+    };
+    const config = parseConfig({
+      planner: { harness: "fake-pooled" },
+      workers: { researcher: { harness: "fake-pooled" } },
+      reviewer: { harness: "fake-pooled" },
+      defaultWorker: { harness: "fake-pooled" },
+      orchestration: {
+        maxConcurrency: 2,
+        maxRetries: 0,
+        maxNestedDepth: 1,
+        taskTimeoutSeconds: 30
+      },
+      workspace: {
+        mode: "readonly",
+        autoMerge: false,
+        cleanup: true
+      }
+    });
+
+    const runtime = createRuntime({
+      cwd,
+      config,
+      customHarnesses: [fake],
+      permissionHandler: () => "allow",
+      events: new CallbackEventEmitter(() => undefined)
+    });
+
+    try {
+      const result = await runtime.orchestrator.run("verify pooled child lifecycle", cwd);
+      expect(result.status).toBe("completed");
+      expect(runtime.harnessPoolStats?.()).toMatchObject({
+        misses: 1,
+        active: 0,
+        idle: 1
+      });
+      expect(runtime.harnessPoolStats?.().hits).toBeGreaterThanOrEqual(2);
+    } finally {
+      await runtime.close();
+    }
+
+    const traceRecords = (await readFile(traceFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { event: string; pid?: number });
+    const starts = traceRecords.filter((record) => record.event === "start");
+    expect(starts).toHaveLength(1);
+    const childPid = starts[0]?.pid;
+    expect(typeof childPid).toBe("number");
+
+    // Verify zero leaked child process after runtime.close()
+    const isAlive = (): boolean => {
+      try {
+        process.kill(childPid as number, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline && isAlive()) {
+      await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 20));
+    }
+    expect(isAlive()).toBe(false);
+
+    // Disabling harness pool via enableHarnessPool: false omits pool stats
+    const unpooled = createRuntime({
+      cwd,
+      config,
+      customHarnesses: [fake],
+      enableHarnessPool: false,
+      events: new CallbackEventEmitter(() => undefined)
+    });
+    try {
+      expect(unpooled.harnessPoolStats).toBeUndefined();
+    } finally {
+      await unpooled.close();
     }
   });
 });
