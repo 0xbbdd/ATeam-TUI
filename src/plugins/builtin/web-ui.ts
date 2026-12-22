@@ -318,6 +318,145 @@ async function handleRequest(
       sendJson(response, accepted ? 202 : 409, { accepted });
       return;
     }
+    if (request.method === "POST" && url.pathname === "/api/steer") {
+      const body = await readJson(request);
+      const text = requiredString(body, "text").trim();
+      if (text.length === 0) {
+        sendJson(response, 400, { error: 'Field "text" must be a non-empty string.' });
+        return;
+      }
+      if (!bridge.steer) {
+        sendJson(response, 501, { error: "Steer is not available." });
+        return;
+      }
+      const accepted = bridge.steer(text);
+      sendJson(response, 200, { ok: true, accepted });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/queue") {
+      const body = await readJson(request);
+      const text = requiredString(body, "text").trim();
+      if (text.length === 0) {
+        sendJson(response, 400, { error: 'Field "text" must be a non-empty string.' });
+        return;
+      }
+      if (!bridge.queue) {
+        sendJson(response, 501, { error: "Prompt queue is not available." });
+        return;
+      }
+      const accepted = bridge.queue(text);
+      sendJson(response, 200, {
+        ok: true,
+        accepted,
+        queuedCount: bridge.state().queuedPrompts.length
+      });
+      return;
+    }
+    if (request.method === "DELETE" && url.pathname === "/api/queue") {
+      const cleared = bridge.clearQueue
+        ? bridge.clearQueue()
+        : bridge.store.clearQueuedPrompts();
+      sendJson(response, 200, { ok: true, cleared });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/worker/select") {
+      const body = await readJson(request);
+      const taskId = requiredString(body, "taskId").trim();
+      if (taskId.length === 0) {
+        sendJson(response, 400, { error: 'Field "taskId" must be a non-empty string.' });
+        return;
+      }
+      if (!bridge.selectWorker) {
+        sendJson(response, 501, { error: "Worker selection is not available." });
+        return;
+      }
+      const selected = bridge.selectWorker(taskId);
+      sendJson(response, 200, { ok: true, selected, taskId });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/worker/planner") {
+      if (bridge.returnToPlanner) {
+        bridge.returnToPlanner();
+      } else {
+        bridge.store.setActiveTarget({ kind: "planner" });
+      }
+      sendJson(response, 200, { ok: true, target: bridge.state().activeTarget });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/worker/message") {
+      const body = await readJson(request);
+      const taskId = requiredString(body, "taskId").trim();
+      const message = requiredString(body, "message").trim();
+      if (taskId.length === 0 || message.length === 0) {
+        sendJson(response, 400, {
+          error: 'Fields "taskId" and "message" must be non-empty strings.'
+        });
+        return;
+      }
+      if (!bridge.sendWorkerMessage) {
+        sendJson(response, 501, { error: "Direct worker messaging is not available." });
+        return;
+      }
+      const accepted = bridge.sendWorkerMessage(taskId, message);
+      sendJson(response, 200, { ok: true, accepted, taskId });
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/schedules") {
+      sendJson(response, 200, {
+        schedules: bridge.schedules?.() ?? {
+          jobs: [],
+          activeCount: 0,
+          nextJob: null
+        }
+      });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/schedules") {
+      const body = await readJson(request);
+      const command = requiredString(body, "command").trim();
+      if (command.length === 0) {
+        sendJson(response, 400, {
+          error: 'Field "command" must be a non-empty string.'
+        });
+        return;
+      }
+      if (!bridge.runScheduleCommand) {
+        sendJson(response, 501, { error: "Schedules are not available." });
+        return;
+      }
+      const message = bridge.runScheduleCommand(command);
+      const schedules = bridge.schedules?.() ?? {
+        jobs: [],
+        activeCount: 0,
+        nextJob: null
+      };
+      sendJson(response, 200, { ok: true, message, schedules });
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/goal") {
+      sendJson(response, 200, {
+        goalMode: bridge.goalMode?.() ?? null
+      });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/goal") {
+      const body = await readJson(request);
+      const command = requiredString(body, "command").trim();
+      if (command.length === 0) {
+        sendJson(response, 400, {
+          error: 'Field "command" must be a non-empty string.'
+        });
+        return;
+      }
+      if (!bridge.runGoalCommand) {
+        sendJson(response, 501, { error: "Goal Mode is not available." });
+        return;
+      }
+      const message = bridge.runGoalCommand(command);
+      const goalMode = bridge.goalMode?.() ?? null;
+      sendJson(response, 200, { ok: true, message, goalMode });
+      return;
+    }
     if (request.method === "POST" && url.pathname === "/api/chat/steer") {
       const body = await readJson(request);
       const text = requiredString(body, "text");
@@ -377,8 +516,13 @@ async function handleRequest(
     if (request.method === "POST" && url.pathname === "/api/btw") {
       const body = await readJson(request);
       const question = typeof body.question === "string" ? body.question : "";
-      const accepted = bridge.observeBtw ? bridge.observeBtw(question) : false;
-      sendJson(response, accepted ? 202 : 501, {
+      if (!bridge.observeBtw) {
+        sendJson(response, 501, { error: "BTW observer is not available." });
+        return;
+      }
+      const accepted = bridge.observeBtw(question);
+      sendJson(response, accepted ? 202 : 200, {
+        ok: true,
         accepted,
         observer: bridge.state().btwObserver
       });
@@ -390,7 +534,7 @@ async function handleRequest(
       } else {
         bridge.store.dismissBtwObserver();
       }
-      sendJson(response, 200, { dismissed: true });
+      sendJson(response, 200, { ok: true, dismissed: true });
       return;
     }
     if (request.method === "POST" && url.pathname === "/api/sessions/compact") {
@@ -744,7 +888,9 @@ async function statePayload(bridge: TuiWebBridge): Promise<unknown> {
     management: bridge.managementController
       ? await bridge.managementController.refresh()
       : null,
-    terminal: bridge.terminalController?.getSnapshot() ?? null
+    terminal: bridge.terminalController?.getSnapshot() ?? null,
+    schedules: bridge.schedules?.() ?? null,
+    goalMode: bridge.goalMode?.() ?? null
   };
 }
 
@@ -764,7 +910,9 @@ function streamEvents(
     response.write(`event: state\ndata: ${JSON.stringify({
       ui: bridge.snapshot(),
       state: bridge.state(),
-      terminal: bridge.terminalController?.getSnapshot() ?? null
+      terminal: bridge.terminalController?.getSnapshot() ?? null,
+      schedules: bridge.schedules?.() ?? null,
+      goalMode: bridge.goalMode?.() ?? null
     })}\n\n`);
   };
   send();
@@ -962,18 +1110,40 @@ function parsePort(value: string | undefined): number | undefined {
 function webUiHtml(token: string): string {
   const safeTokenJson = JSON.stringify(token).replace(/</g, "\\u003c");
   return `<!doctype html><html data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ATeam Web UI</title><style>
-:root{color-scheme:dark;--bg:#0f1115;--surface:#171a21;--input-bg:#11151c;--msg-bg:#131720;--line:#2d3340;--text:#e8edf5;--muted:#8b95a7;--blue:#5aa7ff;--btn-fg:#071019;--green:#60d394;--red:#ff7272;--yellow:#ffd166}:root[data-theme="light"]{color-scheme:light;--bg:#f5f7fb;--surface:#ffffff;--input-bg:#f8fafc;--msg-bg:#f1f5f9;--line:#d6dde8;--text:#111827;--muted:#526075;--blue:#2563eb;--btn-fg:#ffffff;--green:#15803d;--red:#dc2626;--yellow:#b45309}@media (prefers-color-scheme: light){:root[data-theme="system"]{color-scheme:light;--bg:#f5f7fb;--surface:#ffffff;--input-bg:#f8fafc;--msg-bg:#f1f5f9;--line:#d6dde8;--text:#111827;--muted:#526075;--blue:#2563eb;--btn-fg:#ffffff;--green:#15803d;--red:#dc2626;--yellow:#b45309}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px ui-monospace,SFMono-Regular,Menlo,monospace}header{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:center;justify-content:space-between;flex-wrap:wrap}h1{font-size:16px;margin:0;color:var(--blue)}nav{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.tab{border:1px solid var(--line);background:var(--surface);color:var(--muted);padding:6px 10px;border-radius:6px;cursor:pointer}.tab.active{color:var(--btn-fg);background:var(--blue);border-color:var(--blue);font-weight:700}main{padding:16px 20px;max-width:1400px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px}.card h2{font-size:13px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}pre{white-space:pre-wrap;word-break:break-word;margin:0;max-height:55vh;overflow:auto}textarea,input,select{width:100%;background:var(--input-bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit}#theme-select{width:auto;padding:5px 8px}textarea{min-height:110px;resize:vertical}button{border:1px solid var(--blue);background:var(--blue);color:var(--btn-fg);font-weight:700;border-radius:6px;padding:7px 11px;cursor:pointer}.row{display:flex;gap:8px;align-items:center;margin:8px 0}.row>*{flex:1}.row>button{flex:0 0 auto}.muted{color:var(--muted)}.ok{color:var(--green)}.warn{color:var(--yellow)}.err{color:var(--red)}table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--muted);font-weight:400}.list{display:flex;flex-direction:column;gap:6px}.list button{text-align:left;background:transparent;color:var(--text);border-color:var(--line)}#transcript{display:flex;flex-direction:column;gap:10px;max-height:50vh;overflow:auto}.msg{padding:9px;border-left:2px solid var(--line);background:var(--msg-bg)}.msg.user{border-color:var(--blue)}.msg.planner{border-color:var(--green)}.msg.error{border-color:var(--red)}
-</style></head><body><header><h1>ATeam Web UI</h1><nav id="tabs"></nav><select id="theme-select" title="Theme"><option value="system">Theme: System</option><option value="dark">Theme: Dark</option><option value="light">Theme: Light</option></select></header><main><section id="app" class="grid"></section></main><script>
+:root{color-scheme:dark;--bg:#0f1115;--surface:#171a21;--input-bg:#11151c;--msg-bg:#131720;--line:#2d3340;--text:#e8edf5;--muted:#8b95a7;--blue:#5aa7ff;--btn-fg:#071019;--green:#60d394;--red:#ff7272;--yellow:#ffd166}:root[data-theme="light"]{color-scheme:light;--bg:#f5f7fb;--surface:#ffffff;--input-bg:#f8fafc;--msg-bg:#f1f5f9;--line:#d6dde8;--text:#111827;--muted:#526075;--blue:#2563eb;--btn-fg:#ffffff;--green:#15803d;--red:#dc2626;--yellow:#b45309}@media (prefers-color-scheme: light){:root[data-theme="system"]{color-scheme:light;--bg:#f5f7fb;--surface:#ffffff;--input-bg:#f8fafc;--msg-bg:#f1f5f9;--line:#d6dde8;--text:#111827;--muted:#526075;--blue:#2563eb;--btn-fg:#ffffff;--green:#15803d;--red:#dc2626;--yellow:#b45309}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px ui-monospace,SFMono-Regular,Menlo,monospace}header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}.brand{display:flex;gap:10px;align-items:center;flex-wrap:wrap}h1{font-size:16px;margin:0;color:var(--blue)}nav{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.tab{border:1px solid var(--line);background:var(--surface);color:var(--muted);padding:6px 10px;border-radius:6px;cursor:pointer}.tab.active{color:var(--btn-fg);background:var(--blue);border-color:var(--blue);font-weight:700}.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:var(--surface);color:var(--text)}.pill.hidden{display:none}.pill.budget-ok{border-color:var(--green);color:var(--green)}.pill.budget-warn{border-color:var(--yellow);color:var(--yellow)}.pill.budget-exceeded{border-color:var(--red);color:var(--red);font-weight:700}main{padding:16px 20px;max-width:1400px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px}.card.span-2{grid-column:span 2}@media (max-width:780px){.card.span-2{grid-column:span 1}}.card h2{font-size:13px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.card h3{font-size:12px;margin:10px 0 6px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}pre{white-space:pre-wrap;word-break:break-word;margin:0;max-height:55vh;overflow:auto}code{background:var(--msg-bg);padding:2px 5px;border-radius:4px;border:1px solid var(--line)}textarea,input,select{width:100%;background:var(--input-bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit}#theme-select{width:auto;padding:5px 8px}textarea{min-height:96px;resize:vertical}button{border:1px solid var(--blue);background:var(--blue);color:var(--btn-fg);font-weight:700;border-radius:6px;padding:7px 11px;cursor:pointer}button.btn-secondary{background:var(--surface);color:var(--text);border-color:var(--line)}button.btn-warn{background:var(--yellow);color:#111;border-color:var(--yellow)}button.btn-danger{background:var(--red);color:#fff;border-color:var(--red)}button.btn-sm{padding:4px 8px;font-size:12px}.row{display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}.row>*{flex:1;min-width:100px}.row>button,.row>.fixed{flex:0 0 auto;min-width:0}.switcher{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.target-btn{border:1px solid var(--line);background:var(--msg-bg);color:var(--text);padding:5px 9px;border-radius:6px;font-size:12px;font-weight:400}.target-btn.active{border-color:var(--blue);background:var(--blue);color:var(--btn-fg);font-weight:700}.muted{color:var(--muted)}.ok{color:var(--green)}.warn{color:var(--yellow)}.err{color:var(--red)}.badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;border:1px solid var(--line);background:var(--msg-bg);text-transform:uppercase}.badge.running,.badge.active{border-color:var(--blue);color:var(--blue)}.badge.achieved,.badge.completed{border-color:var(--green);color:var(--green)}.badge.paused,.badge.pausing{border-color:var(--yellow);color:var(--yellow)}.badge.blocked,.badge.failed,.badge.stopped,.badge.cancelled,.badge.max_rounds{border-color:var(--red);color:var(--red)}table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--muted);font-weight:400}.list{display:flex;flex-direction:column;gap:6px}.list button{text-align:left;background:transparent;color:var(--text);border-color:var(--line)}.item-box{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--msg-bg);margin-bottom:6px}#transcript{display:flex;flex-direction:column;gap:10px;max-height:48vh;overflow:auto}.msg{padding:9px;border-left:2px solid var(--line);background:var(--msg-bg)}.msg.user{border-color:var(--blue)}.msg.planner{border-color:var(--green)}.msg.worker{border-color:var(--yellow)}.msg.error{border-color:var(--red)}
+</style></head><body><header><div class="brand"><h1>ATeam Web UI</h1><span id="budget-pill" class="pill hidden" title="Session budget"></span></div><nav id="tabs"></nav><select id="theme-select" title="Theme"><option value="system">Theme: System</option><option value="dark">Theme: Dark</option><option value="light">Theme: Light</option></select></header><main><section id="app" class="grid"></section></main><script>
 const TOKEN=${safeTokenJson},params=new URLSearchParams(location.search),token=params.get('token')||TOKEN;
 const tabs=[['dashboard','Dashboard'],['chat','Chat'],['config','Config'],['agents','Agents'],['runs','Runs'],['plugins','Plugins'],['memory','Memory'],['sessions','Sessions'],['files','Files'],['terminal','Terminal']];let active='dashboard',renderedTab=null,latest=null,filesPath='.';
-const app=document.getElementById('app'),nav=document.getElementById('tabs'),themeSel=document.getElementById('theme-select');const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const val=id=>document.getElementById(id).value;
+const app=document.getElementById('app'),nav=document.getElementById('tabs'),themeSel=document.getElementById('theme-select'),budgetPill=document.getElementById('budget-pill');const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const val=id=>{const el=document.getElementById(id);return el?el.value:''};
+const fmtUsd=n=>{const num=Number(n||0);return '$'+(num===0||num>=0.1?num.toFixed(2):num.toFixed(4))};
+function renderBudgetPill(budget){if(!budgetPill)return;if(!budget){budgetPill.className='pill hidden';budgetPill.textContent='';return}const spent=fmtUsd(budget.spentUSD);const label=budget.limitUSD!=null?spent+' / '+fmtUsd(budget.limitUSD):spent;const stateCls=budget.exceeded?'budget-exceeded':budget.warning?'budget-warn':'budget-ok';budgetPill.className='pill '+stateCls;budgetPill.textContent='Budget: '+label;budgetPill.title='Input: '+(Number(budget.inputTokens)||0)+' tok · Output: '+(Number(budget.outputTokens)||0)+' tok'+(budget.exceeded?' (EXCEEDED)':budget.warning?' (WARNING)':'')}
 function applyTheme(t){const mode=['system','dark','light'].includes(t)?t:'system';document.documentElement.dataset.theme=mode;if(themeSel)themeSel.value=mode}
 themeSel.onchange=async()=>{const mode=themeSel.value;applyTheme(mode);try{latest.management=await api('/api/theme',{method:'POST',body:JSON.stringify({theme:mode})});render(false)}catch(e){app.innerHTML='<div class="card err">'+esc(e.message)+'</div>'}};
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{'Content-Type':'application/json','Authorization':'Bearer '+token,...(options.headers||{})}});const text=await r.text();let data;try{data=JSON.parse(text)}catch{data=text}if(!r.ok)throw new Error(data?.error||text);return data}
 function setActive(tab){active=tab;renderedTab=null;renderTabs();load(true)}function renderTabs(){nav.innerHTML='';for(const [id,label] of tabs){const b=document.createElement('button');b.className='tab '+(active===id?'active':'');b.textContent=label;b.onclick=()=>setActive(id);nav.append(b)}}async function load(force=false){try{latest=await api('/api/state');applyTheme(latest.management?.theme||'system');render(force)}catch(e){app.innerHTML='<div class="card err">'+esc(e.message)+'</div>'}}
-function card(title,body){return '<div class="card"><h2>'+esc(title)+'</h2>'+body+'</div>'}function render(force=false){if(!latest)return;const s=latest.state,m=latest.management;const changed=force||renderedTab!==active;if(active==='dashboard'){renderedTab='dashboard';app.innerHTML=card('Run','<p>Status: <b>'+esc(s.runStatus)+'</b></p><p>Run: '+esc(s.runId||'none')+'</p><p>Tasks: '+s.tasks.length+' · Workers: '+s.workers.length+'</p>')+card('Configuration','<p>Planner: '+esc(m?.plannerHarness||'?')+'</p><p>Worker: '+esc(m?.workerHarness||'?')+'</p><p>Theme: '+esc(m?.theme||'system')+'</p>')+card('Agents',(m?.agents||[]).map(a=>'<p>'+(a.installed?'●':'○')+' <b>'+esc(a.id)+'</b> '+esc(a.name)+' '+(a.updateAvailable?'↻':'✓')+'</p>').join(''));}else if(active==='chat')renderChat(s,changed);else if(active==='config'){if(changed){renderedTab='config';renderConfig(m);}}else if(active==='agents'){renderedTab='agents';renderAgents(m);}else if(active==='runs'){renderedTab='runs';renderRuns(m);}else if(active==='sessions'){renderedTab='sessions';renderSessions(m);}else if(active==='plugins'){renderedTab='plugins';renderPlugins(m);}else if(active==='memory'){if(changed){renderedTab='memory';renderMemory(m);}}else if(active==='files'){if(changed){renderedTab='files';renderFiles();}}else renderTerminal(changed)}
-function transcriptHtml(s){return s.transcript.map(e=>'<div class="msg '+esc(e.kind)+'"><b>'+esc(e.kind)+'</b><pre>'+esc(e.text)+'</pre></div>').join('')}
-function renderChat(s,full){if(!full&&renderedTab==='chat'){const t=document.getElementById('transcript');if(t){t.innerHTML=transcriptHtml(s);return}}renderedTab='chat';app.innerHTML='<div class="card"><h2>Conversation</h2><div id="transcript">'+transcriptHtml(s)+'</div></div><div class="card"><h2>Prompt</h2><textarea id="goal"></textarea><div class="row"><button id="send">Send</button></div></div>';document.getElementById('send').onclick=async()=>{const goal=val('goal').trim();if(goal){await api('/api/chat',{method:'POST',body:JSON.stringify({goal})});document.getElementById('goal').value=''}}}
+function card(title,body,cls=''){return '<div class="card'+(cls?' '+cls:'')+'"><h2>'+esc(title)+'</h2>'+body+'</div>'}
+function render(force=false){if(!latest)return;const s=latest.state,m=latest.management;renderBudgetPill(s?.budget||null);const changed=force||renderedTab!==active;if(active==='dashboard'){renderedTab='dashboard';const g=latest.goalMode,sc=latest.schedules;app.innerHTML=card('Run','<p>Status: <b>'+esc(s.runStatus)+'</b></p><p>Run: '+esc(s.runId||'none')+'</p><p>Tasks: '+s.tasks.length+' · Workers: '+s.workers.length+'</p>'+(g?'<p>Goal Mode: <span class="badge '+esc(g.status)+'">'+esc(g.status)+'</span> Round '+Number(g.currentRound||0)+'/'+Number(g.maxRounds||0)+'</p>':'')+(sc?'<p>Schedules: '+Number(sc.activeCount||0)+' active</p>':''))+card('Configuration','<p>Planner: '+esc(m?.plannerHarness||'?')+'</p><p>Worker: '+esc(m?.workerHarness||'?')+'</p><p>Theme: '+esc(m?.theme||'system')+'</p>')+card('Agents',(m?.agents||[]).map(a=>'<p>'+(a.installed?'●':'○')+' <b>'+esc(a.id)+'</b> '+esc(a.name)+' '+(a.updateAvailable?'↻':'✓')+'</p>').join(''));}else if(active==='chat')renderChat(s,changed);else if(active==='config'){if(changed){renderedTab='config';renderConfig(m);}}else if(active==='agents'){renderedTab='agents';renderAgents(m);}else if(active==='runs'){renderedTab='runs';renderRuns(m);}else if(active==='sessions'){renderedTab='sessions';renderSessions(m);}else if(active==='plugins'){renderedTab='plugins';renderPlugins(m);}else if(active==='memory'){if(changed){renderedTab='memory';renderMemory(m);}}else if(active==='files'){if(changed){renderedTab='files';renderFiles();}}else renderTerminal(changed)}
+function activeWorker(s){if(s.activeTarget?.kind!=='worker')return null;return (s.workerSessions||[]).find(w=>w.taskId===s.activeTarget.taskId)||null}
+function transcriptHtml(s){const w=activeWorker(s);const entries=w?w.messages||[]:s.transcript||[];if(!entries.length)return '<p class="muted">'+(w?'No direct messages with this worker yet.':'No messages yet.')+'</p>';return entries.map(e=>'<div class="msg '+esc(e.kind)+'"><b>'+esc(e.kind)+(e.taskId?' · '+esc(e.taskId):'')+'</b><pre>'+esc(e.text)+'</pre></div>').join('')}
+function targetSwitcherHtml(s){const target=s.activeTarget||{kind:'planner'};const workers=s.workerSessions||[];let html='<button class="target-btn'+(target.kind==='planner'?' active':'')+'" data-target-planner="1">Planner</button>';for(const w of workers){const isAct=target.kind==='worker'&&target.taskId===w.taskId;html+='<button class="target-btn'+(isAct?' active':'')+'" data-select-worker="'+esc(w.taskId)+'">'+esc(w.role)+': '+esc(w.title)+' ('+esc(w.status)+')</button>'}return html}
+function queuedPromptsHtml(s){const items=s.queuedPrompts||[];const steer=s.pendingSteer;let html='<h3>Queued Prompts ('+items.length+')</h3>';if(steer)html+='<div class="item-box"><span class="badge paused">pending steer</span> '+esc(steer.text)+'</div>';if(!items.length){html+='<p class="muted">No queued prompts.</p>';return html}html+=items.map(q=>'<div class="item-box"><span class="badge">'+esc(q.mode)+'</span> '+esc(q.text)+'</div>').join('');html+='<div class="row"><button id="clear-queue" class="btn-secondary btn-sm">Clear</button></div>';return html}
+function btwHtml(s){const b=s.btwObserver;if(!b)return '<p class="muted">No active BTW observer. Click BTW to ask a side question without interrupting the current turn.</p>';return '<div class="row" style="margin-top:0"><span class="badge '+esc(b.status)+'">'+esc(b.status)+'</span>'+(b.question?'<span><b>Q:</b> '+esc(b.question)+'</span>':'<span class="muted">Progress check</span>')+'<button id="dismiss-btw" class="btn-secondary btn-sm">Dismiss</button></div><pre>'+esc(b.answer||'(observing…)')+'</pre>'}
+function goalModeHtml(g){if(!g)return '<p class="muted">Goal Mode is idle. Enter an objective below and click Start.</p>';return '<p><span class="badge '+esc(g.status)+'">'+esc(g.status)+'</span> <b>Round '+Number(g.currentRound||0)+' / '+Number(g.maxRounds||0)+'</b></p><p><b>Objective:</b> '+esc(g.objective)+'</p>'+(g.verifyCommand?'<p><b>Verify:</b> <code>'+esc(g.verifyCommand)+'</code></p>':'')+(g.lastNote?'<p class="muted"><b>Latest note:</b> '+esc(g.lastNote)+'</p>':'')}
+function schedulesHtml(sc){const jobs=sc?.jobs||[];const activeCount=Number(sc?.activeCount||0);if(!jobs.length)return '<p class="muted">No schedules configured ('+activeCount+' active).</p>';return '<p class="muted">Active: '+activeCount+' · Total: '+jobs.length+'</p>'+jobs.map(j=>{const nextText=j.nextRunAt?new Date(j.nextRunAt).toLocaleTimeString():'—';const runsText=Number(j.runCount||0)+(j.maxIterations!=null?'/'+Number(j.maxIterations):'');const canPause=j.status==='active';const canResume=j.status==='paused';const canCancel=j.status==='active'||j.status==='paused';return '<div class="item-box"><div class="row" style="margin:0 0 4px"><span class="badge '+esc(j.status)+'">'+esc(j.status)+'</span><b>'+esc(j.spec)+'</b><span class="muted fixed">runs: '+esc(runsText)+' · next: '+esc(nextText)+'</span></div><div>'+esc(j.prompt)+'</div><div class="row" style="margin:6px 0 0">'+(canPause?'<button class="btn-secondary btn-sm" data-sched-cmd="pause '+esc(j.id)+'">Pause</button>':'')+(canResume?'<button class="btn-secondary btn-sm" data-sched-cmd="resume '+esc(j.id)+'">Resume</button>':'')+'<button class="btn-secondary btn-sm" data-sched-cmd="run '+esc(j.id)+'">Run</button>'+(canCancel?'<button class="btn-danger btn-sm" data-sched-cmd="cancel '+esc(j.id)+'">Cancel</button>':'')+'</div></div>'}).join('')}
+function bindChatDynamicHandlers(){const sw=document.getElementById('target-switcher');if(sw){sw.querySelectorAll('[data-target-planner]').forEach(b=>b.onclick=async()=>{try{await api('/api/worker/planner',{method:'POST'});await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}});sw.querySelectorAll('[data-select-worker]').forEach(b=>b.onclick=async()=>{try{await api('/api/worker/select',{method:'POST',body:JSON.stringify({taskId:b.dataset.selectWorker})});await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}})}const cq=document.getElementById('clear-queue');if(cq)cq.onclick=async()=>{try{await api('/api/queue',{method:'DELETE'});await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}};const db=document.getElementById('dismiss-btw');if(db)db.onclick=async()=>{try{await api('/api/btw',{method:'DELETE'});await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}};document.querySelectorAll('[data-sched-cmd]').forEach(b=>b.onclick=async()=>{try{const r=await api('/api/schedules',{method:'POST',body:JSON.stringify({command:b.dataset.schedCmd})});latest.schedules=r.schedules;setFeedback('sched-feedback',r.message||'Updated.',false);updateChatLive(latest.state)}catch(e){setFeedback('sched-feedback',e.message,true)}})}
+function setFeedback(id,msg,isErr){const el=document.getElementById(id);if(!el)return;el.className=isErr?'err':'muted';el.textContent=msg||''}
+function updateChatLive(s){const w=activeWorker(s);const t=document.getElementById('transcript');if(t)t.innerHTML=transcriptHtml(s);const sw=document.getElementById('target-switcher');if(sw)sw.innerHTML=targetSwitcherHtml(s);const ct=document.getElementById('composer-title');if(ct)ct.textContent=w?'Message Worker: '+w.title+' ('+w.taskId+')':'Prompt (Planner)';const qb=document.getElementById('queued-prompts-box');if(qb)qb.innerHTML=queuedPromptsHtml(s);const btw=document.getElementById('btw-body');if(btw)btw.innerHTML=btwHtml(s);const gm=document.getElementById('goal-mode-status');if(gm)gm.innerHTML=goalModeHtml(latest.goalMode);const sc=document.getElementById('sched-list');if(sc)sc.innerHTML=schedulesHtml(latest.schedules);bindChatDynamicHandlers()}
+function renderChat(s,full){if(!full&&renderedTab==='chat'){updateChatLive(s);return}renderedTab='chat';app.innerHTML='<div class="card span-2"><h2><span>Conversation</span><span class="muted" style="font-weight:400;text-transform:none">Target Switcher</span></h2><div id="target-switcher" class="switcher"></div><div id="transcript"></div></div><div class="card span-2"><h2 id="composer-title">Prompt (Planner)</h2><textarea id="goal" placeholder="Enter a prompt, steer instruction, follow-up, or BTW question..."></textarea><div class="row"><button id="send">Send</button><button id="steer" class="btn-warn" title="Interrupt active run after current tool call">Steer</button><button id="queue" class="btn-secondary" title="Queue prompt to run after current turn">Queue</button><button id="btw" class="btn-secondary" title="Ask concurrent BTW observer">BTW</button></div><p id="composer-feedback" class="muted"></p><div id="queued-prompts-box"></div></div><div class="card"><h2>BTW Observer</h2><div id="btw-body"></div></div><div class="card"><h2>Goal Mode</h2><div id="goal-mode-status"></div><div class="row"><input id="goal-objective" placeholder="Objective (e.g. Fix all failing tests)"></div><div class="row"><input id="goal-verify" placeholder="--verify command (optional)"><input id="goal-max" class="fixed" style="width:90px" type="number" min="1" max="50" value="8" title="Max rounds"><button id="goal-start">Start</button></div><div class="row"><button id="goal-pause" class="btn-secondary">Pause</button><button id="goal-resume" class="btn-secondary">Resume</button><button id="goal-stop" class="btn-danger">Stop</button></div><p id="goal-feedback" class="muted"></p></div><div class="card span-2"><h2>Schedules</h2><div class="row"><input id="sched-cmd" placeholder="in 5m check build  |  cron &quot;*/5 * * * *&quot; run tests"><button id="sched-add">Add</button></div><p id="sched-feedback" class="muted"></p><div id="sched-list"></div></div>';updateChatLive(s);
+document.getElementById('send').onclick=async()=>{const text=val('goal').trim();if(!text)return;try{const w=activeWorker(latest.state);if(w){await api('/api/worker/message',{method:'POST',body:JSON.stringify({taskId:w.taskId,message:text})})}else{await api('/api/chat',{method:'POST',body:JSON.stringify({goal:text})})}document.getElementById('goal').value='';setFeedback('composer-feedback','',false);await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}};
+document.getElementById('steer').onclick=async()=>{const text=val('goal').trim();if(!text)return;try{await api('/api/steer',{method:'POST',body:JSON.stringify({text})});document.getElementById('goal').value='';setFeedback('composer-feedback','Steer submitted.',false);await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}};
+document.getElementById('queue').onclick=async()=>{const text=val('goal').trim();if(!text)return;try{await api('/api/queue',{method:'POST',body:JSON.stringify({text})});document.getElementById('goal').value='';setFeedback('composer-feedback','Prompt queued.',false);await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}};
+document.getElementById('btw').onclick=async()=>{const question=val('goal').trim();try{await api('/api/btw',{method:'POST',body:JSON.stringify({question})});if(question)document.getElementById('goal').value='';setFeedback('composer-feedback','BTW observer started.',false);await load(false)}catch(e){setFeedback('composer-feedback',e.message,true)}};
+const runGoal=async(command)=>{try{const r=await api('/api/goal',{method:'POST',body:JSON.stringify({command})});latest.goalMode=r.goalMode;setFeedback('goal-feedback',r.message||'Updated.',false);updateChatLive(latest.state)}catch(e){setFeedback('goal-feedback',e.message,true)}};
+document.getElementById('goal-start').onclick=async()=>{const obj=val('goal-objective').trim();if(!obj){setFeedback('goal-feedback','Enter a goal objective first.',true);return}const parts=['start'];const maxR=val('goal-max').trim();if(maxR)parts.push('--max',maxR);const ver=val('goal-verify').trim();if(ver)parts.push('--verify',JSON.stringify(ver));parts.push(obj);await runGoal(parts.join(' '));document.getElementById('goal-objective').value=''};
+document.getElementById('goal-pause').onclick=()=>runGoal('pause');
+document.getElementById('goal-resume').onclick=()=>runGoal('resume');
+document.getElementById('goal-stop').onclick=()=>runGoal('stop');
+document.getElementById('sched-add').onclick=async()=>{const command=val('sched-cmd').trim();if(!command){setFeedback('sched-feedback','Enter a schedule command.',true);return}try{const r=await api('/api/schedules',{method:'POST',body:JSON.stringify({command})});latest.schedules=r.schedules;document.getElementById('sched-cmd').value='';setFeedback('sched-feedback',r.message||'Schedule updated.',false);updateChatLive(latest.state)}catch(e){setFeedback('sched-feedback',e.message,true)}}}
 function renderConfig(m){if(!m)return app.innerHTML=card('Config','Management unavailable');const t=m.theme||'system';app.innerHTML=card('Configuration','<div class="row"><input id="plannerHarness" value="'+esc(m.plannerHarness)+'"></div><div class="row"><input id="plannerModel" value="'+esc(m.plannerModel)+'"></div><div class="row"><input id="workerHarness" value="'+esc(m.workerHarness)+'"></div><div class="row"><input id="workerModel" value="'+esc(m.workerModel)+'"></div><div class="row"><input id="permissionPolicy" value="'+esc(m.permissionPolicy)+'"></div><div class="row"><input id="maxConcurrency" type="number" value="'+m.maxConcurrency+'"></div><div class="row"><select id="theme"><option value="system"'+(t==='system'?' selected':'')+'>system</option><option value="dark"'+(t==='dark'?' selected':'')+'>dark</option><option value="light"'+(t==='light'?' selected':'')+'>light</option></select></div><div class="row"><button id="save">Save</button></div>');document.getElementById('save').onclick=async()=>{await api('/api/management/save',{method:'POST',body:JSON.stringify({plannerHarness:val('plannerHarness'),plannerModel:val('plannerModel'),workerHarness:val('workerHarness'),workerModel:val('workerModel'),permissionPolicy:val('permissionPolicy'),maxConcurrency:Number(val('maxConcurrency')),theme:val('theme')})});load(true)}}
 function renderAgents(m){app.innerHTML=card('Agents','<table><tr><th>ID</th><th>Name</th><th>Status</th><th>Actions</th></tr>'+(m?.agents||[]).map(a=>'<tr><td><b>'+esc(a.id)+'</b></td><td>'+esc(a.name)+'</td><td>'+(a.installed?'● installed':'○ missing')+' '+(a.updateAvailable?'↻ update':'✓ current')+'</td><td><button data-install="'+esc(a.id)+'">Install</button> <button data-update="'+esc(a.id)+'">Update</button></td></tr>').join('')+'</table>');document.querySelectorAll('[data-install]').forEach(b=>b.onclick=()=>agentAction('install',b.dataset.install));document.querySelectorAll('[data-update]').forEach(b=>b.onclick=()=>agentAction('update',b.dataset.update))}async function agentAction(action,id){await api('/api/agents/'+action,{method:'POST',body:JSON.stringify({id})});load(true)}
 function renderRuns(m){app.innerHTML=card('Runs','<table><tr><th>ID</th><th>Status</th><th>Goal</th><th>Created</th></tr>'+(m?.runs||[]).map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.goal)+'</td><td>'+esc(r.createdAt)+'</td></tr>').join('')+'</table>')}

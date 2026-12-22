@@ -563,4 +563,428 @@ describe("built-in Web UI plugin", () => {
     await reader.cancel().catch(() => undefined);
     expect(disposed).toBe("disposed");
   });
+
+  it("exposes full TUI parity APIs (state, steer, queue, btw, worker chat, schedules, goal mode) with Bearer auth and upgraded HTML controls", async () => {
+    const registry = new PluginRegistry();
+    registries.push(registry);
+    await registry.activate(
+      createWebUiPlugin({
+        host: "127.0.0.1",
+        port: 0,
+        token: "parity-token"
+      })
+    );
+
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    store.events.emit({
+      type: "run.budget",
+      runId: "run-1",
+      at: "2026-12-22T07:00:00.000Z",
+      spentUSD: 1.25,
+      limitUSD: 5,
+      inputTokens: 1200,
+      outputTokens: 800,
+      warning: false,
+      exceeded: false
+    });
+    store.events.emit({
+      type: "task.started",
+      runId: "run-1",
+      at: "2026-12-22T07:00:01.000Z",
+      taskId: "worker-1",
+      role: "worker"
+    });
+    store.enqueuePrompt("Follow-up after turn", "queue");
+    store.startBtwObserver("How is the build looking?");
+
+    let currentSchedules = {
+      jobs: [
+        {
+          id: "sched-1",
+          kind: "timer" as const,
+          spec: "in 5m",
+          prompt: "check build",
+          durationMs: 300_000,
+          exactTiming: true,
+          isDaemon: false,
+          maxIterations: 1,
+          runCount: 0,
+          status: "active" as const,
+          createdAt: "2026-12-22T07:00:00.000Z",
+          nextRunAt: Date.now() + 300_000,
+          lastRunAt: null
+        }
+      ],
+      activeCount: 1,
+      nextJob: null
+    };
+
+    let currentGoalMode: {
+      id: string;
+      objective: string;
+      status: "running" | "paused" | "stopped";
+      currentRound: number;
+      maxRounds: number;
+      verifyCommand?: string;
+      startedAt: number;
+      updatedAt: number;
+      rounds: readonly [];
+      lastNote?: string;
+    } | null = {
+      id: "goal-1",
+      objective: "Fix all failing tests",
+      status: "running",
+      currentRound: 2,
+      maxRounds: 8,
+      verifyCommand: "pnpm test",
+      startedAt: Date.now() - 10_000,
+      updatedAt: Date.now(),
+      rounds: [],
+      lastNote: "2 suites remaining"
+    };
+
+    const steer = vi.fn(() => true);
+    const queue = vi.fn((text: string) => {
+      store.enqueuePrompt(text, "queue");
+      return true;
+    });
+    const clearQueue = vi.fn(() => store.clearQueuedPrompts());
+    const observeBtw = vi.fn((question?: string) => {
+      store.startBtwObserver(question ?? "");
+      return true;
+    });
+    const dismissBtw = vi.fn(() => store.dismissBtwObserver());
+    const selectWorker = vi.fn((taskId: string) => {
+      store.setActiveTarget({ kind: "worker", taskId });
+      return true;
+    });
+    const returnToPlanner = vi.fn(() => {
+      store.setActiveTarget({ kind: "planner" });
+    });
+    const sendWorkerMessage = vi.fn(() => true);
+    const runScheduleCommand = vi.fn((cmd: string) => {
+      if (cmd.startsWith("pause ")) {
+        currentSchedules = {
+          ...currentSchedules,
+          activeCount: 0,
+          jobs: currentSchedules.jobs.map((job) => ({ ...job, status: "paused" as const }))
+        };
+        return "Paused sched-1";
+      }
+      return `Executed schedule: ${cmd}`;
+    });
+    const runGoalCommand = vi.fn((cmd: string) => {
+      if (cmd === "pause" && currentGoalMode) {
+        currentGoalMode = { ...currentGoalMode, status: "paused" };
+        return "Goal Mode paused.";
+      }
+      if (cmd === "stop" && currentGoalMode) {
+        currentGoalMode = { ...currentGoalMode, status: "stopped" };
+        return "Goal Mode stopped.";
+      }
+      return `Executed goal: ${cmd}`;
+    });
+
+    const bridge: TuiWebBridge = {
+      store,
+      submitGoal: () => true,
+      steer,
+      queue,
+      clearQueue,
+      observeBtw,
+      dismissBtw,
+      selectWorker,
+      returnToPlanner,
+      sendWorkerMessage,
+      schedules: () => currentSchedules,
+      runScheduleCommand,
+      goalMode: () => currentGoalMode,
+      runGoalCommand,
+      navigate: () => undefined,
+      setPanel: () => undefined,
+      snapshot: () => ({
+        activeTab: "chat",
+        focusArea: "main",
+        openPanels: { sessions: false, files: false, terminal: false },
+        pluginPanels: []
+      }),
+      state: () => store.getSnapshot()
+    };
+
+    await registry.runHooks("tui/ready", bridge);
+    const command = registry.list("command").find((item) => item.name === "web");
+    const url = String(await command!.execute("")).replace("Web UI: ", "");
+    const origin = new URL(url).origin;
+    const authHeaders = { Authorization: "Bearer parity-token" };
+    const jsonHeaders = {
+      Authorization: "Bearer parity-token",
+      "Content-Type": "application/json"
+    };
+
+    // Bearer auth enforcement (401 without token) on all new endpoints.
+    for (const [method, path, body] of [
+      ["GET", "/api/state", undefined],
+      ["POST", "/api/steer", { text: "x" }],
+      ["POST", "/api/queue", { text: "x" }],
+      ["DELETE", "/api/queue", undefined],
+      ["POST", "/api/btw", { question: "x" }],
+      ["DELETE", "/api/btw", undefined],
+      ["POST", "/api/worker/select", { taskId: "worker-1" }],
+      ["POST", "/api/worker/planner", undefined],
+      ["POST", "/api/worker/message", { taskId: "worker-1", message: "hi" }],
+      ["GET", "/api/schedules", undefined],
+      ["POST", "/api/schedules", { command: "in 5m check" }],
+      ["GET", "/api/goal", undefined],
+      ["POST", "/api/goal", { command: "pause" }]
+    ] as const) {
+      const res = await fetch(`${origin}${path}`, {
+        method,
+        ...(body !== undefined
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body)
+            }
+          : {})
+      });
+      expect(res.status, `${method} ${path} should require auth`).toBe(401);
+    }
+
+    // GET /api/state exposes schedules, goalMode, budget, queuedPrompts, btwObserver, workerSessions.
+    const stateRes = await fetch(`${origin}/api/state`, { headers: authHeaders });
+    expect(stateRes.status).toBe(200);
+    const stateBody = (await stateRes.json()) as {
+      schedules: typeof currentSchedules;
+      goalMode: typeof currentGoalMode;
+      state: {
+        budget: { spentUSD: number; limitUSD: number };
+        queuedPrompts: unknown[];
+        btwObserver: { question: string };
+        workerSessions: Array<{ taskId: string }>;
+      };
+    };
+    expect(stateBody.schedules.activeCount).toBe(1);
+    expect(stateBody.schedules.jobs[0]?.id).toBe("sched-1");
+    expect(stateBody.goalMode?.objective).toBe("Fix all failing tests");
+    expect(stateBody.state.budget).toMatchObject({ spentUSD: 1.25, limitUSD: 5 });
+    expect(stateBody.state.queuedPrompts).toHaveLength(1);
+    expect(stateBody.state.btwObserver.question).toBe("How is the build looking?");
+    expect(stateBody.state.workerSessions.some((w) => w.taskId === "worker-1")).toBe(true);
+
+    // POST /api/steer (valid + 400 on empty).
+    const emptySteer = await fetch(`${origin}/api/steer`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ text: "   " })
+    });
+    expect(emptySteer.status).toBe(400);
+
+    const steerRes = await fetch(`${origin}/api/steer`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ text: "Pivot to OAuth" })
+    });
+    expect(steerRes.status).toBe(200);
+    expect(await steerRes.json()).toEqual({ ok: true, accepted: true });
+    expect(steer).toHaveBeenCalledWith("Pivot to OAuth");
+
+    // POST /api/queue and DELETE /api/queue.
+    const queueRes = await fetch(`${origin}/api/queue`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ text: "Run lint after" })
+    });
+    expect(queueRes.status).toBe(200);
+    expect(await queueRes.json()).toMatchObject({ ok: true, accepted: true, queuedCount: 2 });
+    expect(queue).toHaveBeenCalledWith("Run lint after");
+
+    const delQueueRes = await fetch(`${origin}/api/queue`, {
+      method: "DELETE",
+      headers: authHeaders
+    });
+    expect(delQueueRes.status).toBe(200);
+    expect(await delQueueRes.json()).toEqual({ ok: true, cleared: 2 });
+    expect(clearQueue).toHaveBeenCalledTimes(1);
+
+    // POST /api/btw and DELETE /api/btw.
+    const btwRes = await fetch(`${origin}/api/btw`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ question: "Any failures?" })
+    });
+    expect(btwRes.status).toBe(202);
+    expect(await btwRes.json()).toMatchObject({ ok: true, accepted: true });
+    expect(observeBtw).toHaveBeenCalledWith("Any failures?");
+
+    const delBtwRes = await fetch(`${origin}/api/btw`, {
+      method: "DELETE",
+      headers: authHeaders
+    });
+    expect(delBtwRes.status).toBe(200);
+    expect(await delBtwRes.json()).toMatchObject({ ok: true, dismissed: true });
+    expect(dismissBtw).toHaveBeenCalledTimes(1);
+
+    // POST /api/worker/select, /api/worker/message, /api/worker/planner.
+    const selRes = await fetch(`${origin}/api/worker/select`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ taskId: "worker-1" })
+    });
+    expect(selRes.status).toBe(200);
+    expect(await selRes.json()).toMatchObject({ ok: true, selected: true, taskId: "worker-1" });
+    expect(selectWorker).toHaveBeenCalledWith("worker-1");
+
+    const msgRes = await fetch(`${origin}/api/worker/message`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ taskId: "worker-1", message: "Check coverage" })
+    });
+    expect(msgRes.status).toBe(200);
+    expect(await msgRes.json()).toMatchObject({ ok: true, accepted: true, taskId: "worker-1" });
+    expect(sendWorkerMessage).toHaveBeenCalledWith("worker-1", "Check coverage");
+
+    const plannerRes = await fetch(`${origin}/api/worker/planner`, {
+      method: "POST",
+      headers: authHeaders
+    });
+    expect(plannerRes.status).toBe(200);
+    expect(await plannerRes.json()).toMatchObject({ ok: true, target: { kind: "planner" } });
+    expect(returnToPlanner).toHaveBeenCalledTimes(1);
+
+    // GET & POST /api/schedules.
+    const getSchedRes = await fetch(`${origin}/api/schedules`, { headers: authHeaders });
+    expect(getSchedRes.status).toBe(200);
+    expect(await getSchedRes.json()).toMatchObject({
+      schedules: { activeCount: 1 }
+    });
+
+    const postSchedRes = await fetch(`${origin}/api/schedules`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ command: "pause sched-1" })
+    });
+    expect(postSchedRes.status).toBe(200);
+    expect(await postSchedRes.json()).toMatchObject({
+      ok: true,
+      message: "Paused sched-1",
+      schedules: { activeCount: 0 }
+    });
+    expect(runScheduleCommand).toHaveBeenCalledWith("pause sched-1");
+
+    // GET & POST /api/goal.
+    const getGoalRes = await fetch(`${origin}/api/goal`, { headers: authHeaders });
+    expect(getGoalRes.status).toBe(200);
+    expect(await getGoalRes.json()).toMatchObject({
+      goalMode: { id: "goal-1", status: "running", currentRound: 2, maxRounds: 8 }
+    });
+
+    const postGoalRes = await fetch(`${origin}/api/goal`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ command: "pause" })
+    });
+    expect(postGoalRes.status).toBe(200);
+    expect(await postGoalRes.json()).toMatchObject({
+      ok: true,
+      message: "Goal Mode paused.",
+      goalMode: { id: "goal-1", status: "paused" }
+    });
+    expect(runGoalCommand).toHaveBeenCalledWith("pause");
+
+    // Rendered HTML contains Budget, Target Switcher, Steer/Queue/BTW, Goal Mode, Schedules controls, and valid inline JS.
+    const page = await fetch(url);
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain('id="budget-pill"');
+    expect(html).toContain("budget-warn");
+    expect(html).toContain("budget-exceeded");
+    expect(html).toContain('id="target-switcher"');
+    expect(html).toContain("/api/worker/select");
+    expect(html).toContain("/api/worker/planner");
+    expect(html).toContain("/api/worker/message");
+    expect(html).toContain('id="steer"');
+    expect(html).toContain('id="queue"');
+    expect(html).toContain('id="btw"');
+    expect(html).toContain('id="clear-queue"');
+    expect(html).toContain('id="dismiss-btw"');
+    expect(html).toContain("Goal Mode");
+    expect(html).toContain('id="goal-start"');
+    expect(html).toContain('id="goal-pause"');
+    expect(html).toContain('id="goal-resume"');
+    expect(html).toContain('id="goal-stop"');
+    expect(html).toContain("Schedules");
+    expect(html).toContain('id="sched-cmd"');
+    expect(html).toContain('id="sched-add"');
+    expect(html).toContain("/api/schedules");
+    expect(html).toContain("/api/goal");
+
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch?.[1]).toBeTruthy();
+    expect(() => new Function(scriptMatch![1]!)).not.toThrow();
+  });
+
+  it("returns 501 when optional TUI bridge capabilities are absent", async () => {
+    const registry = new PluginRegistry();
+    registries.push(registry);
+    await registry.activate(
+      createWebUiPlugin({
+        host: "127.0.0.1",
+        port: 0,
+        token: "minimal-token"
+      })
+    );
+    const store = createTuiStore({ cwd: "/work/ateam" });
+    const bridge: TuiWebBridge = {
+      store,
+      submitGoal: () => true,
+      navigate: () => undefined,
+      setPanel: () => undefined,
+      snapshot: () => ({
+        activeTab: "dashboard",
+        focusArea: "main",
+        openPanels: { sessions: false, files: false, terminal: false },
+        pluginPanels: []
+      }),
+      state: () => store.getSnapshot()
+    };
+
+    await registry.runHooks("tui/ready", bridge);
+    const command = registry.list("command").find((item) => item.name === "web");
+    const url = String(await command!.execute("")).replace("Web UI: ", "");
+    const origin = new URL(url).origin;
+    const jsonHeaders = {
+      Authorization: "Bearer minimal-token",
+      "Content-Type": "application/json"
+    };
+
+    for (const [path, body] of [
+      ["/api/steer", { text: "steer" }],
+      ["/api/queue", { text: "queue" }],
+      ["/api/btw", { question: "status?" }],
+      ["/api/worker/select", { taskId: "w1" }],
+      ["/api/worker/message", { taskId: "w1", message: "hi" }],
+      ["/api/schedules", { command: "in 5m test" }],
+      ["/api/goal", { command: "start fix tests" }]
+    ] as const) {
+      const res = await fetch(`${origin}${path}`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify(body)
+      });
+      expect(res.status, `POST ${path} should return 501 when unsupported`).toBe(501);
+    }
+
+    const schedGet = await fetch(`${origin}/api/schedules`, {
+      headers: { Authorization: "Bearer minimal-token" }
+    });
+    expect(schedGet.status).toBe(200);
+    expect(await schedGet.json()).toEqual({
+      schedules: { jobs: [], activeCount: 0, nextJob: null }
+    });
+
+    const goalGet = await fetch(`${origin}/api/goal`, {
+      headers: { Authorization: "Bearer minimal-token" }
+    });
+    expect(goalGet.status).toBe(200);
+    expect(await goalGet.json()).toEqual({ goalMode: null });
+  });
 });
