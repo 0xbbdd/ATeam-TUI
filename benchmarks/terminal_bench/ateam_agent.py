@@ -37,7 +37,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 # Optional Terminal-Bench imports so this module works both inside `tb run`
 # and standalone without installing `terminal-bench`.
@@ -80,6 +81,40 @@ PROXY_ENV_KEYS: frozenset[str] = frozenset(
     {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
 )
 
+DEFAULT_DOCKER_BRIDGE_HOST = "172.17.0.1"
+
+DEFAULT_NO_PROXY_ENTRIES: tuple[str, ...] = (
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    ".local",
+)
+
+LLM_BASE_URL_ENV_KEYS: tuple[str, ...] = (
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_BASE_URL",
+    "CODEX_BASE_URL",
+    "GEMINI_BASE_URL",
+    "OPENROUTER_BASE_URL",
+)
+
+SEARCH_ENGINE_SINKHOLE_HOSTS: tuple[str, ...] = (
+    "www.google.com",
+    "google.com",
+    "www.bing.com",
+    "bing.com",
+    "duckduckgo.com",
+    "api.duckduckgo.com",
+    "search.brave.com",
+    "stackoverflow.com",
+    "www.stackoverflow.com",
+)
+
+_LOCALHOST_HOSTNAMES: frozenset[str] = frozenset(
+    {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+)
+_VALID_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+
 CONTAINER_RUNTIME_DIR = "/opt/ateam-runtime"
 CONTAINER_ATEAM_HOME = "/opt/ateam-home"
 CONTAINER_CODEX_HOME = "/opt/ateam-codex-home"
@@ -111,6 +146,246 @@ def _is_localhost_url(value: str) -> bool:
     return any(
         host in lowered
         for host in ("127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0")
+    )
+
+
+def _extract_url_hostname(raw_url: str) -> str | None:
+    text = raw_url.strip()
+    if not text:
+        return None
+    candidate = text if "://" in text else f"http://{text}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    return parsed.hostname
+
+
+def _parse_host_list(value: Sequence[str] | str | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(",")]
+    else:
+        items = [str(part).strip() for part in value]
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        host = item.lower()
+        if not host or host in seen or not _VALID_HOSTNAME_RE.match(host):
+            continue
+        seen.add(host)
+        result.append(host)
+    return tuple(result)
+
+
+def resolve_container_proxy_url(
+    host_proxy: str | None,
+    explicit_proxy: str | None = None,
+    bridge_host: str = DEFAULT_DOCKER_BRIDGE_HOST,
+) -> str | None:
+    """
+    Resolve a proxy URL reachable from inside a Docker container.
+
+    - If `explicit_proxy` is provided (and not `"auto"`), return it directly.
+    - Otherwise inspect `host_proxy`: rewrite loopback hosts (`127.0.0.1`,
+      `localhost`, `[::1]`, `0.0.0.0`) to `bridge_host` while preserving
+      scheme, credentials, port, and path. Non-loopback proxies are returned
+      unchanged.
+    """
+    if explicit_proxy is not None:
+        cleaned_explicit = explicit_proxy.strip()
+        if cleaned_explicit and cleaned_explicit.lower() != "auto":
+            return cleaned_explicit
+
+    if host_proxy is None:
+        return None
+    cleaned_host = host_proxy.strip()
+    if not cleaned_host:
+        return None
+
+    has_scheme = "://" in cleaned_host
+    candidate = cleaned_host if has_scheme else f"http://{cleaned_host}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return cleaned_host
+
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOCALHOST_HOSTNAMES:
+        return cleaned_host
+
+    target_host = bridge_host.strip()
+    if ":" in target_host and not target_host.startswith("["):
+        formatted_host = f"[{target_host}]"
+    else:
+        formatted_host = target_host
+
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+
+    port_part = f":{parsed.port}" if parsed.port is not None else ""
+    new_netloc = f"{userinfo}{formatted_host}{port_part}"
+    return urlunsplit((parsed.scheme, new_netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def build_container_env_setup(
+    *,
+    env: Mapping[str, str] | None = None,
+    env_vars: Sequence[str] = DEFAULT_PASSTHROUGH_ENV_VARS,
+    allow_package_proxy: bool = False,
+    package_proxy: str | None = None,
+    bridge_host: str = DEFAULT_DOCKER_BRIDGE_HOST,
+    pip_index_url: str | None = None,
+    hf_endpoint: str | None = None,
+    runtime_dir: str = CONTAINER_RUNTIME_DIR,
+    ateam_home: str = CONTAINER_ATEAM_HOME,
+    codex_home: str | None = None,
+    extra_no_proxy: Sequence[str] = (),
+) -> list[str]:
+    """
+    Build container shell environment setup statements (`unset` / `export`).
+
+    - When `allow_package_proxy=False` (default), all proxy env vars are unset
+      and host proxy variables are not forwarded.
+    - When `allow_package_proxy=True`, resolves a container-reachable proxy URL
+      (honoring `package_proxy`, `HOST_CONTAINER_PROXY`, or rewritten host
+      `HTTP_PROXY`/`HTTPS_PROXY`) and exports `HTTP_PROXY`/`HTTPS_PROXY` (plus
+      lowercase variants) along with `NO_PROXY`/`no_proxy` preserving localhost
+      and any configured LLM API hosts.
+    - Optionally exports `PIP_INDEX_URL` and `HF_ENDPOINT` when specified.
+    """
+    source_env: Mapping[str, str] = env if env is not None else {}
+    lines: list[str] = [
+        "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy",
+        f'export PATH="{runtime_dir}/bin:$PATH"',
+        f'export ATEAM_HOME="{ateam_home}"',
+    ]
+    if codex_home:
+        lines.append(f'export CODEX_HOME="{codex_home}"')
+
+    explicit_pip = (pip_index_url or "").strip() or None
+    explicit_hf = (hf_endpoint or "").strip() or None
+
+    if allow_package_proxy:
+        host_container_proxy = (source_env.get("HOST_CONTAINER_PROXY") or "").strip() or None
+        raw_http = (
+            host_container_proxy
+            or source_env.get("HTTP_PROXY")
+            or source_env.get("http_proxy")
+            or source_env.get("HTTPS_PROXY")
+            or source_env.get("https_proxy")
+        )
+        raw_https = (
+            host_container_proxy
+            or source_env.get("HTTPS_PROXY")
+            or source_env.get("https_proxy")
+            or source_env.get("HTTP_PROXY")
+            or source_env.get("http_proxy")
+        )
+        resolved_http = resolve_container_proxy_url(
+            raw_http,
+            explicit_proxy=package_proxy,
+            bridge_host=bridge_host,
+        )
+        resolved_https = resolve_container_proxy_url(
+            raw_https,
+            explicit_proxy=package_proxy,
+            bridge_host=bridge_host,
+        )
+        if resolved_http:
+            lines.append(f"export HTTP_PROXY={shlex.quote(resolved_http)}")
+            lines.append(f"export http_proxy={shlex.quote(resolved_http)}")
+        if resolved_https:
+            lines.append(f"export HTTPS_PROXY={shlex.quote(resolved_https)}")
+            lines.append(f"export https_proxy={shlex.quote(resolved_https)}")
+
+        if resolved_http or resolved_https:
+            no_proxy_entries: list[str] = []
+            seen_lower: set[str] = set()
+
+            def _add_no_proxy(entry: str | None) -> None:
+                if not entry:
+                    return
+                cleaned = entry.strip()
+                key = cleaned.lower()
+                if cleaned and key not in seen_lower:
+                    seen_lower.add(key)
+                    no_proxy_entries.append(cleaned)
+
+            for default_entry in DEFAULT_NO_PROXY_ENTRIES:
+                _add_no_proxy(default_entry)
+            for raw_no_proxy in (source_env.get("NO_PROXY"), source_env.get("no_proxy")):
+                if raw_no_proxy:
+                    for token in raw_no_proxy.split(","):
+                        _add_no_proxy(token)
+
+            base_url_keys = list(LLM_BASE_URL_ENV_KEYS)
+            for var in env_vars:
+                if var.endswith("_BASE_URL") and var not in base_url_keys:
+                    base_url_keys.append(var)
+            for key in base_url_keys:
+                raw_url = source_env.get(key)
+                if raw_url:
+                    _add_no_proxy(_extract_url_hostname(raw_url))
+
+            for extra in extra_no_proxy:
+                _add_no_proxy(extra)
+
+            no_proxy_value = ",".join(no_proxy_entries)
+            lines.append(f"export NO_PROXY={shlex.quote(no_proxy_value)}")
+            lines.append(f"export no_proxy={shlex.quote(no_proxy_value)}")
+
+    if explicit_pip:
+        lines.append(f"export PIP_INDEX_URL={shlex.quote(explicit_pip)}")
+    if explicit_hf:
+        lines.append(f"export HF_ENDPOINT={shlex.quote(explicit_hf)}")
+
+    skip_passthrough = set(PROXY_ENV_KEYS) | {"NO_PROXY", "no_proxy"}
+    if explicit_pip:
+        skip_passthrough.add("PIP_INDEX_URL")
+    if explicit_hf:
+        skip_passthrough.add("HF_ENDPOINT")
+
+    for var in env_vars:
+        if var in skip_passthrough:
+            continue
+        val = source_env.get(var)
+        if not val:
+            continue
+        lines.append(f"export {var}={shlex.quote(val)}")
+
+    return lines
+
+
+def build_hosts_sinkhole_command(
+    hosts: Sequence[str] = SEARCH_ENGINE_SINKHOLE_HOSTS,
+    hosts_file: str = "/etc/hosts",
+) -> str:
+    """
+    Build an idempotent, non-fatal POSIX shell command that appends
+    `127.0.0.1 <host>` entries to `hosts_file` when writable.
+    """
+    cleaned_hosts = _parse_host_list(hosts)
+    if not cleaned_hosts:
+        return ""
+    quoted_file = shlex.quote(hosts_file)
+    quoted_hosts = " ".join(shlex.quote(host) for host in cleaned_hosts)
+    return (
+        f"if [ -w {quoted_file} ]; then "
+        f"if [ -s {quoted_file} ] && [ -n \"$(tail -c 1 {quoted_file} 2>/dev/null)\" ]; then "
+        f"printf '\\n' >> {quoted_file} 2>/dev/null || true; "
+        f"fi; "
+        f"for h in {quoted_hosts}; do "
+        f"grep -Fxq \"127.0.0.1 $h\" {quoted_file} 2>/dev/null "
+        f"|| printf '127.0.0.1 %s\\n' \"$h\" >> {quoted_file} 2>/dev/null "
+        f"|| true; "
+        f"done; "
+        f"fi"
     )
 
 
@@ -542,6 +817,13 @@ class ATeamTerminalBenchAgent(BaseAgent):
         disable_web_search: bool | str = True,
         codex_home: str | None = None,
         runtime_cache_dir: str | None = None,
+        package_proxy: str | None = None,
+        allow_package_proxy: bool | str = False,
+        sinkhole_search_hosts: bool | str = True,
+        search_sinkhole_hosts: Sequence[str] | str = SEARCH_ENGINE_SINKHOLE_HOSTS,
+        pip_index_url: str | None = None,
+        hf_endpoint: str | None = None,
+        proxy_bridge_host: str = DEFAULT_DOCKER_BRIDGE_HOST,
         verbose: bool | str = False,
         env_vars: Sequence[str] = DEFAULT_PASSTHROUGH_ENV_VARS,
         **kwargs: Any,
@@ -567,6 +849,13 @@ class ATeamTerminalBenchAgent(BaseAgent):
         self.disable_web_search = _parse_bool(disable_web_search, default=True)
         self.codex_home = Path(codex_home).expanduser() if codex_home else None
         self.runtime_cache_dir = Path(runtime_cache_dir).expanduser() if runtime_cache_dir else None
+        self.package_proxy = (str(package_proxy).strip() or None) if package_proxy is not None else None
+        self.allow_package_proxy = _parse_bool(allow_package_proxy, default=False)
+        self.sinkhole_search_hosts = _parse_bool(sinkhole_search_hosts, default=True)
+        self.search_sinkhole_hosts = _parse_host_list(search_sinkhole_hosts)
+        self.pip_index_url = (str(pip_index_url).strip() or None) if pip_index_url is not None else None
+        self.hf_endpoint = (str(hf_endpoint).strip() or None) if hf_endpoint is not None else None
+        self.proxy_bridge_host = str(proxy_bridge_host).strip() or DEFAULT_DOCKER_BRIDGE_HOST
         self.verbose = _parse_bool(verbose, default=False)
         self.env_vars = tuple(env_vars)
 
@@ -604,10 +893,14 @@ class ATeamTerminalBenchAgent(BaseAgent):
             val = os.environ.get(var)
             if not val:
                 continue
-            if for_container and var in PROXY_ENV_KEYS and _is_localhost_url(val):
-                # Host localhost proxies (e.g. 127.0.0.1:7897) are unreachable inside Docker containers.
-                continue
+            if for_container and var in PROXY_ENV_KEYS:
+                if not self.allow_package_proxy or _is_localhost_url(val):
+                    continue
             exports.append(f"export {var}={shlex.quote(val)}")
+        if self.pip_index_url:
+            exports.append(f"export PIP_INDEX_URL={shlex.quote(self.pip_index_url)}")
+        if self.hf_endpoint:
+            exports.append(f"export HF_ENDPOINT={shlex.quote(self.hf_endpoint)}")
         return "; ".join(exports)
 
     def _bootstrap_container(self, session: Any) -> tuple[str, bool]:
@@ -663,6 +956,14 @@ class ATeamTerminalBenchAgent(BaseAgent):
         if user:
             container.exec_run(["chown", "-R", user, CONTAINER_ATEAM_HOME, CONTAINER_CODEX_HOME])
         container.exec_run(["chmod", "700", CONTAINER_CODEX_HOME])
+
+        if self.sinkhole_search_hosts:
+            sinkhole_cmd = build_hosts_sinkhole_command(self.search_sinkhole_hosts)
+            if sinkhole_cmd:
+                try:
+                    container.exec_run(["sh", "-c", sinkhole_cmd])
+                except Exception:
+                    pass
 
         return ateam_bin_in_container, injected_codex_home
 
@@ -722,18 +1023,20 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 verbose=self.verbose,
             )
             ateam_cmd = " ".join(shlex.quote(part) for part in ateam_argv)
-            env_prefix = self._collect_env_exports(for_container=has_container_exec)
 
             if has_container_exec:
-                env_setup = [
-                    "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy",
-                    f'export PATH="{CONTAINER_RUNTIME_DIR}/bin:$PATH"',
-                    f'export ATEAM_HOME="{CONTAINER_ATEAM_HOME}"',
-                ]
-                if injected_codex_home:
-                    env_setup.append(f'export CODEX_HOME="{CONTAINER_CODEX_HOME}"')
-                if env_prefix:
-                    env_setup.append(env_prefix)
+                env_setup = build_container_env_setup(
+                    env=os.environ,
+                    env_vars=self.env_vars,
+                    allow_package_proxy=self.allow_package_proxy,
+                    package_proxy=self.package_proxy,
+                    bridge_host=self.proxy_bridge_host,
+                    pip_index_url=self.pip_index_url,
+                    hf_endpoint=self.hf_endpoint,
+                    runtime_dir=CONTAINER_RUNTIME_DIR,
+                    ateam_home=CONTAINER_ATEAM_HOME,
+                    codex_home=CONTAINER_CODEX_HOME if injected_codex_home else None,
+                )
 
                 shell_script = "; ".join(env_setup) + f"; {ateam_cmd} > {container_summary}"
                 exec_kwargs: dict[str, Any] = {"demux": True}
@@ -751,6 +1054,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 )
                 trace_raw = self._read_container_file(session, container_trace)
             elif hasattr(session, "send_keys"):
+                env_prefix = self._collect_env_exports(for_container=False)
                 encoded_prompt = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
                 shell_script = (
                     f"printf %s {shlex.quote(encoded_prompt)} | base64 -d > {container_prompt} && "
@@ -856,11 +1160,40 @@ def run_local_smoke(args: argparse.Namespace) -> int:
         timeout_seconds=args.timeout,
         verbose=args.verbose,
     )
+    env_setup = build_container_env_setup(
+        env=os.environ,
+        allow_package_proxy=args.allow_package_proxy,
+        package_proxy=args.package_proxy,
+        pip_index_url=args.pip_index_url,
+        hf_endpoint=args.hf_endpoint,
+    )
     if args.dry_run:
-        print(json.dumps({"command": cmd, "workdir": str(workdir), "trace": str(trace_file)}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "command": cmd,
+                    "workdir": str(workdir),
+                    "trace": str(trace_file),
+                    "container_env_setup": env_setup,
+                },
+                indent=2,
+            )
+        )
         return 0
 
-    proc = subprocess.run(cmd, cwd=str(workdir), capture_output=True, text=True)
+    run_env = os.environ.copy()
+    if args.pip_index_url:
+        run_env["PIP_INDEX_URL"] = args.pip_index_url
+    if args.hf_endpoint:
+        run_env["HF_ENDPOINT"] = args.hf_endpoint
+    if args.allow_package_proxy and args.package_proxy and args.package_proxy.strip().lower() != "auto":
+        proxy_val = args.package_proxy.strip()
+        run_env["HTTP_PROXY"] = proxy_val
+        run_env["HTTPS_PROXY"] = proxy_val
+        run_env["http_proxy"] = proxy_val
+        run_env["https_proxy"] = proxy_val
+
+    proc = subprocess.run(cmd, cwd=str(workdir), capture_output=True, text=True, env=run_env)
     (log_dir / "ateam-summary.json").write_text(proc.stdout, encoding="utf-8")
     if proc.stderr:
         (log_dir / "ateam-stderr.log").write_text(proc.stderr, encoding="utf-8")
@@ -894,6 +1227,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--planner-model", default=None, help="Override planner model")
     parser.add_argument("--worker-model", default=None, help="Override worker model")
     parser.add_argument("--no-reviewer", action="store_true", help="Disable reviewer stage")
+    parser.add_argument(
+        "--allow-package-proxy",
+        action="store_true",
+        help="Allow forwarding container-reachable HTTP/HTTPS proxy for package/model downloads",
+    )
+    parser.add_argument(
+        "--package-proxy",
+        default=None,
+        help="Explicit container-reachable proxy URL (or 'auto' to rewrite host loopback proxy)",
+    )
+    parser.add_argument(
+        "--pip-index-url",
+        default=None,
+        help="Optional PIP_INDEX_URL mirror override forwarded into container environment",
+    )
+    parser.add_argument(
+        "--hf-endpoint",
+        default=None,
+        help="Optional HF_ENDPOINT mirror override forwarded into container environment",
+    )
     parser.add_argument("--timeout", type=int, default=900, help="Run timeout in seconds")
     parser.add_argument("--verbose", action="store_true", help="Verbose stderr progress")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved command without running")
