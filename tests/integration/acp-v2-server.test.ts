@@ -237,37 +237,177 @@ describe("ATeam ACP v2 server", () => {
     expect(received?.subject?.type).toBe("tool_call");
   });
 
-  it("serializes active prompt turns across sessions on one connection", async () => {
-    const cwd = await createTempDir("ateam-acp-v2-serial-");
-    let releaseFirst!: () => void;
-    const firstBlocked = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
+  it("executes prompt turns concurrently across distinct sessions on one connection and routes permissions per session", async () => {
+    const cwd = await createTempDir("ateam-acp-v2-concurrent-");
+    const broker = new AcpPermissionBroker();
+
+    let markS1Entered!: () => void;
+    const s1Entered = new Promise<void>((resolve) => {
+      markS1Entered = resolve;
     });
-    const agent = new ATeamAcpV2Agent({
-      async runGoal() {
-        await firstBlocked;
-        return { status: "completed", summary: "done" };
-      }
+    let markS2Entered!: () => void;
+    const s2Entered = new Promise<void>((resolve) => {
+      markS2Entered = resolve;
     });
-    const first = agent.newSession({ cwd });
-    const second = agent.newSession({ cwd });
+    let releaseS1!: () => void;
+    const s1Gate = new Promise<void>((resolve) => {
+      releaseS1 = resolve;
+    });
+
+    const completionOrder: string[] = [];
+    const decisions = new Map<string, unknown>();
+    const permissionRequests: acp.RequestPermissionRequest[] = [];
+    const updates: acp.UpdateSessionNotification[] = [];
+
+    const agent = new ATeamAcpV2Agent(
+      {
+        async runGoal(input) {
+          if (input.goal === "goal-1") {
+            markS1Entered();
+            await s2Entered;
+            const decision = await broker.handler({
+              sessionId: "downstream-1",
+              toolCall: {
+                toolCallId: "tool-s1",
+                title: "Edit file for s1",
+                kind: "edit",
+                status: "pending",
+                locations: [{ path: join(cwd, "s1.ts") }]
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" }
+              ]
+            });
+            decisions.set(input.sessionId, decision);
+            await s1Gate;
+            completionOrder.push("s1");
+            return { status: "completed", summary: "done-s1" };
+          }
+
+          await s1Entered;
+          markS2Entered();
+          const decision = await broker.handler({
+            sessionId: "downstream-2",
+            toolCall: {
+              toolCallId: "tool-s2",
+              title: "Edit file for s2",
+              kind: "edit",
+              status: "pending",
+              locations: [{ path: join(cwd, "s2.ts") }]
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" }
+            ]
+          });
+          decisions.set(input.sessionId, decision);
+          completionOrder.push("s2");
+          return { status: "completed", summary: "done-s2" };
+        }
+      },
+      cwd,
+      broker
+    );
+
+    const s1 = agent.newSession({ cwd });
+    const s2 = agent.newSession({ cwd });
     const client = {
-      notify: async () => undefined,
-      request: async () => ({})
+      notify: async (_method: string, params: acp.UpdateSessionNotification) => {
+        updates.push(params);
+      },
+      request: async (_method: string, params: acp.RequestPermissionRequest) => {
+        permissionRequests.push(params);
+        if (params.sessionId === s1.sessionId) {
+          return { outcome: { outcome: "selected", optionId: "allow" } };
+        }
+        if (params.sessionId === s2.sessionId) {
+          return { outcome: { outcome: "selected", optionId: "deny" } };
+        }
+        throw new Error(`Unexpected permission sessionId: ${params.sessionId}`);
+      }
     } as unknown as acp.AgentContext;
 
-    agent.prompt(
-      { sessionId: first.sessionId, prompt: [{ type: "text", text: "one" }] },
+    const r1 = agent.prompt(
+      { sessionId: s1.sessionId, prompt: [{ type: "text", text: "goal-1" }] },
       client
     );
-    expect(() =>
-      agent.prompt(
-        { sessionId: second.sessionId, prompt: [{ type: "text", text: "two" }] },
-        client
-      )
-    ).toThrow(/one active prompt turn per connection/);
+    const r2 = agent.prompt(
+      { sessionId: s2.sessionId, prompt: [{ type: "text", text: "goal-2" }] },
+      client
+    );
+    expect(r1.messageId).toMatch(/^ateam-user-/);
+    expect(r2.messageId).toMatch(/^ateam-user-/);
 
-    releaseFirst();
+    const waitForIdle = async (sessionId: string): Promise<void> => {
+      const deadline = Date.now() + 2_000;
+      while (
+        Date.now() < deadline &&
+        !updates.some(
+          (n) =>
+            n.sessionId === sessionId &&
+            n.update.sessionUpdate === "state_update" &&
+            n.update.state === "idle"
+        )
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    // s2 must be able to finish completely before s1 is unblocked.
+    await waitForIdle(s2.sessionId);
+    expect(completionOrder).toEqual(["s2"]);
+    expect(
+      updates.some(
+        (n) =>
+          n.sessionId === s1.sessionId &&
+          n.update.sessionUpdate === "state_update" &&
+          n.update.state === "idle"
+      )
+    ).toBe(false);
+
+    releaseS1();
+    await waitForIdle(s1.sessionId);
+
+    expect(completionOrder).toEqual(["s2", "s1"]);
+    expect(decisions.get(s1.sessionId)).toEqual({
+      outcome: { outcome: "selected", optionId: "allow" }
+    });
+    expect(decisions.get(s2.sessionId)).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" }
+    });
+    expect(permissionRequests).toHaveLength(2);
+    expect(permissionRequests).toContainEqual(
+      expect.objectContaining({
+        sessionId: s1.sessionId,
+        title: "Edit file for s1"
+      })
+    );
+    expect(permissionRequests).toContainEqual(
+      expect.objectContaining({
+        sessionId: s2.sessionId,
+        title: "Edit file for s2"
+      })
+    );
+    expect(
+      updates.some(
+        (n) =>
+          n.sessionId === s1.sessionId &&
+          n.update.sessionUpdate === "agent_message" &&
+          n.update.content?.[0]?.type === "text" &&
+          n.update.content[0].text === "done-s1"
+      )
+    ).toBe(true);
+    expect(
+      updates.some(
+        (n) =>
+          n.sessionId === s2.sessionId &&
+          n.update.sessionUpdate === "agent_message" &&
+          n.update.content?.[0]?.type === "text" &&
+          n.update.content[0].text === "done-s2"
+      )
+    ).toBe(true);
+
     await agent.cancelAll();
   });
 

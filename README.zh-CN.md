@@ -347,7 +347,7 @@ pnpm check       # 一键执行 typecheck + test + build
 ## ⚠️ 当前限制
 
 - ACP v2 目前仍为 Preview 协议，SDK 版本已锁定。
-- ACP v1（同步 RPC）以及单条 ACP 连接上跨不同 Session 的请求目前仍为单连接单活（同一 Session 在 ACP v2 下已支持有界 FIFO 自动排队，TUI 支持 `Tab` 排队、`Enter` 插话、`/btw` 旁观与 Worker 直连）。
+- ACP v1（同步 RPC）目前仍为单连接单活；ACP v2 已支持在单条连接上并发运行多个 Session 并提供按 Session 有界 FIFO 排队（TUI 支持 `Tab` 排队、`Enter` 插话、`/btw` 旁观与 Worker 直连）。
 - 实际 Harness 兼容性取决于本地已安装的 CLI 适配器及登录鉴权状态。
 
 ---

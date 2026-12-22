@@ -347,7 +347,7 @@ pnpm check       # Run typecheck + test + build
 ## ⚠️ Current Limitations
 
 - ACP v2 is a Preview protocol and the SDK version is pinned.
-- ACP v1 (synchronous RPC) and cross-session prompts sharing a single ACP connection remain single-active per connection (same-session follow-ups on ACP v2 use a bounded FIFO queue, and TUI supports `Tab` queue, `Enter` steer, `/btw`, and direct Worker chat).
+- ACP v1 (synchronous RPC) remains single-active per connection, whereas ACP v2 supports concurrent multi-session runs on a single connection with bounded per-session FIFO queueing (and TUI supports `Tab` queue, `Enter` steer, `/btw`, and direct Worker chat).
 - Real harness compatibility depends on each installed CLI adapter and its authentication state.
 
 ---

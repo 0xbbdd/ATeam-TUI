@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AcpPermissionRequest } from "../../src/acp/permission.js";
+import { AcpPermissionBroker } from "../../src/acp/permission-broker.js";
 import { createPermissionHandler } from "../../src/cli/permissions.js";
 
 const tempDirs: string[] = [];
@@ -109,5 +110,47 @@ describe("permission policy", () => {
     });
     await expect(handler(request("/workspace/src/..meta"))).resolves.toBe("allow");
     await expect(handler(request("/workspace/src/secrets/..env"))).resolves.toBe("deny");
+  });
+});
+
+describe("AcpPermissionBroker", () => {
+  it("resolves handlers in priority order: AsyncLocalStorage -> request.sessionId -> global -> default", async () => {
+    const broker = new AcpPermissionBroker();
+
+    // 4. Default fallback (edit tool is rejected by default).
+    await expect(broker.handler(request("/workspace/a.ts"))).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "deny" }
+    });
+
+    // 3. Global legacy activate() fallback.
+    const deactivateGlobal = broker.activate(() => "allow");
+    await expect(broker.handler(request("/workspace/a.ts"))).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow" }
+    });
+
+    // 2. Exact request.sessionId overrides global fallback.
+    const deactivateExact = broker.activateForSession("s1", () => "deny");
+    await expect(broker.handler(request("/workspace/a.ts"))).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "deny" }
+    });
+
+    // 1. AsyncLocalStorage session overrides request.sessionId and global fallback.
+    const deactivateAsync = broker.activateForSession("outer-session", () => "allow");
+    await expect(
+      broker.runWithSession("outer-session", () =>
+        broker.handler({ ...request("/workspace/a.ts"), sessionId: "s1" })
+      )
+    ).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow" }
+    });
+
+    deactivateAsync();
+    deactivateExact();
+    deactivateGlobal();
+
+    // Back to default after deactivation.
+    await expect(broker.handler(request("/workspace/a.ts"))).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "deny" }
+    });
   });
 });
