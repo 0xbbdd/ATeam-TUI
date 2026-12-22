@@ -25,6 +25,11 @@ import {
   type HarnessProvider,
   type TeamBindings
 } from "./orchestrator/agents.js";
+import {
+  PooledHarnessProvider,
+  type HarnessPoolOptions,
+  type HarnessPoolStats
+} from "./orchestrator/harness-pool.js";
 import { Orchestrator } from "./orchestrator/orchestrator.js";
 import type {
   ReviewPolicy,
@@ -66,6 +71,10 @@ export interface RuntimeOptions {
   reviewPolicy?: ReviewPolicy;
   /** Enable single-task fast-path finalization (avoids redundant finalizer cold-start). */
   fastPath?: boolean;
+  /** Reuse initialized ACP harness processes across turns in the same cwd. Defaults to true. */
+  enableHarnessPool?: boolean;
+  /** Optional configuration overrides for the ACP harness pool. */
+  harnessPoolOptions?: HarnessPoolOptions;
 }
 
 export interface ATeamRuntime {
@@ -85,6 +94,7 @@ export interface ATeamRuntime {
   summarizeContext(input: ContextSummarizerInput): Promise<string>;
   messageWorker(input: DirectWorkerMessageInput): Promise<string>;
   observeSession(input: BtwObserveInput): Promise<string>;
+  harnessPoolStats?(): HarnessPoolStats;
   close(): Promise<void>;
 }
 
@@ -108,7 +118,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     return descriptor;
   };
 
-  const provider: HarnessProvider = {
+  const baseProvider: HarnessProvider = {
     create(descriptor, harnessCwd) {
       const harnessOptions: ConstructorParameters<typeof AcpHarness>[1] = {
         cwd: harnessCwd,
@@ -127,6 +137,15 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
         : new AcpHarness(descriptor, harnessOptions);
     }
   };
+
+  const enableHarnessPool =
+    options.enableHarnessPool ??
+    options.config.orchestration.harnessPool ??
+    true;
+  const harnessPool = enableHarnessPool
+    ? new PooledHarnessProvider(baseProvider, options.harnessPoolOptions)
+    : undefined;
+  const provider: HarnessProvider = harnessPool ?? baseProvider;
 
   const workers: TeamBindings["workers"] = {};
   for (const [role, binding] of Object.entries(options.config.workers)) {
@@ -259,7 +278,17 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     async observeSession(input: BtwObserveInput): Promise<string> {
       return baseExecutor.observeSession(input);
     },
+    ...(harnessPool
+      ? {
+          harnessPoolStats(): HarnessPoolStats {
+            return harnessPool.getStats();
+          }
+        }
+      : {}),
     async close() {
+      if (harnessPool) {
+        await harnessPool.dispose().catch(() => undefined);
+      }
       await Promise.all(
         [...workspaceManagers.values()].map((manager) =>
           manager.cleanup().catch(() => undefined)
