@@ -12,6 +12,7 @@ import type {
   HarnessDescriptor,
   HarnessFactory,
   HarnessLaunchOptions,
+  HarnessMcpHttpServer,
   HarnessPromptOptions,
   HarnessPromptResult,
   HarnessUsage
@@ -297,7 +298,10 @@ export class AcpV2Harness implements Harness {
 
     let sessionId: string;
     try {
-      sessionId = options.sessionId ?? this.#lastSessionId ?? (await this.#newSession(options.cwd));
+      sessionId =
+        options.sessionId ??
+        this.#lastSessionId ??
+        (await this.#newSession(options.cwd, options.mcpServers));
     } catch (error) {
       if (error instanceof AcpV2HarnessTimeoutError) await this.close();
       throw error;
@@ -457,14 +461,17 @@ export class AcpV2Harness implements Harness {
     this.#initialized = true;
   }
 
-  async #newSession(cwd: string): Promise<string> {
+  async #newSession(
+    cwd: string,
+    mcpServers?: readonly HarnessMcpHttpServer[]
+  ): Promise<string> {
     const response = await this.#requestWithTimeout(
       (signal) =>
         this.#requireContext().request(
           acp.methods.agent.session.new,
           {
             cwd: resolvePath(cwd),
-            mcpServers: []
+            mcpServers: mcpServers ? [...mcpServers] : []
           },
           { cancellationSignal: signal, stopWaitingOnCancel: true }
         ),
