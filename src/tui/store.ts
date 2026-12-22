@@ -101,6 +101,15 @@ export interface BtwObserverState {
   readonly startedAt: number;
 }
 
+export interface TuiBudget {
+  spentUSD: number;
+  limitUSD?: number;
+  inputTokens: number;
+  outputTokens: number;
+  warning: boolean;
+  exceeded: boolean;
+}
+
 export interface TuiState {
   transcript: TranscriptEntry[];
   runStatus: RunStatus;
@@ -121,6 +130,7 @@ export interface TuiState {
   runStartedAt: number | null;
   activeAbortController: AbortController | null;
   permissionModal: PermissionModalState | null;
+  budget: TuiBudget | null;
   cwd: string;
   plannerHarness: string;
   protocolVersion: string;
@@ -273,6 +283,7 @@ export class InkTuiStore implements TuiStore {
       runStartedAt: null,
       activeAbortController: null,
       permissionModal: null,
+      budget: null,
       cwd: options.cwd ?? process.cwd(),
       plannerHarness: options.plannerHarness ?? "claude",
       protocolVersion: formatProtocolVersion(options.protocolVersion ?? "ACP v2")
@@ -303,7 +314,8 @@ export class InkTuiStore implements TuiStore {
       busy: true,
       runStartedAt: this.#now().getTime(),
       activeAbortController: controller,
-      permissionModal: null
+      permissionModal: null,
+      budget: null
     };
     this.#finalizedRuns.delete(runId);
     this.#notify();
@@ -368,7 +380,8 @@ export class InkTuiStore implements TuiStore {
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
-      permissionModal: null
+      permissionModal: null,
+      budget: null
     };
     this.#notify();
   }
@@ -435,6 +448,7 @@ export class InkTuiStore implements TuiStore {
       runStartedAt: null,
       activeAbortController: null,
       permissionModal: null,
+      budget: null,
       ...(session.cwd ? { cwd: session.cwd } : {})
     };
     this.#notify();
@@ -865,7 +879,8 @@ export class InkTuiStore implements TuiStore {
           runId: event.runId,
           runStatus: "planning",
           busy: true,
-          runStartedAt: this.#state.runStartedAt ?? this.#now().getTime()
+          runStartedAt: this.#state.runStartedAt ?? this.#now().getTime(),
+          budget: null
         };
         this.#notify();
         return;
@@ -1349,6 +1364,22 @@ export class InkTuiStore implements TuiStore {
             : session
         );
         this.#state = { ...this.#state, workerSessions };
+        this.#notify();
+        return;
+      }
+      case "run.budget": {
+        const previous = this.#state.budget;
+        this.#state = {
+          ...this.#state,
+          budget: {
+            spentUSD: event.spentUSD,
+            ...(event.limitUSD === undefined ? {} : { limitUSD: event.limitUSD }),
+            inputTokens: event.inputTokens,
+            outputTokens: event.outputTokens,
+            warning: event.warning ?? previous?.warning ?? false,
+            exceeded: event.exceeded ?? previous?.exceeded ?? false
+          }
+        };
         this.#notify();
         return;
       }

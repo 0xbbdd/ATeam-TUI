@@ -24,6 +24,7 @@ import {
   validateTaskGraph
 } from "./scheduler.js";
 import type { TaskSchedulerResult } from "./scheduler.js";
+import { RunBudgetTracker, type RecordUsageInput } from "./budget.js";
 
 export interface OrchestratorRunOptions {
   runId?: string;
@@ -70,6 +71,7 @@ export class Orchestrator {
   readonly #maxConcurrency: number;
   readonly #maxRetries: number;
   readonly #stallTimeoutMs: number;
+  readonly #runBudgetUSD: number | undefined;
   readonly #now: () => Date;
 
   constructor(options: OrchestratorOptions) {
@@ -92,6 +94,7 @@ export class Orchestrator {
     this.#maxConcurrency = maxConcurrency;
     this.#maxRetries = maxRetries;
     this.#stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS);
+    this.#runBudgetUSD = options.runBudgetUSD;
     this.#now = options.now ?? (() => new Date());
   }
 
@@ -146,6 +149,25 @@ export class Orchestrator {
     let conversationSummary: string | undefined;
     let recentMessages: RunContext["recentMessages"];
 
+    const runController = new AbortController();
+    const onExternalAbort = (): void => runController.abort(signal.reason);
+    if (signal.aborted) runController.abort(signal.reason);
+    else signal.addEventListener("abort", onExternalAbort, { once: true });
+    const runSignal = runController.signal;
+    const budget =
+      this.#runBudgetUSD === undefined
+        ? undefined
+        : new RunBudgetTracker({ limitUSD: this.#runBudgetUSD });
+    let budgetExceeded = false;
+    let budgetEventChain: Promise<void> = Promise.resolve();
+    const budgetSummary = (): string => {
+      const snapshot = budget?.getSnapshot();
+      if (!snapshot || snapshot.limitUSD === undefined) {
+        return "Run budget exceeded.";
+      }
+      return `Run budget exceeded: spent $${snapshot.spentUSD.toFixed(2)} of $${snapshot.limitUSD.toFixed(2)} limit.`;
+    };
+
     if (this.#sessions && requestedSessionId) {
       const session = this.#sessions.ensureSession(requestedSessionId, cwd, goal);
       activeSessionId = session.id;
@@ -153,7 +175,7 @@ export class Orchestrator {
         ? this.#planner.summarizeContext.bind(this.#planner)
         : undefined;
       const snapshot = await this.#sessions.prepareContext(session.id, {
-        signal,
+        signal: runSignal,
         ...(summarizer ? { summarizer } : {})
       });
       if (snapshot?.summary) conversationSummary = snapshot.summary;
@@ -190,12 +212,16 @@ export class Orchestrator {
       }
     }
 
-    const context: RunContext = {
+    let runStatus: RunResult["status"] = "failed";
+    let summary = "";
+    let failureReported = false;
+    let context!: RunContext;
+    context = {
       runId,
       ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
       goal,
       cwd,
-      signal,
+      signal: runSignal,
       emit: async (event) => {
         if (this.#sessions && activeSessionId) {
           try {
@@ -207,6 +233,41 @@ export class Orchestrator {
         await events.emit(event);
       },
       now: () => this.#now(),
+      ...(budget ? { budget } : {}),
+      ...(budget
+        ? {
+            recordUsage: (input: RecordUsageInput) => {
+              const result = budget.recordUsage(input);
+              const snapshot = result.snapshot;
+              const budgetEvent: OrchestratorEvent = {
+                type: "run.budget",
+                runId,
+                spentUSD: snapshot.spentUSD,
+                ...(snapshot.limitUSD === undefined
+                  ? {}
+                  : { limitUSD: snapshot.limitUSD }),
+                inputTokens: snapshot.inputTokens,
+                outputTokens: snapshot.outputTokens,
+                ...(result.justCrossedWarning ? { warning: true } : {}),
+                ...(result.justExceeded ? { exceeded: true } : {})
+              };
+              const exceeded = result.justExceeded;
+              const message = exceeded ? budgetSummary() : undefined;
+              budgetEventChain = budgetEventChain.then(async () => {
+                await context.emit(budgetEvent);
+                if (message !== undefined) {
+                  await context.emit({ type: "run.error", runId, message });
+                }
+              });
+              budgetEventChain.catch(() => undefined);
+              if (message !== undefined) {
+                budgetExceeded = true;
+                failureReported = true;
+                runController.abort(new Error(message));
+              }
+            }
+          }
+        : {}),
       ...(conversationSummary === undefined ? {} : { conversationSummary }),
       ...(ledgerSummary === undefined ? {} : { ledgerSummary }),
       ...(recentMessages === undefined ? {} : { recentMessages }),
@@ -227,9 +288,6 @@ export class Orchestrator {
     let plan: TeamPlan = { version: 1, intent: goal, tasks: [] };
     let results: TaskResult[] = [];
     const collectedReviews: ReviewResult[] = [];
-    let runStatus: RunResult["status"] = "failed";
-    let summary = "";
-    let failureReported = false;
 
     try {
       await this.#store?.createRun(runId, goal, cwd, activeSessionId);
@@ -238,7 +296,7 @@ export class Orchestrator {
 
       const planned = await awaitWithAbort(
         this.#planner.createPlan(goal, context),
-        signal
+        runSignal
       );
       plan = teamPlanSchema.parse(planned);
 
@@ -262,7 +320,7 @@ export class Orchestrator {
           await this.#setRunStatus(context, "planning");
           const revised = await awaitWithAbort(
             this.#planner.revisePlan(goal, plan, results, context),
-            signal
+            runSignal
           );
           plan = teamPlanSchema.parse(revised);
           if (isDirectReplyPlan(plan)) {
@@ -296,7 +354,10 @@ export class Orchestrator {
         }
       }
     } catch (error) {
-      if (signal.aborted) {
+      if (budgetExceeded) {
+        runStatus = "failed";
+        summary = budgetSummary();
+      } else if (runSignal.aborted) {
         runStatus = "cancelled";
         summary = "Run cancelled.";
       } else {
@@ -310,6 +371,12 @@ export class Orchestrator {
         failureReported = true;
       }
     }
+
+    if (budgetExceeded) {
+      runStatus = "failed";
+      summary = budgetSummary();
+    }
+    await budgetEventChain.catch(() => undefined);
 
     if (runStatus === "failed" && !failureReported) {
       await this.#safeEmit(context, {
@@ -356,6 +423,7 @@ export class Orchestrator {
       }
     }
 
+    signal.removeEventListener("abort", onExternalAbort);
     return {
       runId,
       ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),

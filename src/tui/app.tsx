@@ -6660,6 +6660,11 @@ function statusText(
   return [
     `Status: ${state.runStatus}${state.busy ? " (busy)" : ""}`,
     `Run: ${state.runId ?? "none"}`,
+    ...(state.budget?.limitUSD !== undefined
+      ? [
+          `Budget: $${state.budget.spentUSD.toFixed(2)} / $${state.budget.limitUSD.toFixed(2)}`
+        ]
+      : []),
     `Tasks: ${completed}/${state.tasks.length} completed, ${running} running, ${failed} failed`,
     `Workers: ${state.workers.length}`,
     ...(goalMode

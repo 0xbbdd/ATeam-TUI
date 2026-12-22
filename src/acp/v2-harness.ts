@@ -13,13 +13,15 @@ import type {
   HarnessFactory,
   HarnessLaunchOptions,
   HarnessPromptOptions,
-  HarnessPromptResult
+  HarnessPromptResult,
+  HarnessUsage
 } from "../adapters/types.js";
 import {
   resolvePermissionRequest,
   type AcpPermissionHandler,
   type AcpPermissionRequest
 } from "./permission.js";
+import { extractUsage, mergeUsage, overlayUsage } from "./usage.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
@@ -95,6 +97,7 @@ export interface AcpV2HarnessOptions extends HarnessLaunchOptions {
 
 interface PromptState {
   text: string;
+  usage?: HarnessUsage;
   onText?: (text: string) => void;
   onUpdate?: (update: unknown) => void;
   onToolUpdate?: (update: acp.SessionUpdate) => void;
@@ -104,6 +107,12 @@ interface PromptState {
 
 interface ActivePromptState extends PromptState {
   sessionId: string;
+}
+
+function usageResult(
+  usage: HarnessUsage | undefined
+): { usage?: HarnessUsage } {
+  return usage === undefined ? {} : { usage };
 }
 
 function errorFrom(value: unknown): Error {
@@ -366,7 +375,7 @@ export class AcpV2Harness implements Harness {
             `ACP v2 harness "${this.descriptor.id}" prompt timed out after ${timeoutMs}ms`
           );
         }
-        return { text: state.text, sessionId, stopReason: "cancelled" };
+        return { text: state.text, sessionId, stopReason: "cancelled", ...usageResult(state.usage) };
       }
 
       const idle = await waitForAbort(state.idle.promise, controller.signal);
@@ -376,13 +385,14 @@ export class AcpV2Harness implements Harness {
             `ACP v2 harness "${this.descriptor.id}" prompt timed out after ${timeoutMs}ms`
           );
         }
-        return { text: state.text, sessionId, stopReason: "cancelled" };
+        return { text: state.text, sessionId, stopReason: "cancelled", ...usageResult(state.usage) };
       }
 
       return {
         text: state.text,
         sessionId,
-        stopReason: idle.value
+        stopReason: idle.value,
+        ...usageResult(overlayUsage(state.usage, extractUsage(accepted.value)))
       };
     } catch (error) {
       if (timedOut) {
@@ -392,7 +402,7 @@ export class AcpV2Harness implements Harness {
         );
       }
       if (controller.signal.aborted) {
-        return { text: state.text, sessionId, stopReason: "cancelled" };
+        return { text: state.text, sessionId, stopReason: "cancelled", ...usageResult(state.usage) };
       }
       throw error;
     } finally {
@@ -626,6 +636,11 @@ export class AcpV2Harness implements Harness {
     if (update.sessionUpdate === "state_update" && update.state === "idle" && state) {
       const stopReason = update.stopReason;
       state.idle.resolve(typeof stopReason === "string" ? stopReason : "end_turn");
+    }
+
+    if (state) {
+      const merged = mergeUsage(state.usage, extractUsage(update));
+      if (merged) state.usage = merged;
     }
 
     if (state?.onUpdate) {

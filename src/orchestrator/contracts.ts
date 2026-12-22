@@ -10,6 +10,7 @@ import type { MemoryManager } from "../memory/manager.js";
 import type { ContextSummarizerInput } from "../session/compaction.js";
 import type { SessionManager } from "../session/manager.js";
 import type { StoredMemory, StoredSessionMessage } from "../storage/store.js";
+import type { RecordUsageInput, RunBudgetTracker } from "./budget.js";
 
 export interface RunContext {
   runId: string;
@@ -28,6 +29,8 @@ export interface RunContext {
     query: string,
     role?: AgentRole
   ) => Promise<readonly StoredMemory[]>;
+  recordUsage?: (input: RecordUsageInput) => void;
+  budget?: RunBudgetTracker;
 }
 
 export interface Planner {
@@ -94,6 +97,7 @@ export interface OrchestratorOptions {
   maxConcurrency?: number;
   maxRetries?: number;
   stallTimeoutMs?: number;
+  runBudgetUSD?: number;
   now?: () => Date;
 }
 
