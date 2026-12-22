@@ -18,6 +18,15 @@ import type {
 
 export type { AcpRunInput, AcpRunOutput, AcpRunService } from "./server.js";
 
+export const DEFAULT_MAX_PROMPT_QUEUE_SIZE = 8;
+
+export interface AcpV2AgentOptions {
+  /** Maximum number of follow-up prompts that may wait per session (default: 8). */
+  maxQueueSize?: number;
+  /** Clear remaining queued prompts when the active turn fails (default: true). */
+  clearQueueOnFailure?: boolean;
+}
+
 interface PlanEntryState {
   status: acp.PlanEntryStatus;
   title: string;
@@ -27,6 +36,13 @@ interface PlanEntryState {
 interface PromptIdempotencyRecord {
   messageId: string;
   prompt: string;
+}
+
+interface QueuedPromptEntry {
+  messageId: string;
+  prompt: string;
+  client: acp.AgentContext;
+  userMessageEmitted: boolean;
 }
 
 interface SessionState {
@@ -39,6 +55,7 @@ interface SessionState {
   updatedAt: string;
   abort: AbortController | null;
   runPromise: Promise<void> | null;
+  queuedPrompts: QueuedPromptEntry[];
   planEntries: Map<string, PlanEntryState>;
   announcedChildren: Set<string>;
   idempotency: Map<string, PromptIdempotencyRecord>;
@@ -46,13 +63,16 @@ interface SessionState {
 
 /**
  * ACP v2 Agent that keeps the Planner as the user-facing session while
- * projecting worker activity through v2 child-session updates.
+ * projecting worker activity through v2 child-session updates and buffering
+ * follow-up prompts in a bounded per-session FIFO queue.
  */
 export class ATeamAcpV2Agent {
   readonly #service: AcpRunService;
   readonly #allowedRoot: string | undefined;
   readonly #permissions: AcpPermissionBroker | undefined;
   readonly #store: SqliteRunStore | undefined;
+  readonly #maxQueueSize: number;
+  readonly #clearQueueOnFailure: boolean;
   readonly #sessions = new Map<string, SessionState>();
   #activeRunSessionId: string | undefined;
 
@@ -60,12 +80,19 @@ export class ATeamAcpV2Agent {
     service: AcpRunService,
     allowedRoot?: string,
     permissions?: AcpPermissionBroker,
-    store?: SqliteRunStore
+    store?: SqliteRunStore,
+    options: AcpV2AgentOptions = {}
   ) {
+    const maxQueueSize = options.maxQueueSize ?? DEFAULT_MAX_PROMPT_QUEUE_SIZE;
+    if (!Number.isInteger(maxQueueSize) || maxQueueSize < 0) {
+      throw new RangeError("maxQueueSize must be a non-negative integer");
+    }
     this.#service = service;
     this.#allowedRoot = allowedRoot === undefined ? undefined : resolve(allowedRoot);
     this.#permissions = permissions;
     this.#store = store;
+    this.#maxQueueSize = maxQueueSize;
+    this.#clearQueueOnFailure = options.clearQueueOnFailure ?? true;
   }
 
   initialize(_params: acp.InitializeRequest): acp.InitializeResponse {
@@ -101,6 +128,7 @@ export class ATeamAcpV2Agent {
       updatedAt,
       abort: null,
       runPromise: null,
+      queuedPrompts: [],
       planEntries: new Map(),
       announcedChildren: new Set(),
       idempotency: new Map()
@@ -162,6 +190,7 @@ export class ATeamAcpV2Agent {
           updatedAt: persisted.updatedAt,
           abort: null,
           runPromise: null,
+          queuedPrompts: [],
           planEntries: new Map(),
           announcedChildren: new Set(),
           idempotency: new Map()
@@ -192,6 +221,7 @@ export class ATeamAcpV2Agent {
     if (!session) return {};
 
     session.open = false;
+    session.queuedPrompts.length = 0;
     session.abort?.abort(new Error("ACP session closed"));
     if (session.runPromise) {
       await settleWithin(session.runPromise, 2_000);
@@ -202,6 +232,17 @@ export class ATeamAcpV2Agent {
       await this.#sendIdle(session, client, "cancelled").catch(() => undefined);
     }
     return {};
+  }
+
+  getQueuedPrompts(
+    sessionId: string
+  ): readonly { messageId: string; prompt: string }[] {
+    const session = this.#sessions.get(sessionId);
+    if (!session) return [];
+    return session.queuedPrompts.map(({ messageId, prompt }) => ({
+      messageId,
+      prompt
+    }));
   }
 
   prompt(params: acp.PromptRequest, client: acp.AgentContext): acp.PromptResponse {
@@ -228,17 +269,56 @@ export class ATeamAcpV2Agent {
       }
     }
 
-    if (session.state === "running") {
-      throw acp.RequestError.invalidParams(
-        { sessionId: params.sessionId },
-        "ATeam currently supports one active prompt turn per session"
-      );
-    }
-    if (this.#activeRunSessionId !== undefined) {
+    if (
+      this.#activeRunSessionId !== undefined &&
+      this.#activeRunSessionId !== session.sessionId
+    ) {
       throw acp.RequestError.invalidParams(
         { sessionId: params.sessionId },
         "ATeam currently supports one active prompt turn per connection"
       );
+    }
+
+    if (session.state === "running") {
+      if (session.queuedPrompts.length >= this.#maxQueueSize) {
+        throw acp.RequestError.invalidParams(
+          {
+            sessionId: params.sessionId,
+            maxQueueSize: this.#maxQueueSize
+          },
+          `Prompt queue is full (max ${this.#maxQueueSize} queued prompts per session)`
+        );
+      }
+
+      const messageId = `ateam-user-${randomUUID()}`;
+      if (key) session.idempotency.set(key, { messageId, prompt });
+      const position = session.queuedPrompts.length + 1;
+      session.queuedPrompts.push({
+        messageId,
+        prompt,
+        client,
+        userMessageEmitted: true
+      });
+      session.updatedAt = new Date().toISOString();
+
+      void (async () => {
+        await client.notify(acp.methods.client.session.update, {
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: "user_message",
+            messageId,
+            content: [{ type: "text", text: prompt }]
+          }
+        });
+        await this.#sendTextChunk(
+          session,
+          client,
+          `${messageId}-queued`,
+          `Queued (#${position}): will run after the active turn completes.\n`
+        );
+      })().catch(() => undefined);
+
+      return { messageId };
     }
 
     const messageId = `ateam-user-${randomUUID()}`;
@@ -248,7 +328,13 @@ export class ATeamAcpV2Agent {
     session.announcedChildren.clear();
     this.#activeRunSessionId = session.sessionId;
 
-    const run = this.#executePrompt(session, prompt, messageId, client);
+    const initialEntry: QueuedPromptEntry = {
+      messageId,
+      prompt,
+      client,
+      userMessageEmitted: false
+    };
+    const run = this.#runSessionLoop(session, initialEntry);
     session.runPromise = run;
     void run.finally(() => {
       if (session.runPromise === run) session.runPromise = null;
@@ -259,24 +345,77 @@ export class ATeamAcpV2Agent {
 
   cancel(params: acp.CancelSessionNotification): void {
     const session = this.#sessions.get(params.sessionId);
-    session?.abort?.abort(new Error("ACP prompt cancelled"));
+    if (!session) return;
+    session.queuedPrompts.length = 0;
+    session.abort?.abort(new Error("ACP prompt cancelled"));
   }
 
   async cancelAll(): Promise<void> {
     const runs: Promise<void>[] = [];
     for (const session of this.#sessions.values()) {
+      session.queuedPrompts.length = 0;
       session.abort?.abort(new Error("ACP connection closed"));
       if (session.runPromise) runs.push(session.runPromise);
     }
     await Promise.allSettled(runs);
   }
 
-  async #executePrompt(
+  async #runSessionLoop(
     session: SessionState,
-    prompt: string,
-    messageId: string,
-    client: acp.AgentContext
+    initialEntry: QueuedPromptEntry
   ): Promise<void> {
+    let current: QueuedPromptEntry | undefined = initialEntry;
+    let lastClient = initialEntry.client;
+    let stopReason: string = "end_turn";
+
+    try {
+      while (current !== undefined) {
+        lastClient = current.client;
+        session.announcedChildren.clear();
+        stopReason = await this.#executeSingleTurn(session, current);
+
+        if (!session.open) {
+          session.queuedPrompts.length = 0;
+          break;
+        }
+
+        if (stopReason !== "end_turn") {
+          const shouldClear =
+            stopReason === "cancelled" || this.#clearQueueOnFailure;
+          if (shouldClear && session.queuedPrompts.length > 0) {
+            const dropped = session.queuedPrompts.splice(0).length;
+            await this.#sendTextChunk(
+              session,
+              lastClient,
+              `ateam-queue-cleared-${randomUUID()}`,
+              `Cleared ${dropped} queued prompt${dropped === 1 ? "" : "s"} because the active turn ${
+                stopReason === "cancelled" ? "was cancelled" : "failed"
+              }.\n`
+            ).catch(() => undefined);
+            break;
+          }
+          if (session.queuedPrompts.length === 0) break;
+        }
+
+        current = session.queuedPrompts.shift();
+      }
+    } finally {
+      session.abort = null;
+      session.state = "idle";
+      session.lastStopReason = stopReason;
+      session.updatedAt = new Date().toISOString();
+      if (this.#activeRunSessionId === session.sessionId) {
+        this.#activeRunSessionId = undefined;
+      }
+      await this.#sendIdle(session, lastClient, stopReason).catch(() => undefined);
+    }
+  }
+
+  async #executeSingleTurn(
+    session: SessionState,
+    entry: QueuedPromptEntry
+  ): Promise<string> {
+    const { prompt, messageId, client, userMessageEmitted } = entry;
     const abort = new AbortController();
     session.abort = abort;
     let stopReason: string = "error";
@@ -290,14 +429,16 @@ export class ATeamAcpV2Agent {
     });
 
     try {
-      await client.notify(acp.methods.client.session.update, {
-        sessionId: session.sessionId,
-        update: {
-          sessionUpdate: "user_message",
-          messageId,
-          content: [{ type: "text", text: prompt }]
-        }
-      });
+      if (!userMessageEmitted) {
+        await client.notify(acp.methods.client.session.update, {
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: "user_message",
+            messageId,
+            content: [{ type: "text", text: prompt }]
+          }
+        });
+      }
       await this.#sendRunning(session, client);
       await this.#sendTextChunk(
         session,
@@ -351,15 +492,11 @@ export class ATeamAcpV2Agent {
       }
     } finally {
       deactivatePermissions?.();
-      session.abort = null;
-      session.state = "idle";
-      session.lastStopReason = stopReason;
-      session.updatedAt = new Date().toISOString();
-      if (this.#activeRunSessionId === session.sessionId) {
-        this.#activeRunSessionId = undefined;
+      if (session.abort === abort) {
+        session.abort = null;
       }
-      await this.#sendIdle(session, client, stopReason).catch(() => undefined);
     }
+    return stopReason;
   }
 
   async #handleEvent(
@@ -597,9 +734,10 @@ export function createAcpV2App(
   service: AcpRunService,
   allowedRoot?: string,
   permissions?: AcpPermissionBroker,
-  store?: SqliteRunStore
+  store?: SqliteRunStore,
+  options?: AcpV2AgentOptions
 ): acp.AgentApp {
-  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store);
+  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store, options);
   return acp
     .agent({ name: "ateam-cli-v2" })
     .onConnect((connection) => {
@@ -632,11 +770,12 @@ export async function serveAcpV2(
   service: AcpRunService,
   allowedRoot?: string,
   permissions?: AcpPermissionBroker,
-  store?: SqliteRunStore
+  store?: SqliteRunStore,
+  options?: AcpV2AgentOptions
 ): Promise<void> {
   const input = Writable.toWeb(process.stdout);
   const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
-  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store);
+  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store, options);
   const app = acp
     .agent({ name: "ateam-cli-v2" })
     .onConnect((connection) => {

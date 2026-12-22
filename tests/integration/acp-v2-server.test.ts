@@ -325,4 +325,206 @@ describe("ATeam ACP v2 server", () => {
     }
   });
 
+  it("queues concurrent prompts per session in FIFO order with idempotency dedup and backpressure", async () => {
+    const cwd = await createTempDir("ateam-acp-v2-queue-");
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const executedGoals: string[] = [];
+    const notifications: acp.UpdateSessionNotification[] = [];
+
+    const service: AcpRunService = {
+      async runGoal(input) {
+        executedGoals.push(input.goal);
+        if (input.goal === "first") {
+          await firstGate;
+        }
+        return { status: "completed", summary: `done:${input.goal}` };
+      }
+    };
+
+    const agent = new ATeamAcpV2Agent(service, cwd, undefined, undefined, {
+      maxQueueSize: 2
+    });
+    const session = agent.newSession({ cwd });
+    const client = {
+      notify: async (_method: string, params: acp.UpdateSessionNotification) => {
+        notifications.push(params);
+      },
+      request: async () => ({})
+    } as unknown as acp.AgentContext;
+
+    const r1 = agent.prompt(
+      { sessionId: session.sessionId, prompt: [{ type: "text", text: "first" }] },
+      client
+    );
+    const r2 = agent.prompt(
+      {
+        sessionId: session.sessionId,
+        prompt: [{ type: "text", text: "second" }],
+        idempotencyKey: "k-2"
+      },
+      client
+    );
+    // Duplicate idempotencyKey while queued returns same messageId without consuming another slot.
+    const r2Dup = agent.prompt(
+      {
+        sessionId: session.sessionId,
+        prompt: [{ type: "text", text: "second" }],
+        idempotencyKey: "k-2"
+      },
+      client
+    );
+    expect(r2Dup.messageId).toBe(r2.messageId);
+
+    const r3 = agent.prompt(
+      { sessionId: session.sessionId, prompt: [{ type: "text", text: "third" }] },
+      client
+    );
+    expect(r1.messageId).not.toBe(r2.messageId);
+    expect(r2.messageId).not.toBe(r3.messageId);
+    expect(agent.getQueuedPrompts(session.sessionId).map((q) => q.prompt)).toEqual([
+      "second",
+      "third"
+    ]);
+
+    // Queue is now at maxQueueSize=2 -> 4th prompt fails with backpressure error.
+    expect(() =>
+      agent.prompt(
+        { sessionId: session.sessionId, prompt: [{ type: "text", text: "fourth" }] },
+        client
+      )
+    ).toThrow(/Prompt queue is full \(max 2/);
+
+    releaseFirst();
+
+    // Wait for all three turns to drain and transition to idle.
+    const deadline = Date.now() + 2_000;
+    while (
+      Date.now() < deadline &&
+      !notifications.some(
+        (n) =>
+          n.update.sessionUpdate === "state_update" && n.update.state === "idle"
+      )
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(executedGoals).toEqual(["first", "second", "third"]);
+    expect(agent.getQueuedPrompts(session.sessionId)).toEqual([]);
+    expect(
+      notifications.some(
+        (n) =>
+          n.update.sessionUpdate === "agent_message_chunk" &&
+          n.update.content.type === "text" &&
+          n.update.content.text.includes("Queued (#1)")
+      )
+    ).toBe(true);
+    const agentMessages = notifications
+      .filter((n) => n.update.sessionUpdate === "agent_message")
+      .map((n) =>
+        n.update.sessionUpdate === "agent_message" &&
+        n.update.content?.[0]?.type === "text"
+          ? n.update.content[0].text
+          : ""
+      );
+    expect(agentMessages).toEqual(["done:first", "done:second", "done:third"]);
+  });
+
+  it("clears queued prompts on session/cancel and on failed active turns", async () => {
+    const cwd = await createTempDir("ateam-acp-v2-queue-clear-");
+
+    // 1. Cancel clears queued prompts.
+    let markCancelTurnStarted!: () => void;
+    const cancelTurnStarted = new Promise<void>((resolve) => {
+      markCancelTurnStarted = resolve;
+    });
+    const executedOnCancel: string[] = [];
+    const cancelAgent = new ATeamAcpV2Agent({
+      async runGoal(input) {
+        executedOnCancel.push(input.goal);
+        markCancelTurnStarted();
+        await new Promise<void>((resolve) => {
+          if (input.signal.aborted) {
+            resolve();
+            return;
+          }
+          input.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { status: "cancelled", summary: "cancelled" };
+      }
+    });
+    const s1 = cancelAgent.newSession({ cwd });
+    const noopClient = {
+      notify: async () => undefined,
+      request: async () => ({})
+    } as unknown as acp.AgentContext;
+    cancelAgent.prompt(
+      { sessionId: s1.sessionId, prompt: [{ type: "text", text: "turn-1" }] },
+      noopClient
+    );
+    await cancelTurnStarted;
+    cancelAgent.prompt(
+      { sessionId: s1.sessionId, prompt: [{ type: "text", text: "turn-2" }] },
+      noopClient
+    );
+    expect(cancelAgent.getQueuedPrompts(s1.sessionId)).toHaveLength(1);
+    cancelAgent.cancel({ sessionId: s1.sessionId });
+    expect(cancelAgent.getQueuedPrompts(s1.sessionId)).toHaveLength(0);
+    await cancelAgent.cancelAll();
+    expect(executedOnCancel).toEqual(["turn-1"]);
+
+    // 2. Failure clears queued prompts by default (clearQueueOnFailure: true).
+    let releaseFailTurn!: () => void;
+    const failGate = new Promise<void>((resolve) => {
+      releaseFailTurn = resolve;
+    });
+    const executedOnFail: string[] = [];
+    const failUpdates: acp.UpdateSessionNotification[] = [];
+    const failAgent = new ATeamAcpV2Agent({
+      async runGoal(input) {
+        executedOnFail.push(input.goal);
+        await failGate;
+        return { status: "failed", summary: "boom" };
+      }
+    });
+    const s2 = failAgent.newSession({ cwd });
+    const failClient = {
+      notify: async (_method: string, params: acp.UpdateSessionNotification) => {
+        failUpdates.push(params);
+      },
+      request: async () => ({})
+    } as unknown as acp.AgentContext;
+    failAgent.prompt(
+      { sessionId: s2.sessionId, prompt: [{ type: "text", text: "fail-1" }] },
+      failClient
+    );
+    failAgent.prompt(
+      { sessionId: s2.sessionId, prompt: [{ type: "text", text: "stale-2" }] },
+      failClient
+    );
+    releaseFailTurn();
+    const deadline = Date.now() + 2_000;
+    while (
+      Date.now() < deadline &&
+      !failUpdates.some(
+        (n) =>
+          n.update.sessionUpdate === "state_update" && n.update.state === "idle"
+      )
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(executedOnFail).toEqual(["fail-1"]);
+    expect(failAgent.getQueuedPrompts(s2.sessionId)).toEqual([]);
+    expect(
+      failUpdates.some(
+        (n) =>
+          n.update.sessionUpdate === "agent_message_chunk" &&
+          n.update.content.type === "text" &&
+          n.update.content.text.includes("Cleared 1 queued prompt")
+      )
+    ).toBe(true);
+  });
+
 });
