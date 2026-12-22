@@ -17,6 +17,7 @@ export interface WorkspaceManagerConfig {
   rootDir?: string;
   tempRoot?: string;
   cleanup?: boolean;
+  autoMerge?: boolean;
   workspace?: Partial<WorkspaceConfig>;
 }
 
@@ -52,7 +53,17 @@ export interface WorkspaceLease {
   /** True when release() leaves the managed directory/worktree on disk. */
   retained: boolean;
   kind: "cwd" | "git-worktree" | "temp";
+  /** Branch created for a git worktree lease. */
+  branch?: string;
   release(): Promise<void>;
+}
+
+export interface WorktreeMergeResult {
+  status: "merged" | "no_changes" | "conflict" | "dirty_target" | "skipped";
+  branch?: string;
+  commitSha?: string;
+  conflictFiles?: string[];
+  message: string;
 }
 
 export type Workspace = WorkspaceLease;
@@ -71,6 +82,9 @@ interface ActiveWorkspace {
   managed: boolean;
   kind: WorkspaceLease["kind"];
   gitRoot?: string;
+  branch?: string;
+  baseSha?: string;
+  merged: boolean;
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -117,10 +131,18 @@ function assertInside(root: string, candidate: string): void {
   }
 }
 
+const FALLBACK_GIT_IDENTITY = Object.freeze({
+  GIT_AUTHOR_NAME: "ATeam",
+  GIT_AUTHOR_EMAIL: "ateam@localhost",
+  GIT_COMMITTER_NAME: "ATeam",
+  GIT_COMMITTER_EMAIL: "ateam@localhost"
+});
+
 function runGit(
   args: string[],
   cwd: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv
 ): Promise<string> {
   throwIfAborted(signal);
   return new Promise((resolvePromise, rejectPromise) => {
@@ -131,6 +153,9 @@ function runGit(
     };
     if (signal !== undefined) {
       options.signal = signal;
+    }
+    if (env !== undefined) {
+      options.env = env;
     }
     execFile("git", args, options, (error, stdout, stderr) => {
       if (error !== null) {
@@ -144,6 +169,37 @@ function runGit(
       resolvePromise(stdout);
     });
   });
+}
+
+async function hasGitIdentity(
+  cwd: string,
+  key: "user.name" | "user.email",
+  signal?: AbortSignal
+): Promise<boolean> {
+  try {
+    const value = await runGit(["config", key], cwd, signal);
+    return value.trim().length > 0;
+  } catch (error) {
+    if (signal?.aborted) {
+      throw abortReason(signal);
+    }
+    return false;
+  }
+}
+
+async function fallbackGitEnv(
+  cwd: string,
+  signal?: AbortSignal
+): Promise<NodeJS.ProcessEnv | undefined> {
+  const hasName = await hasGitIdentity(cwd, "user.name", signal);
+  const hasEmail = await hasGitIdentity(cwd, "user.email", signal);
+  if (hasName && hasEmail) {
+    return undefined;
+  }
+  return {
+    ...process.env,
+    ...FALLBACK_GIT_IDENTITY
+  };
 }
 
 async function ensureDirectory(path: string): Promise<void> {
@@ -162,7 +218,7 @@ async function ensureDirectory(path: string): Promise<void> {
  * Creates isolated workspaces for tasks.
  *
  * - readonly/shared tasks use the original cwd directly.
- * - isolated Git tasks use a detached git worktree.
+ * - isolated Git tasks use a named git worktree branch.
  * - isolated non-Git tasks use an empty temporary directory.
  *
  * Non-Git projects are not copied automatically because doing so can include
@@ -180,7 +236,9 @@ export class WorkspaceManager {
   readonly tempRoot: string;
   readonly defaultMode: WorkspaceMode;
   readonly cleanupOnRelease: boolean;
+  readonly autoMerge: boolean;
   readonly #active = new Map<string, ActiveWorkspace>();
+  #mergeQueue: Promise<void> = Promise.resolve();
 
   constructor(cwd: string, config?: WorkspaceManagerConfig);
   constructor(options: WorkspaceManagerOptions);
@@ -206,6 +264,7 @@ export class WorkspaceManager {
       : resolve(this.cwd, options.tempRoot);
     this.defaultMode = options.mode ?? nested.mode ?? "isolated";
     this.cleanupOnRelease = options.cleanup ?? nested.cleanup ?? true;
+    this.autoMerge = options.autoMerge ?? nested.autoMerge ?? false;
   }
 
   get activeWorkspaces(): readonly WorkspaceLease[] {
@@ -233,7 +292,8 @@ export class WorkspaceManager {
         path: this.cwd,
         mode,
         managed: false,
-        kind: "cwd"
+        kind: "cwd",
+        merged: false
       };
       this.#active.set(taskId, active);
       return this.#leaseFor(active);
@@ -246,6 +306,25 @@ export class WorkspaceManager {
     const active = await this.#createIsolatedWorkspace(taskId, options.signal);
     this.#active.set(taskId, active);
     return this.#leaseFor(active);
+  }
+
+  async merge(
+    target: string | WorkspaceLease,
+    options: { commitMessage?: string; signal?: AbortSignal } = {}
+  ): Promise<WorktreeMergeResult> {
+    throwIfAborted(options.signal);
+    const previousMerge = this.#mergeQueue;
+    let finishMerge!: () => void;
+    this.#mergeQueue = new Promise<void>((resolvePromise) => {
+      finishMerge = resolvePromise;
+    });
+    await previousMerge;
+    try {
+      throwIfAborted(options.signal);
+      return await this.#mergeWorkspace(target, options);
+    } finally {
+      finishMerge();
+    }
   }
 
   async release(
@@ -319,6 +398,7 @@ export class WorkspaceManager {
       managed: active.managed,
       retained: active.managed && !this.cleanupOnRelease,
       kind: active.kind,
+      ...(active.branch !== undefined ? { branch: active.branch } : {}),
       release: async () => {
         if (released) {
           return;
@@ -381,9 +461,26 @@ export class WorkspaceManager {
     assertInside(this.workspaceRoot, worktreePath);
     throwIfAborted(signal);
 
+    const branch = `ateam/${safeTaskId(taskId)}-${randomUUID().slice(0, 8)}`;
+
     try {
+      const baseSha = (
+        await runGit(["-C", gitRoot, "rev-parse", "HEAD"], gitRoot, signal)
+      ).trim();
+      if (baseSha.length === 0) {
+        throw new WorkspaceError(`Could not determine base commit in ${gitRoot}`);
+      }
       await runGit(
-        ["-C", gitRoot, "worktree", "add", "--detach", worktreePath, "HEAD"],
+        [
+          "-C",
+          gitRoot,
+          "worktree",
+          "add",
+          "-b",
+          branch,
+          worktreePath,
+          "HEAD"
+        ],
         gitRoot,
         signal
       );
@@ -394,7 +491,10 @@ export class WorkspaceManager {
         mode: "isolated",
         managed: true,
         kind: "git-worktree",
-        gitRoot
+        gitRoot,
+        branch,
+        baseSha,
+        merged: false
       };
     } catch (error) {
       await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
@@ -428,7 +528,137 @@ export class WorkspaceManager {
       path: workspacePath,
       mode: "isolated",
       managed: true,
-      kind: "temp"
+      kind: "temp",
+      merged: false
+    };
+  }
+
+  async #mergeWorkspace(
+    target: string | WorkspaceLease,
+    options: { commitMessage?: string; signal?: AbortSignal }
+  ): Promise<WorktreeMergeResult> {
+    const taskId = typeof target === "string" ? target : target.taskId;
+    const active = this.#active.get(taskId);
+    if (active === undefined) {
+      return {
+        status: "skipped",
+        message: `Workspace for task ${taskId} is not active`
+      };
+    }
+    if (typeof target !== "string" && resolve(target.path) !== resolve(active.path)) {
+      return {
+        status: "skipped",
+        message: `Lease does not belong to task ${taskId}`
+      };
+    }
+    if (
+      active.kind !== "git-worktree" ||
+      active.gitRoot === undefined ||
+      active.branch === undefined ||
+      active.baseSha === undefined
+    ) {
+      return {
+        status: "skipped",
+        ...(active.branch !== undefined ? { branch: active.branch } : {}),
+        message: `Task ${taskId} does not have a mergeable git worktree`
+      };
+    }
+
+    const { signal } = options;
+    const branch = active.branch;
+    const gitRoot = active.gitRoot;
+
+    const dirtyWorktree = (
+      await runGit(["status", "--porcelain"], active.path, signal)
+    ).trim();
+    if (dirtyWorktree.length > 0) {
+      const commitEnv = await fallbackGitEnv(active.path, signal);
+      await runGit(["add", "-A"], active.path, signal);
+      await runGit(
+        [
+          "commit",
+          "-m",
+          options.commitMessage ?? `ateam(${active.taskId}): workspace changes`
+        ],
+        active.path,
+        signal,
+        commitEnv
+      );
+    }
+
+    const ahead = Number.parseInt(
+      (
+        await runGit(
+          ["rev-list", "--count", `${active.baseSha}..HEAD`],
+          active.path,
+          signal
+        )
+      ).trim(),
+      10
+    );
+    if (!Number.isFinite(ahead) || ahead <= 0) {
+      active.merged = true;
+      return {
+        status: "no_changes",
+        branch,
+        message: `Task ${active.taskId} produced no commits to merge`
+      };
+    }
+
+    const dirtyTarget = (
+      await runGit(["status", "--porcelain"], gitRoot, signal)
+    ).trim();
+    if (dirtyTarget.length > 0) {
+      return {
+        status: "dirty_target",
+        branch,
+        message: `Target repository has uncommitted changes; left ${branch} untouched`
+      };
+    }
+
+    const mergeEnv = await fallbackGitEnv(gitRoot, signal);
+    try {
+      await runGit(
+        ["merge", "--no-ff", "--no-edit", branch],
+        gitRoot,
+        signal,
+        mergeEnv
+      );
+    } catch (error) {
+      const conflictFiles = (
+        await runGit(
+          ["diff", "--name-only", "--diff-filter=U"],
+          gitRoot,
+          undefined
+        ).catch(() => "")
+      )
+        .split("\n")
+        .map((file) => file.trim())
+        .filter((file) => file.length > 0);
+      await runGit(["merge", "--abort"], gitRoot).catch(() => "");
+      if (signal?.aborted) {
+        throw abortReason(signal);
+      }
+      const detail = conflictFiles.length > 0
+        ? ` in ${conflictFiles.join(", ")}`
+        : "";
+      return {
+        status: "conflict",
+        branch,
+        ...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+        message: `Merging ${branch} into ${gitRoot} failed${detail}`
+      };
+    }
+
+    const commitSha = (
+      await runGit(["-C", gitRoot, "rev-parse", "HEAD"], gitRoot, signal)
+    ).trim();
+    active.merged = true;
+    return {
+      status: "merged",
+      branch,
+      commitSha,
+      message: `Merged ${branch} into ${gitRoot}`
     };
   }
 
@@ -438,17 +668,18 @@ export class WorkspaceManager {
   ): Promise<void> {
     assertInside(this.workspaceRoot, active.path);
     throwIfAborted(signal);
+    const gitRoot = active.gitRoot ?? this.cwd;
     try {
       await runGit(
         [
           "-C",
-          active.gitRoot ?? this.cwd,
+          gitRoot,
           "worktree",
           "remove",
           "--force",
           active.path
         ],
-        active.gitRoot ?? this.cwd,
+        gitRoot,
         signal
       );
     } catch (error) {
@@ -457,8 +688,14 @@ export class WorkspaceManager {
       }
       await rm(active.path, { recursive: true, force: true });
       await runGit(
-        ["-C", active.gitRoot ?? this.cwd, "worktree", "prune"],
-        active.gitRoot ?? this.cwd
+        ["-C", gitRoot, "worktree", "prune"],
+        gitRoot
+      ).catch(() => "");
+    }
+    if (active.merged && active.branch !== undefined) {
+      await runGit(
+        ["-C", gitRoot, "branch", "-d", active.branch],
+        gitRoot
       ).catch(() => "");
     }
   }
