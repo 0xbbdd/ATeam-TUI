@@ -347,7 +347,7 @@ pnpm check       # Run typecheck + test + build
 ## ⚠️ Current Limitations
 
 - ACP v2 is a Preview protocol and the SDK version is pinned.
-- One active Planner prompt turn executes at a time per session (follow-up prompts are buffered in a bounded per-session FIFO queue on ACP v2, or in the TUI can be queued with `Tab`, steered right after the active tool call with `Enter`, or inspected concurrently via `/btw` and direct Worker chat).
+- ACP v1 (synchronous RPC) and cross-session prompts sharing a single ACP connection remain single-active per connection (same-session follow-ups on ACP v2 use a bounded FIFO queue, and TUI supports `Tab` queue, `Enter` steer, `/btw`, and direct Worker chat).
 - Real harness compatibility depends on each installed CLI adapter and its authentication state.
 
 ---
