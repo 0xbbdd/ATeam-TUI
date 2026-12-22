@@ -169,6 +169,8 @@ Inspect health, install missing harnesses, or update existing ones directly from
 | `/help` | Show available commands and shortcuts |
 | `/new` | Start a fresh Task Group / conversation |
 | `/compact [focus]` | Manually compact session context via LLM semantic summary (with optional focus hint) |
+| `/goal [--max N] [--verify "<cmd>"] <objective>` | Autonomous multi-round goal pursuit (runs thoroughly across rounds until achieved & verified; supports `status`, `pause`, `resume`, `stop`) |
+| `/schedule <in\|at\|every\|cron> <spec> <prompt>` | Schedule one-shot timers (`in 5m`, `at 14:30`) or recurring interval/5-field cron jobs (`every 10m`, `cron "*/5 * * * *"`, `--max`, `--exact`, `--daemon`; supports `list`, `pause`, `resume`, `run`, `cancel`) |
 | `/steer <text>` (`/s <text>`) | Steer the active turn (interrupts right after current tool call completes) |
 | `/queue [text \| clear]` | Queue a prompt for after the current turn, inspect the queue, or clear it |
 | `/btw [question]` | Dispatch a concurrent read-only observer worker to inspect live session status without interrupting |

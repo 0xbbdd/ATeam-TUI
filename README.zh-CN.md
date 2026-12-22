@@ -169,6 +169,8 @@ flowchart TD
 | `/help` | 查看全部命令与快捷键说明 |
 | `/new` | 开启新的任务组 / 对话 |
 | `/compact [重点]` | 手动触发 LLM 语义摘要压缩（可选传入保留重点） |
+| `/goal [--max N] [--verify "<cmd>"] <目标>` | 持久自治目标模式（跨多轮持续推进、执行验收命令直至彻底达成；支持 `status`、`pause`、`resume`、`stop`） |
+| `/schedule <in\|at\|every\|cron> <规则> <指令>` | 定时任务与 5 字段 Cron 调度（支持一次性 `in 5m`/`at 14:30` 与周期 `every 10m`/`cron "*/5 * * * *"`，以及 `--max`/`--exact`/`--daemon` 和 `list`/`pause`/`resume`/`run`/`cancel`） |
 | `/steer <指令>`（`/s <指令>`） | 中途插话转向（在当前 tool call 结束后直接中断插入） |
 | `/queue [内容 \| clear]` | 添加到轮次后队列、查看队列或清空队列 |
 | `/btw [问题]` | 并发派发只读观察者 Worker，在不中断当前运行的前提下汇报实时状态 |
