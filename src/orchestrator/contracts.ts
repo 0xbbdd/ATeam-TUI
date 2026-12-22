@@ -8,6 +8,7 @@ import type {
 } from "../protocol/team.js";
 import type { MemoryManager } from "../memory/manager.js";
 import type { WorkerMessageBus } from "./message-bus.js";
+import type { TeamP2pMcpEndpoint } from "./p2p-mcp.js";
 import type { ContextSummarizerInput } from "../session/compaction.js";
 import type { SessionManager } from "../session/manager.js";
 import type { StoredMemory, StoredSessionMessage } from "../storage/store.js";
@@ -33,6 +34,7 @@ export interface RunContext {
   recordUsage?: (input: RecordUsageInput) => void;
   budget?: RunBudgetTracker;
   messageBus?: WorkerMessageBus;
+  p2pMcp?: TeamP2pMcpEndpoint;
 }
 
 export interface Planner {
@@ -105,6 +107,7 @@ export interface OrchestratorOptions {
   reviewPolicy?: ReviewPolicy;
   fastPath?: boolean;
   messageBus?: WorkerMessageBus;
+  enableP2pMcp?: boolean;
   now?: () => Date;
 }
 

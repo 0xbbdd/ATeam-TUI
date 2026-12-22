@@ -35,12 +35,20 @@ export interface HarnessLaunchOptions {
   descriptor: HarnessDescriptor;
 }
 
+export interface HarnessMcpHttpServer {
+  type: "http";
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
 export interface HarnessPromptOptions {
   cwd: string;
   prompt: string;
   model?: string;
   modelConfigId?: string;
   sessionId?: string;
+  mcpServers?: readonly HarnessMcpHttpServer[];
   signal?: AbortSignal;
   onText?: (text: string) => void;
   onUpdate?: (update: unknown) => void;

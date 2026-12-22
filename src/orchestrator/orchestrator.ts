@@ -30,6 +30,7 @@ import {
   WorkerMessageBus,
   parseWorkerPeerDirectives
 } from "./message-bus.js";
+import { TeamP2pMcpServer } from "./p2p-mcp.js";
 
 export interface OrchestratorRunOptions {
   runId?: string;
@@ -41,6 +42,8 @@ export interface OrchestratorRunOptions {
   fastPath?: boolean;
   /** Override review policy for this run. */
   reviewPolicy?: ReviewPolicy;
+  /** Enable or disable the local TeamP2pMcpServer for this run. Defaults to auto (enabled when plan.tasks.length > 1). */
+  enableP2pMcp?: boolean;
 }
 
 /**
@@ -87,6 +90,7 @@ export class Orchestrator {
   readonly #fastPath: boolean;
   readonly #now: () => Date;
   readonly #providedMessageBus: WorkerMessageBus | undefined;
+  readonly #enableP2pMcp: boolean | undefined;
 
   constructor(options: OrchestratorOptions) {
     const maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
@@ -113,6 +117,7 @@ export class Orchestrator {
     this.#fastPath = options.fastPath ?? false;
     this.#now = options.now ?? (() => new Date());
     this.#providedMessageBus = options.messageBus;
+    this.#enableP2pMcp = options.enableP2pMcp;
   }
 
   /**
@@ -129,7 +134,8 @@ export class Orchestrator {
     return this.#run(goal, cwd, runId, signal, this.#events, options.sessionId, {
       ...(options.directWorker !== undefined ? { directWorker: options.directWorker } : {}),
       ...(options.fastPath !== undefined ? { fastPath: options.fastPath } : {}),
-      ...(options.reviewPolicy !== undefined ? { reviewPolicy: options.reviewPolicy } : {})
+      ...(options.reviewPolicy !== undefined ? { reviewPolicy: options.reviewPolicy } : {}),
+      ...(options.enableP2pMcp !== undefined ? { enableP2pMcp: options.enableP2pMcp } : {})
     });
   }
 
@@ -169,11 +175,13 @@ export class Orchestrator {
       directWorker?: boolean;
       fastPath?: boolean;
       reviewPolicy?: ReviewPolicy;
+      enableP2pMcp?: boolean;
     }
   ): Promise<RunResult> {
     const effectiveFastPath = runOverrides?.fastPath ?? this.#fastPath;
     const effectiveDirectWorker = runOverrides?.directWorker ?? false;
     const effectiveReviewPolicy = runOverrides?.reviewPolicy ?? this.#reviewPolicy;
+    const effectiveEnableP2pMcp = runOverrides?.enableP2pMcp ?? this.#enableP2pMcp;
     let activeSessionId = requestedSessionId;
     let conversationSummary: string | undefined;
     let recentMessages: RunContext["recentMessages"];
@@ -343,6 +351,22 @@ export class Orchestrator {
     let plan: TeamPlan = { version: 1, intent: goal, tasks: [] };
     let results: TaskResult[] = [];
     const collectedReviews: ReviewResult[] = [];
+    let p2pMcpServer: TeamP2pMcpServer | undefined;
+
+    const ensureP2pMcpStarted = async (taskCount: number): Promise<void> => {
+      const shouldStart =
+        effectiveEnableP2pMcp === true ||
+        (effectiveEnableP2pMcp !== false && taskCount > 1);
+      if (!shouldStart || p2pMcpServer) return;
+      const server = new TeamP2pMcpServer({
+        runId,
+        messageBus,
+        now: () => this.#now()
+      });
+      const started = await server.start();
+      p2pMcpServer = server;
+      context.p2pMcp = { url: started.url, token: started.token };
+    };
 
     try {
       await this.#store?.createRun(runId, goal, cwd, activeSessionId);
@@ -369,6 +393,7 @@ export class Orchestrator {
         await this.#store?.savePlan(runId, plan);
         await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
         this.#registerPeers(plan, messageBus);
+        await ensureP2pMcpStarted(plan.tasks.length);
         await this.#setRunStatus(context, "executing");
 
         let scheduled = await this.#schedule(
@@ -401,6 +426,7 @@ export class Orchestrator {
             await this.#store?.savePlan(runId, plan);
             await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
             this.#registerPeers(plan, messageBus);
+            await ensureP2pMcpStarted(plan.tasks.length);
             await this.#setRunStatus(context, "executing");
             scheduled = await this.#schedule(
               plan,
@@ -449,6 +475,11 @@ export class Orchestrator {
           message: errorMessage(error)
         });
         failureReported = true;
+      }
+    } finally {
+      if (p2pMcpServer) {
+        await p2pMcpServer.close().catch(() => undefined);
+        delete context.p2pMcp;
       }
     }
 

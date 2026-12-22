@@ -415,6 +415,11 @@ export function buildTaskPrompt(
       : []),
     "Use the provided acceptance criteria as your definition of done.",
     "Return exactly one JSON object inside a ```json fenced block.",
+    ...(context.p2pMcp
+      ? [
+          `Real-time peer MCP tools (team_list_peers, team_send_message, team_read_inbox) are available at ${context.p2pMcp.url} (fallback: PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>).`
+        ]
+      : []),
     ...(context.messageBus
       ? [
           "You can message teammates by emitting PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>."
@@ -489,6 +494,27 @@ export class HarnessTaskExecutor implements TaskExecutor {
         cwd: context.cwd,
         prompt: effectivePrompt,
         signal: context.signal,
+        ...(context.p2pMcp
+          ? {
+              mcpServers: [
+                {
+                  type: "http" as const,
+                  name: "ateam-p2p",
+                  url: context.p2pMcp.url,
+                  headers: [
+                    {
+                      name: "Authorization",
+                      value: `Bearer ${context.p2pMcp.token}`
+                    },
+                    {
+                      name: "X-ATeam-Task-Id",
+                      value: task.id
+                    }
+                  ]
+                }
+              ]
+            }
+          : {}),
         onUpdate: (update) => {
           forwardToolCallUpdate(update, context.emit, context.runId, task.id);
         }
