@@ -74,7 +74,6 @@ export class ATeamAcpV2Agent {
   readonly #maxQueueSize: number;
   readonly #clearQueueOnFailure: boolean;
   readonly #sessions = new Map<string, SessionState>();
-  #activeRunSessionId: string | undefined;
 
   constructor(
     service: AcpRunService,
@@ -269,16 +268,6 @@ export class ATeamAcpV2Agent {
       }
     }
 
-    if (
-      this.#activeRunSessionId !== undefined &&
-      this.#activeRunSessionId !== session.sessionId
-    ) {
-      throw acp.RequestError.invalidParams(
-        { sessionId: params.sessionId },
-        "ATeam currently supports one active prompt turn per connection"
-      );
-    }
-
     if (session.state === "running") {
       if (session.queuedPrompts.length >= this.#maxQueueSize) {
         throw acp.RequestError.invalidParams(
@@ -326,7 +315,6 @@ export class ATeamAcpV2Agent {
     session.updatedAt = new Date().toISOString();
     session.state = "running";
     session.announcedChildren.clear();
-    this.#activeRunSessionId = session.sessionId;
 
     const initialEntry: QueuedPromptEntry = {
       messageId,
@@ -404,9 +392,6 @@ export class ATeamAcpV2Agent {
       session.state = "idle";
       session.lastStopReason = stopReason;
       session.updatedAt = new Date().toISOString();
-      if (this.#activeRunSessionId === session.sessionId) {
-        this.#activeRunSessionId = undefined;
-      }
       await this.#sendIdle(session, lastClient, stopReason).catch(() => undefined);
     }
   }
@@ -420,13 +405,16 @@ export class ATeamAcpV2Agent {
     session.abort = abort;
     let stopReason: string = "error";
     let finalSummary = "";
-    const deactivatePermissions = this.#permissions?.activate(async (request) => {
-      const response = await client.request(
-        acp.methods.client.session.requestPermission,
-        permissionRequestToV2(session.sessionId, request)
-      );
-      return response as unknown as PermissionDecision;
-    });
+    const deactivatePermissions = this.#permissions?.activateForSession(
+      session.sessionId,
+      async (request) => {
+        const response = await client.request(
+          acp.methods.client.session.requestPermission,
+          permissionRequestToV2(session.sessionId, request)
+        );
+        return response as unknown as PermissionDecision;
+      }
+    );
 
     try {
       if (!userMessageEmitted) {
@@ -447,7 +435,7 @@ export class ATeamAcpV2Agent {
         "Planner is analyzing the goal and building a task graph...\n"
       );
 
-      const result: AcpRunOutput = await this.#service.runGoal({
+      const runInput: AcpRunInput = {
         runId: `run-${randomUUID()}`,
         sessionId: session.sessionId,
         goal: prompt,
@@ -455,7 +443,12 @@ export class ATeamAcpV2Agent {
         signal: abort.signal,
         emit: (event: OrchestratorEvent) =>
           this.#handleEvent(session, client, event).catch(() => undefined)
-      } satisfies AcpRunInput);
+      };
+      const result: AcpRunOutput = await (this.#permissions
+        ? this.#permissions.runWithSession(session.sessionId, () =>
+            this.#service.runGoal(runInput)
+          )
+        : this.#service.runGoal(runInput));
 
       finalSummary = result.summary.trim();
       if (abort.signal.aborted || result.status === "cancelled") {
