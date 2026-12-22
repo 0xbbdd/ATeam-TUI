@@ -348,9 +348,6 @@ pnpm check       # Run typecheck + test + build
 
 - ACP v2 is a Preview protocol and the SDK version is pinned.
 - One active Planner prompt turn per session at a time (follow-up prompts can be queued with `Tab`, steered right after the active tool call with `Enter`, or inspected concurrently via `/btw` and direct Worker chat).
-- Worker-to-worker direct communication is not supported.
-- `runBudgetUSD` is reserved in config and not yet enforced.
-- Automatic git worktree merge is not yet implemented.
 - Real harness compatibility depends on each installed CLI adapter and its authentication state.
 
 ---

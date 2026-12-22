@@ -348,9 +348,6 @@ pnpm check       # 一键执行 typecheck + test + build
 
 - ACP v2 目前仍为 Preview 协议，SDK 版本已锁定。
 - 每个会话同一时间仅支持一个活跃的 Planner 轮次（但运行中可通过 `Tab` 排队等待、`Enter` 在当前 tool call 结束后中断插话，或使用 `/btw` 与 Worker 直连频道并发交互）。
-- 暂不支持 Worker 之间直接通信。
-- `runBudgetUSD` 配置字段已预留，尚未强制执行预算上限。
-- 尚未内置 Git Worktree 自动合并。
 - 实际 Harness 兼容性取决于本地已安装的 CLI 适配器及登录鉴权状态。
 
 ---
