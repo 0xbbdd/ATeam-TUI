@@ -201,7 +201,8 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     getWorkspaceManager,
     options.config.orchestration.taskTimeoutSeconds,
     options.forceWorkspaceMode,
-    options.config.workspace.autoMerge
+    options.config.workspace.autoMerge,
+    options.config.workspace.autoResolveConflicts ?? false
   );
 
   const databasePath =
@@ -307,19 +308,22 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
   readonly #defaultTimeoutSeconds: number;
   readonly #forcedWorkspaceMode: WorkspaceMode | undefined;
   readonly #autoMerge: boolean;
+  readonly #autoResolveConflicts: boolean;
 
   constructor(
     inner: TaskExecutor,
     workspaces: WorkspaceManager | WorkspaceManagerProvider,
     defaultTimeoutSeconds = 1_800,
     forcedWorkspaceMode?: WorkspaceMode,
-    autoMerge = false
+    autoMerge = false,
+    autoResolveConflicts = false
   ) {
     this.#inner = inner;
     this.#workspaces = workspaces;
     this.#defaultTimeoutSeconds = defaultTimeoutSeconds;
     this.#forcedWorkspaceMode = forcedWorkspaceMode;
     this.#autoMerge = autoMerge;
+    this.#autoResolveConflicts = autoResolveConflicts;
   }
 
   async executeTask(
@@ -433,34 +437,183 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
           commitMessage: `ateam(${task.id}): ${task.title}`,
           signal: context.signal
         });
-        finalResult = {
-          ...finalResult,
-          artifacts: [
-            ...finalResult.artifacts,
-            `merge:${mergeResult.status}${
-              mergeResult.branch ? `:${mergeResult.branch}` : ""
-            }`
-          ]
-        };
+
         if (
-          mergeResult.status === "conflict" ||
-          mergeResult.status === "dirty_target"
+          mergeResult.status === "conflict" &&
+          mergeResult.branch !== undefined &&
+          this.#autoResolveConflicts
         ) {
-          preserveWorktree = true;
-          finalResult = {
-            ...finalResult,
-            blockers: [
-              ...finalResult.blockers,
-              `Auto-merge failed: ${mergeResult.message}`
-            ]
-          };
+          const sourceBranch = mergeResult.branch;
+          const conflictSummary =
+            mergeResult.conflictFiles && mergeResult.conflictFiles.length > 0
+              ? ` (${mergeResult.conflictFiles.join(", ")})`
+              : "";
           await context
             .emit({
-              type: "run.error",
+              type: "task.output",
               runId: context.runId,
-              message: `Auto-merge failed for task ${task.id}: ${mergeResult.message}`
+              taskId: task.id,
+              text: `Merge conflict on ${sourceBranch}${conflictSummary}; dispatching integrator worker to resolve conflicts.`
             })
             .catch(() => undefined);
+
+          let resolution:
+            | Awaited<ReturnType<WorkspaceManager["prepareConflictResolution"]>>
+            | undefined;
+          let resolved = false;
+          let failureReason = mergeResult.message;
+          let failureStatus: "conflict" | "dirty_target" = "conflict";
+
+          try {
+            resolution = await manager.prepareConflictResolution(sourceBranch, {
+              taskId: task.id,
+              signal: context.signal
+            });
+            const conflictList =
+              resolution.conflictFiles.length > 0
+                ? resolution.conflictFiles.map((file) => `- ${file}`).join("\n")
+                : "- (inspect `git status` for unmerged paths)";
+            const integratorTaskSpec: TaskSpec = {
+              id: `${task.id.slice(0, 110)}-integrate`,
+              role: "integrator",
+              title: `Resolve merge conflicts for ${task.title}`,
+              instruction: [
+                `Resolve the git merge conflicts when merging branch \`${resolution.sourceBranch}\` into \`${resolution.resolutionBranch}\`.`,
+                "",
+                `Original goal: ${context.goal}`,
+                `Original task (${task.id}): ${task.title}`,
+                `Original task summary: ${finalResult.summary || "(none)"}`,
+                "",
+                "Conflicted files:",
+                conflictList,
+                "",
+                "Requirements:",
+                "1. Resolve all conflict markers cleanly while preserving the intent of both sides.",
+                "2. Stage every resolved file with `git add` (do not abort the merge).",
+                "3. Verify relevant tests pass."
+              ].join("\n"),
+              dependsOn: [],
+              workspace: "isolated",
+              acceptance: [
+                "All merge conflict markers are cleanly resolved",
+                "All conflicted files are staged with no unmerged paths remaining",
+                "Relevant tests pass"
+              ],
+              priority: "high"
+            };
+
+            const integratorResult = await this.#inner.executeTask(
+              integratorTaskSpec,
+              {
+                ...context,
+                cwd: resolution.path,
+                signal: context.signal
+              },
+              onProgress
+            );
+
+            if (integratorResult.status === "done") {
+              const finalized = await manager.finalizeConflictResolution(
+                resolution,
+                {
+                  commitMessage: `ateam(integrate:${task.id}): resolve merge conflicts`,
+                  signal: context.signal
+                }
+              );
+              if (finalized.status === "merged") {
+                resolved = true;
+                finalResult = {
+                  ...finalResult,
+                  artifacts: [
+                    ...finalResult.artifacts,
+                    `merge:resolved:${sourceBranch}`
+                  ]
+                };
+                await context
+                  .emit({
+                    type: "task.output",
+                    runId: context.runId,
+                    taskId: task.id,
+                    text: `Integrator resolved merge conflicts and merged ${sourceBranch}.`
+                  })
+                  .catch(() => undefined);
+              } else {
+                failureReason = finalized.message;
+                if (finalized.status === "dirty_target") {
+                  failureStatus = "dirty_target";
+                }
+              }
+            } else {
+              const detail =
+                integratorResult.blockers.length > 0
+                  ? integratorResult.blockers.join("; ")
+                  : integratorResult.summary || `status=${integratorResult.status}`;
+              failureReason = `Integrator worker did not complete conflict resolution (${integratorResult.status}): ${detail}`;
+            }
+          } catch (error) {
+            if (context.signal.aborted) {
+              throw error;
+            }
+            failureReason = `Integrator conflict resolution threw an error: ${
+              error instanceof Error ? error.message : String(error)
+            }`;
+          } finally {
+            if (resolution !== undefined) {
+              await resolution.release({ cleanup: true }).catch(() => undefined);
+            }
+          }
+
+          if (!resolved) {
+            preserveWorktree = true;
+            finalResult = {
+              ...finalResult,
+              artifacts: [
+                ...finalResult.artifacts,
+                `merge:${failureStatus}:${sourceBranch}`
+              ],
+              blockers: [
+                ...finalResult.blockers,
+                `Auto-merge conflict resolution failed for ${sourceBranch}: ${failureReason}`
+              ]
+            };
+            await context
+              .emit({
+                type: "run.error",
+                runId: context.runId,
+                message: `Auto-merge conflict resolution failed for task ${task.id} (${sourceBranch}): ${failureReason}`
+              })
+              .catch(() => undefined);
+          }
+        } else {
+          finalResult = {
+            ...finalResult,
+            artifacts: [
+              ...finalResult.artifacts,
+              `merge:${mergeResult.status}${
+                mergeResult.branch ? `:${mergeResult.branch}` : ""
+              }`
+            ]
+          };
+          if (
+            mergeResult.status === "conflict" ||
+            mergeResult.status === "dirty_target"
+          ) {
+            preserveWorktree = true;
+            finalResult = {
+              ...finalResult,
+              blockers: [
+                ...finalResult.blockers,
+                `Auto-merge failed: ${mergeResult.message}`
+              ]
+            };
+            await context
+              .emit({
+                type: "run.error",
+                runId: context.runId,
+                message: `Auto-merge failed for task ${task.id}: ${mergeResult.message}`
+              })
+              .catch(() => undefined);
+          }
         }
       }
       return finalResult;

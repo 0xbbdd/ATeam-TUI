@@ -1,6 +1,6 @@
 import { execFile, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   isAbsolute,
@@ -18,6 +18,7 @@ export interface WorkspaceManagerConfig {
   tempRoot?: string;
   cleanup?: boolean;
   autoMerge?: boolean;
+  autoResolveConflicts?: boolean;
   workspace?: Partial<WorkspaceConfig>;
 }
 
@@ -66,6 +67,14 @@ export interface WorktreeMergeResult {
   message: string;
 }
 
+export interface ConflictResolutionWorkspace {
+  path: string;
+  resolutionBranch: string;
+  sourceBranch: string;
+  conflictFiles: readonly string[];
+  release(options?: { cleanup?: boolean }): Promise<void>;
+}
+
 export type Workspace = WorkspaceLease;
 
 export class WorkspaceError extends Error {
@@ -84,6 +93,16 @@ interface ActiveWorkspace {
   gitRoot?: string;
   branch?: string;
   baseSha?: string;
+  merged: boolean;
+}
+
+interface ActiveConflictResolution {
+  path: string;
+  gitRoot: string;
+  resolutionBranch: string;
+  sourceBranch: string;
+  baseSha: string;
+  conflictFiles: readonly string[];
   merged: boolean;
 }
 
@@ -137,6 +156,38 @@ const FALLBACK_GIT_IDENTITY = Object.freeze({
   GIT_COMMITTER_NAME: "ATeam",
   GIT_COMMITTER_EMAIL: "ateam@localhost"
 });
+
+const UNMERGED_STATUS_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+
+function parseUnmergedPorcelainPaths(output: string): string[] {
+  const paths: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    const code = line.slice(0, 2);
+    if (!UNMERGED_STATUS_CODES.has(code)) continue;
+    let filePath = line.slice(3).trim();
+    if (filePath.startsWith('"') && filePath.endsWith('"') && filePath.length >= 2) {
+      filePath = filePath.slice(1, -1);
+    }
+    if (filePath.length > 0) {
+      paths.push(filePath);
+    }
+  }
+  return paths;
+}
+
+async function hasConflictMarkers(filePath: string): Promise<boolean> {
+  try {
+    const content = await readFile(filePath, "utf8");
+    return (
+      /^<{7}(?: |$)/m.test(content) &&
+      /^={7}$/m.test(content) &&
+      /^>{7}(?: |$)/m.test(content)
+    );
+  } catch {
+    return false;
+  }
+}
 
 function runGit(
   args: string[],
@@ -237,7 +288,9 @@ export class WorkspaceManager {
   readonly defaultMode: WorkspaceMode;
   readonly cleanupOnRelease: boolean;
   readonly autoMerge: boolean;
+  readonly autoResolveConflicts: boolean;
   readonly #active = new Map<string, ActiveWorkspace>();
+  readonly #resolutions = new Map<string, ActiveConflictResolution>();
   #mergeQueue: Promise<void> = Promise.resolve();
 
   constructor(cwd: string, config?: WorkspaceManagerConfig);
@@ -265,6 +318,8 @@ export class WorkspaceManager {
     this.defaultMode = options.mode ?? nested.mode ?? "isolated";
     this.cleanupOnRelease = options.cleanup ?? nested.cleanup ?? true;
     this.autoMerge = options.autoMerge ?? nested.autoMerge ?? false;
+    this.autoResolveConflicts =
+      options.autoResolveConflicts ?? nested.autoResolveConflicts ?? false;
   }
 
   get activeWorkspaces(): readonly WorkspaceLease[] {
@@ -312,19 +367,127 @@ export class WorkspaceManager {
     target: string | WorkspaceLease,
     options: { commitMessage?: string; signal?: AbortSignal } = {}
   ): Promise<WorktreeMergeResult> {
-    throwIfAborted(options.signal);
-    const previousMerge = this.#mergeQueue;
-    let finishMerge!: () => void;
-    this.#mergeQueue = new Promise<void>((resolvePromise) => {
-      finishMerge = resolvePromise;
-    });
-    await previousMerge;
-    try {
-      throwIfAborted(options.signal);
-      return await this.#mergeWorkspace(target, options);
-    } finally {
-      finishMerge();
+    return this.#enqueueMerge(
+      () => this.#mergeWorkspace(target, options),
+      options.signal
+    );
+  }
+
+  async prepareConflictResolution(
+    sourceBranch: string,
+    options: { taskId?: string; signal?: AbortSignal } = {}
+  ): Promise<ConflictResolutionWorkspace> {
+    const { signal } = options;
+    throwIfAborted(signal);
+    const gitRoot = await this.#findGitRoot(signal);
+    if (gitRoot === null) {
+      throw new WorkspaceError(
+        `Cannot prepare conflict resolution outside a git repository: ${this.cwd}`
+      );
     }
+
+    await mkdir(this.workspaceRoot, { recursive: true });
+    const rawTaskId = options.taskId !== undefined && options.taskId.length > 0
+      ? options.taskId
+      : "conflict";
+    const safeId = safeTaskId(rawTaskId);
+    const shortId = randomUUID().slice(0, 8);
+    const resolutionBranch = `ateam-resolve/${safeId}-${shortId}`;
+    const worktreePath = join(this.workspaceRoot, `resolve-${safeId}-${shortId}`);
+    assertInside(this.workspaceRoot, worktreePath);
+    throwIfAborted(signal);
+
+    try {
+      const baseSha = (
+        await runGit(["-C", gitRoot, "rev-parse", "HEAD"], gitRoot, signal)
+      ).trim();
+      if (baseSha.length === 0) {
+        throw new WorkspaceError(`Could not determine base commit in ${gitRoot}`);
+      }
+
+      await runGit(
+        [
+          "-C",
+          gitRoot,
+          "worktree",
+          "add",
+          "-b",
+          resolutionBranch,
+          worktreePath,
+          "HEAD"
+        ],
+        gitRoot,
+        signal
+      );
+      throwIfAborted(signal);
+
+      const mergeEnv = await fallbackGitEnv(worktreePath, signal);
+      let mergeError: unknown;
+      try {
+        await runGit(
+          ["merge", "--no-commit", "--no-ff", sourceBranch],
+          worktreePath,
+          signal,
+          mergeEnv
+        );
+      } catch (error) {
+        if (signal?.aborted) {
+          throw abortReason(signal);
+        }
+        mergeError = error;
+      }
+
+      const conflictFiles = await this.#listUnmergedFiles(worktreePath, signal);
+      if (mergeError !== undefined && conflictFiles.length === 0) {
+        const hasMergeHead = await this.#hasMergeHead(worktreePath, signal);
+        if (!hasMergeHead) {
+          throw mergeError;
+        }
+      }
+
+      const activeResolution: ActiveConflictResolution = {
+        path: worktreePath,
+        gitRoot,
+        resolutionBranch,
+        sourceBranch,
+        baseSha,
+        conflictFiles,
+        merged: false
+      };
+      this.#resolutions.set(resolutionBranch, activeResolution);
+
+      return {
+        path: worktreePath,
+        resolutionBranch,
+        sourceBranch,
+        conflictFiles,
+        release: async (releaseOptions?: { cleanup?: boolean }) => {
+          await this.#releaseConflictResolution(resolutionBranch, releaseOptions);
+        }
+      };
+    } catch (error) {
+      await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+      await runGit(
+        ["-C", gitRoot, "worktree", "remove", "--force", worktreePath],
+        gitRoot
+      ).catch(() => "");
+      await runGit(["-C", gitRoot, "worktree", "prune"], gitRoot).catch(() => "");
+      await runGit(
+        ["-C", gitRoot, "branch", "-D", resolutionBranch],
+        gitRoot
+      ).catch(() => "");
+      throw error;
+    }
+  }
+
+  async finalizeConflictResolution(
+    resolution: ConflictResolutionWorkspace,
+    options: { commitMessage?: string; signal?: AbortSignal } = {}
+  ): Promise<WorktreeMergeResult> {
+    return this.#enqueueMerge(
+      () => this.#finalizeConflictResolution(resolution, options),
+      options.signal
+    );
   }
 
   async release(
@@ -359,6 +522,13 @@ export class WorkspaceManager {
     for (const taskId of [...this.#active.keys()]) {
       try {
         await this.release(taskId);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    for (const resolutionBranch of [...this.#resolutions.keys()]) {
+      try {
+        await this.#releaseConflictResolution(resolutionBranch, { cleanup: true });
       } catch (error) {
         errors.push(error);
       }
@@ -660,6 +830,220 @@ export class WorkspaceManager {
       commitSha,
       message: `Merged ${branch} into ${gitRoot}`
     };
+  }
+
+  async #enqueueMerge<T>(
+    operation: () => Promise<T>,
+    signal?: AbortSignal
+  ): Promise<T> {
+    throwIfAborted(signal);
+    const previousMerge = this.#mergeQueue;
+    let finishMerge!: () => void;
+    this.#mergeQueue = new Promise<void>((resolvePromise) => {
+      finishMerge = resolvePromise;
+    });
+    await previousMerge;
+    try {
+      throwIfAborted(signal);
+      return await operation();
+    } finally {
+      finishMerge();
+    }
+  }
+
+  async #listUnmergedFiles(cwd: string, signal?: AbortSignal): Promise<string[]> {
+    const fromDiff = (
+      await runGit(["diff", "--name-only", "--diff-filter=U"], cwd, signal)
+    )
+      .split(/\r?\n/)
+      .map((file) => file.trim())
+      .filter((file) => file.length > 0);
+    const fromStatus = parseUnmergedPorcelainPaths(
+      await runGit(["status", "--porcelain"], cwd, signal)
+    );
+    return [...new Set([...fromDiff, ...fromStatus])];
+  }
+
+  async #hasMergeHead(cwd: string, signal?: AbortSignal): Promise<boolean> {
+    try {
+      const sha = (
+        await runGit(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd, signal)
+      ).trim();
+      return sha.length > 0;
+    } catch (error) {
+      if (signal?.aborted) {
+        throw abortReason(signal);
+      }
+      return false;
+    }
+  }
+
+  async #finalizeConflictResolution(
+    resolution: ConflictResolutionWorkspace,
+    options: { commitMessage?: string; signal?: AbortSignal }
+  ): Promise<WorktreeMergeResult> {
+    const active = this.#resolutions.get(resolution.resolutionBranch);
+    if (active === undefined || resolve(active.path) !== resolve(resolution.path)) {
+      return {
+        status: "skipped",
+        branch: resolution.sourceBranch,
+        message: `Conflict resolution workspace for ${resolution.sourceBranch} is not active`
+      };
+    }
+
+    const { signal } = options;
+    const { gitRoot, sourceBranch, resolutionBranch } = active;
+
+    const unmerged = await this.#listUnmergedFiles(active.path, signal);
+    const remainingSet = new Set(unmerged);
+    for (const file of active.conflictFiles) {
+      if (await hasConflictMarkers(join(active.path, file))) {
+        remainingSet.add(file);
+      }
+    }
+    const remainingConflicts = [...remainingSet];
+    if (remainingConflicts.length > 0) {
+      return {
+        status: "conflict",
+        branch: sourceBranch,
+        conflictFiles: remainingConflicts,
+        message: `Unresolved merge conflicts remain in ${remainingConflicts.join(", ")}`
+      };
+    }
+
+    const mergeInProgress = await this.#hasMergeHead(active.path, signal);
+    const dirtyResolution = (
+      await runGit(["status", "--porcelain"], active.path, signal)
+    ).trim();
+    if (mergeInProgress || dirtyResolution.length > 0) {
+      const commitEnv = await fallbackGitEnv(active.path, signal);
+      if (dirtyResolution.length > 0) {
+        await runGit(["add", "-A"], active.path, signal);
+      }
+      await runGit(
+        [
+          "commit",
+          "-m",
+          options.commitMessage ?? `ateam(resolve): merge ${sourceBranch}`
+        ],
+        active.path,
+        signal,
+        commitEnv
+      );
+    }
+
+    const ahead = Number.parseInt(
+      (
+        await runGit(
+          ["rev-list", "--count", `${active.baseSha}..HEAD`],
+          active.path,
+          signal
+        )
+      ).trim(),
+      10
+    );
+    if (!Number.isFinite(ahead) || ahead <= 0) {
+      return {
+        status: "conflict",
+        branch: sourceBranch,
+        ...(active.conflictFiles.length > 0
+          ? { conflictFiles: [...active.conflictFiles] }
+          : {}),
+        message: `Conflict resolution for ${sourceBranch} produced no merge commit`
+      };
+    }
+
+    const dirtyTarget = (
+      await runGit(["status", "--porcelain"], gitRoot, signal)
+    ).trim();
+    if (dirtyTarget.length > 0) {
+      return {
+        status: "dirty_target",
+        branch: sourceBranch,
+        message: `Target repository has uncommitted changes; left ${sourceBranch} untouched`
+      };
+    }
+
+    const mergeEnv = await fallbackGitEnv(gitRoot, signal);
+    try {
+      await runGit(
+        ["merge", "--no-edit", resolutionBranch],
+        gitRoot,
+        signal,
+        mergeEnv
+      );
+    } catch {
+      const conflictFiles = (
+        await runGit(
+          ["diff", "--name-only", "--diff-filter=U"],
+          gitRoot,
+          undefined
+        ).catch(() => "")
+      )
+        .split(/\r?\n/)
+        .map((file) => file.trim())
+        .filter((file) => file.length > 0);
+      await runGit(["merge", "--abort"], gitRoot).catch(() => "");
+      if (signal?.aborted) {
+        throw abortReason(signal);
+      }
+      const detail = conflictFiles.length > 0
+        ? ` in ${conflictFiles.join(", ")}`
+        : "";
+      return {
+        status: "conflict",
+        branch: sourceBranch,
+        ...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+        message: `Merging resolved branch ${resolutionBranch} into ${gitRoot} failed${detail}`
+      };
+    }
+
+    const commitSha = (
+      await runGit(["-C", gitRoot, "rev-parse", "HEAD"], gitRoot, signal)
+    ).trim();
+    active.merged = true;
+    for (const entry of this.#active.values()) {
+      if (entry.branch === sourceBranch) {
+        entry.merged = true;
+      }
+    }
+    return {
+      status: "merged",
+      branch: sourceBranch,
+      commitSha,
+      message: `Resolved conflicts and merged ${sourceBranch} into ${gitRoot}`
+    };
+  }
+
+  async #releaseConflictResolution(
+    resolutionBranch: string,
+    options: { cleanup?: boolean } = {}
+  ): Promise<void> {
+    const active = this.#resolutions.get(resolutionBranch);
+    if (active === undefined) {
+      return;
+    }
+    const shouldCleanup = options.cleanup ?? true;
+    if (shouldCleanup) {
+      assertInside(this.workspaceRoot, active.path);
+      try {
+        await runGit(
+          ["-C", active.gitRoot, "worktree", "remove", "--force", active.path],
+          active.gitRoot
+        );
+      } catch {
+        await rm(active.path, { recursive: true, force: true });
+        await runGit(
+          ["-C", active.gitRoot, "worktree", "prune"],
+          active.gitRoot
+        ).catch(() => "");
+      }
+      await runGit(
+        ["-C", active.gitRoot, "branch", "-D", active.resolutionBranch],
+        active.gitRoot
+      ).catch(() => "");
+    }
+    this.#resolutions.delete(resolutionBranch);
   }
 
   async #removeWorktree(

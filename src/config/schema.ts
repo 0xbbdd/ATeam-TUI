@@ -57,6 +57,7 @@ export const workspaceConfigSchema = z
     mode: workspaceModeSchema.default("isolated"),
     root: z.string().trim().min(1).optional(),
     autoMerge: z.boolean().default(false),
+    autoResolveConflicts: z.boolean().optional(),
     cleanup: z.boolean().default(false)
   })
   .strict();
