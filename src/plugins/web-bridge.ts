@@ -1,9 +1,11 @@
 import type { TuiFileController } from "../cli/file-controller.js";
 import type { TuiTerminalController } from "../cli/terminal-controller.js";
+import type { GoalModeState } from "../tui/goal.js";
 import type {
   TuiManagementController,
   TuiTab
 } from "../tui/management.js";
+import type { ScheduleSnapshot } from "../tui/scheduler.js";
 import type { TuiState, TuiStore } from "../tui/store.js";
 import type { PluginRegistry } from "./registry.js";
 
@@ -35,6 +37,10 @@ export interface TuiWebBridge {
   sendWorkerMessage?(taskId: string, message: string): boolean;
   observeBtw?(question?: string): boolean;
   dismissBtw?(): void;
+  schedules?(): ScheduleSnapshot;
+  runScheduleCommand?(args: string): string;
+  goalMode?(): GoalModeState | null;
+  runGoalCommand?(args: string): string;
   navigate(tab: TuiTab): void;
   setPanel(panel: WebPanel, open: boolean): void;
   snapshot(): WebUiSnapshot;

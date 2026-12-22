@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
 import { checkHarness, mergeHarnesses } from "../adapters/index.js";
@@ -16,7 +17,13 @@ import {
 import type { WorkspaceMode } from "../protocol/team.js";
 import { createRuntime } from "../runtime.js";
 import { SqliteRunStore } from "../storage/store.js";
-import { createTuiStore, runTui } from "../tui/index.js";
+import {
+  createTuiStore,
+  runTui,
+  type GoalVerifyResult,
+  type PersistedScheduleJob,
+  type SchedulePersistence
+} from "../tui/index.js";
 import { createFileController } from "./file-controller.js";
 import { runHeadlessGoal } from "./headless.js";
 import { createManagementController } from "./management.js";
@@ -510,6 +517,17 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         }
       };
 
+      const runVerifyCommand = async (
+        command: string,
+        verifyCwd: string,
+        signal: AbortSignal
+      ): Promise<GoalVerifyResult> =>
+        executeGoalVerifyCommand(command, verifyCwd, signal);
+
+      const schedulePersistence = createFileSchedulePersistence(
+        join(ateamHome(), "schedules.json")
+      );
+
       try {
         await runTui({
           store,
@@ -517,6 +535,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           runGoal,
           onWorkerMessage,
           onBtwObserve,
+          runVerifyCommand,
+          schedulePersistence,
           managementController: management,
           fileController,
           terminalController,
@@ -613,4 +633,88 @@ function parseNonNegativeInt(value: string, flag: string): number {
     throw new Error(`Invalid ${flag} "${value}". Expected a non-negative integer.`);
   }
   return num;
+}
+
+function createFileSchedulePersistence(filePath: string): SchedulePersistence {
+  return {
+    load(): PersistedScheduleJob[] {
+      if (!existsSync(filePath)) return [];
+      try {
+        const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+        return Array.isArray(parsed) ? (parsed as PersistedScheduleJob[]) : [];
+      } catch {
+        return [];
+      }
+    },
+    save(jobs: readonly PersistedScheduleJob[]): void {
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, `${JSON.stringify(jobs, null, 2)}\n`, "utf8");
+    }
+  };
+}
+
+function executeGoalVerifyCommand(
+  command: string,
+  cwd: string,
+  signal: AbortSignal,
+  timeoutMs = 300_000
+): Promise<GoalVerifyResult> {
+  return new Promise((resolveResult) => {
+    if (signal.aborted) {
+      resolveResult({ exitCode: 130, output: "Verification aborted." });
+      return;
+    }
+
+    const shell = process.platform === "win32" ? "cmd" : "bash";
+    const shellArgs =
+      process.platform === "win32" ? ["/d", "/s", "/c", command] : ["-lc", command];
+
+    const child = spawn(shell, shellArgs, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    const maxChars = 16_000;
+    let output = "";
+    const append = (chunk: Buffer | string): void => {
+      output += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (output.length > maxChars) {
+        output = output.slice(-maxChars);
+      }
+    };
+
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+
+    let settled = false;
+    const finish = (exitCode: number, extraNote?: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      const finalOut = extraNote
+        ? `${output}${output.endsWith("\n") || output.length === 0 ? "" : "\n"}${extraNote}`
+        : output;
+      resolveResult({ exitCode, output: finalOut });
+    };
+
+    const onAbort = (): void => {
+      child.kill("SIGTERM");
+      finish(130, "Verification cancelled.");
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      finish(124, `Verification timed out after ${Math.round(timeoutMs / 1_000)}s.`);
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.on("error", (error) => {
+      finish(1, `Failed to start verification command: ${error.message}`);
+    });
+    child.on("close", (code) => {
+      finish(code ?? 1);
+    });
+  });
 }
