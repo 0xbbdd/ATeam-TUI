@@ -277,9 +277,57 @@ ATEAM_WEB_TOKEN=change-me
 
 ## 📊 Benchmark 评测
 
-ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSONL 轨迹导出（`--trace`）、按题独立隔离（`ephemeral`）、强制共享工作区写入（`--workspace shared`）、完整 `git diff` 补丁捕获（`--diff-out`），并提供完整评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
+ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSONL 轨迹导出（`--trace`）、按题独立隔离（`ephemeral`）、强制共享工作区写入（`--workspace shared`）、完整 `git diff` 补丁捕获（`--diff-out`），并提供 SWE-bench 与 Terminal-Bench 官方 Docker 评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
 
-> **ATeam-TUI**（`planner + worker + reviewer = codex / deepseek-v4.1-flash`）在 **SWE-bench Verified（500 题）** 与 **Terminal-Bench Core（80 题）** 上的全量评测正在运行中，完成后将在此公布最终全量分数及与 Codex、Claude Code、MiniMax Code、OpenCode、GitHub Copilot、Antigravity 的对比结果。
+### 全量官方 Docker 评测成绩
+
+统一使用 **`planner = worker = reviewer = codex`**（`deepseek-v4.1-flash-1017`），全程关闭联网搜索（`web_search = "disabled"`），SWE-bench 容器内强制零未来 Git 历史（`git rev-list --all --not HEAD == 0`）并屏蔽 GitHub 域名，所有分数均由官方未修改 Docker 判分脚本产出：
+
+<div align="center">
+  <img src="assets/benchmark-comparison.png" alt="ATeam-TUI 全量 Benchmark 对比图" width="920" />
+</div>
+
+<br />
+
+| 评测基准 | 评测日期 | 评测规模 | 官方 Pass@1 | 通过题数 | 基础设施与零泄露审计 |
+|---|---|---|---|---|---|
+| **SWE-bench Verified**（`swebench.harness.run_evaluation`） | `2026-12-22` | **500 / 500**（100%） | **78.60%** | **393 / 500** | 0 基础设施报错 · 0 联网搜索 · 0 未来 Git 历史 |
+| **Terminal-Bench Core 0.1.1**（`tb run` 官方 Docker `pytest`） | `2026-12-18` | **80 / 80**（100%） | **47.50%** | **38 / 80** | 0 联网搜索 · Easy `8/12` (66.7%) · Medium `21/44` (47.7%) · Hard `9/24` (37.5%) |
+
+<details>
+<summary><strong>查看分仓库成绩与主流 Agent 公开榜单明细</strong></summary>
+
+#### SWE-bench Verified（500 题）分仓库表现
+
+| 仓库 | 通过 / 总题数 | Pass@1 |
+|---|---:|---:|
+| `pydata/xarray` | 20 / 22 | 90.9% |
+| `scikit-learn/scikit-learn` | 29 / 32 | 90.6% |
+| `pytest-dev/pytest` | 16 / 19 | 84.2% |
+| `django/django` | 187 / 231 | 81.0% |
+| `matplotlib/matplotlib` | 26 / 34 | 76.5% |
+| `sympy/sympy` | 57 / 75 | 76.0% |
+| `astropy/astropy` | 16 / 22 | 72.7% |
+| `sphinx-doc/sphinx` | 29 / 44 | 65.9% |
+| `pylint-dev/pylint` | 6 / 10 | 60.0% |
+| `psf/requests` | 4 / 8 | 50.0% |
+| `mwaskom/seaborn` | 2 / 2 | 100.0% |
+| `pallets/flask` | 1 / 1 | 100.0% |
+| **总计** | **393 / 500** | **78.60%** |
+
+#### 主流 Agent 公开榜单参考（不重跑基线，直接引用官方公开数据）
+
+| Agent / 系统 | SWE-bench Verified（500 题） | Terminal-Bench | 数据来源 |
+|---|---:|---:|---|
+| **ATeam-TUI**（`codex` + `deepseek-v4.1-flash`） | **78.6%** *（393/500）* | **47.5%** *（38/80，Core 0.1.1）* | 本项目全量官方 Docker 实测 |
+| **MiniMax Code**（`MiniMax M2.5`） | 80.2% *（`swebench.com` 75.8%）* | — | 官方发布 / `swebench.com` |
+| **Claude Code**（`Opus 4.5 / 5.5 / DS-V4.1-Flash`） | 79.2% *（mini-SWE 76.8%）* | 64.8% *（TB 4.1）* · 43.2% *（Core 0.1.1）* · 38.5% *（DS-V4.1-Flash，TB 4.1）* | `swebench.com` / `tbench.ai` |
+| **Antigravity CLI**（`Gemini 3 Flash / Gemini 4`） | 78.0% *（`swebench.com` 75.8%）* | 64.5% *（TB 4.1）* | `antigravity.google` / `tbench.ai` |
+| **Codex**（`GPT-5.2 Codex / GPT-6.3 Astra`） | 72.8% *（GPT-5.2 Codex）* | 68.2% *（TB 4.1）* | `swebench.com` / `tbench.ai` |
+| **GitHub Copilot**（`Copilot Fusion`） | — | 71.2% *（TB 4.1）* | `tbench.ai` |
+| **OpenCode**（`Claude Opus` 参考） | — | 51.7% *（TB 2.0）* | 公开 TB 2.0 参考数据 |
+
+</details>
 
 ---
 

@@ -277,9 +277,57 @@ ATEAM_WEB_TOKEN=change-me
 
 ## 📊 Benchmarks
 
-ATeam-TUI includes a non-interactive headless runner (`ateam run`) with incremental JSONL trajectory export (`--trace`), ephemeral per-task isolation, forced shared workspace mode (`--workspace shared`), unified `git diff` capture (`--diff-out`), and benchmark adapters in [`benchmarks/README.md`](benchmarks/README.md).
+ATeam-TUI includes a non-interactive headless runner (`ateam run`) with incremental JSONL trajectory export (`--trace`), ephemeral per-task isolation, forced shared workspace mode (`--workspace shared`), unified `git diff` capture (`--diff-out`), and official Docker adapters for SWE-bench & Terminal-Bench (see [`benchmarks/README.md`](benchmarks/README.md)).
 
-> Full-suite evaluation of **ATeam-TUI** (`planner + worker + reviewer = codex / deepseek-v4.1-flash`) on **SWE-bench Verified (500 tasks)** and **Terminal-Bench Core (80 tasks)** is currently running; final scores and comparisons against Codex, Claude Code, MiniMax Code, OpenCode, GitHub Copilot, and Antigravity will be published here upon completion.
+### Full-Suite Official Docker Results
+
+Evaluated with **`planner = worker = reviewer = codex`** (`deepseek-v4.1-flash-1017`), `web_search = "disabled"`, zero future git history (`git rev-list --all --not HEAD == 0`), GitHub hosts sinkholed in SWE-bench containers, and official unmodified Docker verifiers:
+
+<div align="center">
+  <img src="assets/benchmark-comparison.png" alt="ATeam-TUI Full-Suite Benchmark Comparison" width="920" />
+</div>
+
+<br />
+
+| Benchmark Suite | Evaluated Date | Dataset Size | Official Pass@1 | Resolved | Infra / Leak Audit |
+|---|---|---|---|---|---|
+| **SWE-bench Verified** (`swebench.harness.run_evaluation`) | `2026-12-22` | **500 / 500** (100%) | **78.60%** | **393 / 500** | 0 infra failures · 0 web search · 0 future git refs |
+| **Terminal-Bench Core 0.1.1** (`tb run` Docker `pytest`) | `2026-12-18` | **80 / 80** (100%) | **47.50%** | **38 / 80** | 0 web search · Easy `8/12` (66.7%) · Medium `21/44` (47.7%) · Hard `9/24` (37.5%) |
+
+<details>
+<summary><strong>Per-Repository & Published Leaderboard Breakdown</strong></summary>
+
+#### SWE-bench Verified (500 Tasks) — Per-Repository Breakdown
+
+| Repository | Resolved / Total | Pass@1 |
+|---|---:|---:|
+| `pydata/xarray` | 20 / 22 | 90.9% |
+| `scikit-learn/scikit-learn` | 29 / 32 | 90.6% |
+| `pytest-dev/pytest` | 16 / 19 | 84.2% |
+| `django/django` | 187 / 231 | 81.0% |
+| `matplotlib/matplotlib` | 26 / 34 | 76.5% |
+| `sympy/sympy` | 57 / 75 | 76.0% |
+| `astropy/astropy` | 16 / 22 | 72.7% |
+| `sphinx-doc/sphinx` | 29 / 44 | 65.9% |
+| `pylint-dev/pylint` | 6 / 10 | 60.0% |
+| `psf/requests` | 4 / 8 | 50.0% |
+| `mwaskom/seaborn` | 2 / 2 | 100.0% |
+| `pallets/flask` | 1 / 1 | 100.0% |
+| **Total** | **393 / 500** | **78.60%** |
+
+#### Published Reference Scores (Public Leaderboards)
+
+| Agent / System | SWE-bench Verified (500) | Terminal-Bench | Reference Source |
+|---|---:|---:|---|
+| **ATeam-TUI** (`codex` + `deepseek-v4.1-flash`) | **78.6%** *(393/500)* | **47.5%** *(38/80, Core 0.1.1)* | This repo (official Docker) |
+| **MiniMax Code** (`MiniMax M2.5`) | 80.2% *(75.8% `swebench.com`)* | — | Vendor report / `swebench.com` |
+| **Claude Code** (`Opus 4.5 / 5.5 / DS-V4.1-Flash`) | 79.2% *(76.8% mini-SWE)* | 64.8% *(TB 4.1)* · 43.2% *(Core 0.1.1)* · 38.5% *(DS-V4.1-Flash, TB 4.1)* | `swebench.com` / `tbench.ai` |
+| **Antigravity CLI** (`Gemini 3 Flash / Gemini 4`) | 78.0% *(75.8% `swebench.com`)* | 64.5% *(TB 4.1)* | `antigravity.google` / `tbench.ai` |
+| **Codex** (`GPT-5.2 Codex / GPT-6.3 Astra`) | 72.8% *(GPT-5.2 Codex)* | 68.2% *(TB 4.1)* | `swebench.com` / `tbench.ai` |
+| **GitHub Copilot** (`Copilot Fusion`) | — | 71.2% *(TB 4.1)* | `tbench.ai` |
+| **OpenCode** (`Claude Opus` ref.) | — | 51.7% *(TB 2.0)* | Public TB 2.0 reference |
+
+</details>
 
 ---
 
