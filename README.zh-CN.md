@@ -1,22 +1,33 @@
 <div align="center">
 
-<img src="assets/logo.png" alt="ATeam-TUI 图标" width="128" height="128" />
+<img src="assets/logo.png" alt="ATeam-TUI 图标" width="120" height="120" />
 
 # ATeam-TUI
 
-**基于 ACP v1/v2 的极简全屏多智能体终端工作台。**  
-与 Planner 对话，自动调度隔离的 Workers 与 Reviewer 协作完成任务，并在同一终端内集成会话管理、文件浏览编辑、内置终端、记忆系统、主题切换与插件生态。
+**基于 ACP v1 / v2 的极简全屏多智能体终端工作台。**
+
+只需与一位 **Planner** 对话，底层确定性 **编排器** 即可自动协调隔离 **Workers**、按需 **Reviewer**、实时 **Worker P2P MCP 协作**、**Git Worktree 自动合并与冲突仲裁**、**自治 `/goal` 循环** 与 **`/schedule` Cron 定时任务**——全部收束在同一终端窗口内。
 
 <p>
   <a href="README.md">English</a> · <strong>简体中文</strong>
 </p>
 
 <p>
+  <a href="#-benchmark-评测"><img src="https://img.shields.io/badge/SWE--bench%20Verified-78.6%25%20(393%2F500)-10B981?style=flat-square" alt="SWE-bench Verified 78.6%" /></a>
+  <a href="#-benchmark-评测"><img src="https://img.shields.io/badge/Terminal--Bench%200.1.1-47.5%25%20(38%2F80)-0EA5E9?style=flat-square" alt="Terminal-Bench 47.5%" /></a>
+  <img src="https://img.shields.io/badge/Protocol-ACP%20v1%20%2F%20v2-06B6D4?style=flat-square" alt="ACP v1 / v2" />
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-22.13%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.13+" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" /></a>
-  <img src="https://img.shields.io/badge/Protocol-ACP%20v1%20%2F%20v2-06B6D4?style=flat-square" alt="ACP v1 / v2" />
-  <img src="https://img.shields.io/badge/UI-Ink%208%20%2B%20React%2019-6366F1?style=flat-square&logo=react&logoColor=white" alt="Ink 8 + React 19" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" /></a>
+</p>
+
+<p>
+  <a href="#-快速开始">快速开始</a> ·
+  <a href="#-benchmark-评测">Benchmark 评测</a> ·
+  <a href="#-系统架构">系统架构</a> ·
+  <a href="#-交互操作与斜杠命令">斜杠命令</a> ·
+  <a href="#-全局配置">配置</a> ·
+  <a href="#-插件系统与内置-web-ui">Web UI 与插件</a>
 </p>
 
 <br />
@@ -27,23 +38,19 @@
 
 ---
 
-## ✨ 为什么选择 ATeam-TUI？
+## ✨ 核心亮点
 
-大多数命令行 Agent 要么局限于单线程对话循环，要么把原始任务编排 JSON 直接倾倒到终端里。**ATeam-TUI** 提供了一个清爽、接近 Codex 风格的终端工作台：默认始终与 **Planner** 交流，底层的确定性编排引擎在后台完成任务图调度、Git Worktree 隔离、代码评审与权限审批——同时在 **任务组（Task Group）** 中保留直连通道，随时可与任意 Worker 对话或派发旁路观察者。
+大多数命令行 Agent 要么局限于单线程对话循环，要么把原始编排协议噪声直接倾倒进终端。**ATeam-TUI** 将极简对话体验与生产级多智能体编排合二为一：
 
-| 核心特性 | 功能亮点 |
-|---|---|
-| 💬 **对话优先工作台** | 启动即进入极简会话窗口；点击右上角 **`⚙ Settings`**（或输入 `/settings`）进入 `Dashboard`、`Config`、`Agents`、`Runs`、`Plugins` 与 `Memory` 配置页。 |
-| ⚡ **智能路由与流式输出** | 问答类对话由 Planner 直接流式逐 token 回复（带实时 `▍` 光标）；工程开发与仓库改动任务自动拆解并交由隔离 Worker 执行。 |
-| 🔀 **中途插话（`Enter`）与排队（`Tab`）** | 会话运行中无需干等：直接按 **`Enter`** 发起 **Steer**（在当前 tool call 结束后立即中断并切入新方向）；按 **`Tab`** 发起 **Queue**（排入队列，待当前轮次完全结束后自动发送）。 |
-| 👥 **任务组与 Worker 直连对话** | 每次会话在 **`Sessions`**（`Ctrl+B`）中自动以 **任务组（Task Group）** 形式维护，派生的 Worker 与 `/btw` 观察者自动挂载为子节点；点击子节点或输入 `/worker <id>` 即可随时直接沟通，`/planner` 一键切回。 |
-| 🔭 **`/btw` 并发旁路观察者** | 当前 Agent 正在工作时输入 `/btw [问题]`，即可并发派发一个只读观察者 Worker 实时解读当前进度与任务状态，完全不中断主会话。 |
-| ⏳ **思考动画与角色计时** | 内置 Braille 旋转等待动画与实时耗时计时器，清晰标识当前是 **`Planner`**、**`Worker (<role>)`** 还是 **`Reviewer`** 正在工作。 |
-| 🖱️ **完整鼠标交互与拖选复制** | 顶栏、任务组树、文件树、编辑器光标与终端操作均支持鼠标点击；各面板独立滚轮滚动；**会话内容支持鼠标按下拖动选中并自动复制**（OSC 52 + 系统剪贴板）。 |
-| 🗂️ **会话专属 Dock 面板** | 仅在会话视图启用的 **`Sessions`**（左）、**`Files`** 浏览与就地编辑（右）和独立进程组 **`Terminal`** 抽屉（下），切入 Settings 时自动收纳。 |
-| 🧠 **LLM 语义上下文压缩与记忆** | 基于 SQLite 持久化多轮会话，支持 **LLM 语义摘要压缩**、Token 级预算实时监控（`ctx`）、历史工具调用与长代码块裁剪、手动 `/compact [focus]` 及多作用域 Agent 记忆（`global`、`project`、`session`、`role`）。 |
-| 🎨 **主题系统** | 原生支持 **`system`**（跟随系统）、**`dark`**（暗色）和 **`light`**（亮色）三种主题，可通过 `/theme` 或 `Config` 即时切换。 |
-| 🧩 **版本化插件与内置 Web UI** | 支持语义化版本管理、更新检测、一键回滚、版本锁定与自动更新策略，并内置本地 Web UI 插件（`@ateam/builtin-web-ui`）。 |
+- 💬 **对话优先工作台与任务组（Task Group）** — 启动即进入极简 Planner 会话；派生的 Worker 与 `/btw` 观察者自动挂载在 `Sessions`（`Ctrl+B`）的当前任务组下，单击任意 Worker（或 `/worker <id>`）随时直连对话，`/planner` 一键返回。
+- 🔀 **运行中零阻塞（`Enter` 插话 · `Tab` 排队 · `/btw` 旁观）** — Agent 执行期间按 **`Enter`** 在当前 tool call 结束后立即中断转向，按 **`Tab`** 排队等待当前轮次完成后自动发送，或输入 `/btw [问题]` 并发派发只读观察者实时汇报进度。
+- 🎯 **自治 `/goal` 模式与 `/schedule` Cron 引擎** — 用 `/goal --max 8 --verify "pnpm check" <目标>` 开启跨多轮持久推进并强制执行验收命令；用 `/schedule` 创建一次性定时（`in 5m`、`at 14:30`）或 5 字段 Cron 周期任务（`cron "*/5 * * * *" --daemon` 重启自动恢复）。
+- 🤝 **Worker 间实时 P2P 通信（内置 MCP Server）** — 多任务运行自动拉起本地鉴权 MCP 服务（`team_list_peers`、`team_send_message`、`team_read_inbox`）并兼容 `PEER_MESSAGE` 指令回退，并行 Worker 可在执行中途实时交换信息。
+- 🌳 **Git Worktree 隔离、自动合并与冲突仲裁** — 并行 Worker 在独立命名分支（`ateam/<taskId>`）中作业；开启 `autoMerge` 实现 Reviewer 放行后的串行安全合入，开启 `autoResolveConflicts` 可在冲突时自动派发隔离 `integrator` Worker 解决冲突后再合并。
+- ⚡ **暖进程池、快速通道与预算硬熔断** — 按 `(harnessId, cwd)` 复用已初始化的 ACP 子进程；通过 `--fast-path` 与 `reviewPolicy: on_demand` 消除单任务冗余冷启动；实时追踪花费并强制执行 `runBudgetUSD`（80% 预警、100% 熔断）。
+- 🧠 **LLM 语义上下文压缩与多作用域记忆** — 基于 SQLite 持久化多轮会话，支持 LLM 语义摘要压缩、Token 预算监控（`ctx`）、历史工具/长代码块裁剪、手动 `/compact [重点]` 及 `global`/`project`/`session`/`role` 四级记忆。
+- 🖱️ **完整鼠标操作、拖选复制与专属 Docks** — 全界面可点击与独立滚轮滚动，**对话文本支持左键拖动选中自动复制**（OSC 52 + 系统剪贴板），Chat 页一键切换 **`Sessions`**、**`Files`**（内置编辑器）与独立进程组 **`Terminal`** 面板，原生支持 `system`/`dark`/`light` 主题。
+- 🌐 **ACP v2 多 Session 并发与全功能 Web UI** — 内置 ACP v2 服务端支持单连接多 Session 并发执行、按 Session 隔离权限路由及有界 FIFO 排队；内置 `@ateam/builtin-web-ui` 通过 SSE 完整对齐对话、插话/排队/BTW、Worker 直连、目标模式、定时任务与实时预算。
 
 ---
 
@@ -51,237 +58,64 @@
 
 ### 环境要求
 
-- **Node.js 22.13+**
-- **pnpm 11+**
-- 至少安装并登录一个兼容 ACP 协议的 Agent Harness（默认 Planner 为 `agy`，Worker/Reviewer 为 `codex`）
+- **Node.js `22.13+`** 与 **pnpm `11+`**
+- 至少安装并登录一个兼容 ACP 协议的 Agent Harness（默认 Planner 为 `agy`，Worker/Reviewer 为 `codex`，可在 `⚙ Settings → Agents` 一键检测/安装）
 
 ### 安装与启动
 
 ```bash
 git clone https://github.com/0xbbdd/ATeam-TUI.git
 cd ATeam-TUI
-pnpm install
-pnpm build
-npm link
+pnpm install && pnpm build && npm link
 
 # 在当前项目目录启动全屏 TUI 工作台
 ateam
 ```
 
-首次启动会自动初始化 `~/.ateam/` 目录：
+### 无头运行与 CI / Benchmark 模式（`ateam run`）
+
+```bash
+# 单次无头自治执行，支持增量 JSONL 轨迹导出与统一 git diff 补丁捕获
+ateam run "修复 src/parser.ts 中的失败单测" \
+  --workspace shared \
+  --fast-path \
+  --review-policy on_demand \
+  --trace run.jsonl \
+  --diff-out fix.patch \
+  --json
+```
+
+<details>
+<summary><strong>目录结构与更多启动参数</strong></summary>
+
+首次启动自动初始化 `~/.ateam/`：
 
 ```text
 ~/.ateam/
-├── config.yaml      # 全局 Harness、编排、权限与主题配置
-├── state.sqlite     # 持久化运行记录、会话消息与 Agent 记忆
-├── plugins/         # 本地可信插件与版本备份
-├── runs/            # 运行日志与产物
+├── config.yaml      # 全局 Harness、编排、工作区、权限与主题配置
+├── state.sqlite     # 持久化运行记录、会话消息、Worker P2P 通信与记忆
+├── schedules.json   # 持久化 --daemon /schedule 定时与 Cron 任务
+├── plugins/         # 本地可信插件与版本回滚备份
+├── runs/            # Harness 日志与运行产物
 └── workspaces/      # 并行 Worker 使用的隔离 Git Worktree
 ```
-
-### 常用启动参数
 
 ```bash
 ateam                              # 在当前工作目录启动 TUI
 ateam --cwd /path/to/project       # 指定项目工作目录启动
 ateam --config /path/config.yaml   # 指定自定义配置文件
 ATEAM_HOME=/custom/dir ateam       # 覆盖默认 ~/.ateam 目录
+ateam run --direct-worker ...      # 单步终端任务跳过 Planner 冷启动直达 Worker
 ateam --version                    # 查看版本号
 ```
 
----
-
-## 🧭 系统架构
-
-```mermaid
-flowchart TD
-    User["用户（键盘 & 鼠标）"] --> TUI["Ink TUI 工作台<br/>会话主界面 · Docks（Sessions / Files / Terminal）· Settings"]
-    TUI --> Store["TuiStore & 实时事件总线<br/>流式输出 · 等待动画/计时 · 权限弹窗"]
-    Store --> Orch["确定性编排器（Orchestrator）"]
-    Orch --> Sched["任务 DAG 调度器"]
-    Orch --> Perm["权限审批代理"]
-    Orch --> Mem["会话与记忆管理器（SQLite）"]
-    Orch --> WS["Git Worktree 工作区管理器"]
-    Orch --> Planner["ACP v1/v2 Planner<br/>（直接回复或拆解任务图）"]
-    Sched --> Workers["隔离 ACP v1/v2 Workers<br/>（coder · researcher · tester · writer）"]
-    Workers --> Reviewer["ACP v1/v2 Reviewer"]
-    TUI -.-> Plugins["插件宿主 & 内置 Web UI"]
-```
-
-- **以任务组为核心的交互**：默认仅由 Planner 面向用户回复（编排协议 JSON 在后台结构化维护），同时自动将派生的 Worker 与 `/btw` 观察者挂载到当前任务组下，按需一键切入直连对话或实时观测。
-- **工具调用边界插话与语义压缩**：基于 `tool.started` / `tool.finished` 生命周期事件实现 `Enter` 在当前 tool call 结束后安全中断插入；结合 LLM 语义摘要与历史工具/代码块裁剪，长会话始终可控。
-- **进程隔离终端**：内置 Terminal 抽屉以独立 POSIX 会话（`detached`）启动子 Shell，避免抢占父 TUI 的控制终端 `/dev/tty`。
-- **双向 ACP 支持**：向下游通过 ACP v1/v2 驱动各类 Agent Harness，同时保留可嵌入上游客户端的双协议 ACP 路由能力。
-
-更多设计细节请参阅 [docs/architecture.md](docs/architecture.md) 与 [docs/plugin-architecture.md](docs/plugin-architecture.md)。
-
----
-
-## 🤖 内置 Harness 列表
-
-| ID | Harness | 启动命令 | 协议 |
-|---|---|---|---|
-| `agy` | Antigravity *（默认 Planner）* | `agy acp` | ACP v1 |
-| `codex` | Codex *（默认 Worker / Reviewer）* | `codex-acp` | ACP v1 |
-| `claude` | Claude Agent | `claude-agent-acp` | ACP v1 |
-| `gemini` | Gemini CLI | `gemini --acp` | ACP v1 |
-| `opencode` | OpenCode | `opencode acp` | ACP v1 |
-| `copilot` | GitHub Copilot CLI | `copilot --acp --stdio` | ACP v1 |
-
-可在 **`⚙ Settings → Agents`** 中查看各 Agent 健康状态、一键安装缺失组件或更新已安装组件。自定义 Harness 同时支持 `protocol: acp-v1` 与 `protocol: acp-v2`。
-
----
-
-## ⌨️ 快捷键、鼠标操作与斜杠命令
-
-> 建议终端窗口尺寸不小于 **80 × 24**。窗口过小时界面会自动提示调整尺寸，放大后自动恢复。
-
-### 鼠标操作
-
-| 区域 | 支持的鼠标交互 |
-|---|---|
-| **会话对话区** | 鼠标滚轮翻阅历史消息 · **左键按下拖动选中文字并自动复制**（松开即复制） · 点击 `← Planner`、`[×]`（收起 BTW 卡片）、`[Clear]`（清空队列） · 点击空白处切回主对话框焦点 |
-| **Sessions 面板（任务组）** | 单击任务组根节点切回 Planner 对话 · 单击子节点 Worker / `◎` BTW 观察者直接进入对话 · 点击 `+`（新建）、`↻`（刷新）、`×`（关闭） · 滚轮上下滚动 |
-| **Files 面板** | 单击进入目录或预览文件 · 点击 `..`、`←`、`.*`（隐藏文件）、`Edit`、`Save`、`Cancel`、`↻`、`×` · 编辑模式点击定位光标 · 滚轮滚动 |
-| **Terminal 面板** | 点击 `⏎ Run` 执行当前命令 · 点击 `Clear`、`↻`（重启 Shell）、`×`（关闭） · 滚轮回看历史输出并点击 `↑N ↓` 一键回到底部 |
-| **顶栏与 Settings** | 会话页点击切换 `Sessions` / `Files` / `Terminal` · 点击 `⚙ Settings` / `← Chat` · 点击 Settings 标签与操作按钮 |
-
-### 键盘快捷键
-
-| 场景 | 快捷键 | 功能说明 |
-|---|---|---|
-| **对话输入框（空闲）** | `Enter` / `Ctrl+J` | 发送消息 / 插入换行 |
-| **对话输入框（运行中）** | `Enter` | **Steer（中途插话）**——在当前 tool call 结束后直接中断并插入新指令（若无活跃 tool call 则立即中断） |
-| **对话输入框（运行中）** | `Tab` | **Queue（自动排队）**——加入等待队列，待当前会话轮次完全结束后自动发送 |
-| **对话输入框** | `Ctrl+A` / `Ctrl+E` | 光标移至行首 / 行尾 |
-| **对话输入框** | `Ctrl+U` / `Ctrl+K` | 删除至行首 / 删除至行尾 |
-| **对话输入框** | `Ctrl+W` / `Alt+B` / `Alt+F` | 删除前一个词 / 按词左右跳转 |
-| **对话输入框** | `Ctrl+H` / `Ctrl+D` | 向前删除 / 向后删除 |
-| **对话输入框** | `PgUp` / `PgDn` | 上下翻页查看历史对话 |
-| **会话 Docks** | `Ctrl+B` / `Ctrl+O` / `Ctrl+T` | 打开或聚焦 `Sessions` / `Files` / `Terminal` |
-| **Settings 界面** | `[` / `]` / `Esc` | 上一个标签 / 下一个标签 / 返回会话界面 |
-| **全局** | `Ctrl+R` / `Ctrl+C` | 刷新管理数据 / 取消当前运行或退出 |
-
-### 斜杠命令
-
-| 命令 | 说明 |
-|---|---|
-| `/help` | 查看全部命令与快捷键说明 |
-| `/new` | 开启新的任务组 / 对话 |
-| `/compact [重点]` | 手动触发 LLM 语义摘要压缩（可选传入保留重点） |
-| `/goal [--max N] [--verify "<cmd>"] <目标>` | 持久自治目标模式（跨多轮持续推进、执行验收命令直至彻底达成；支持 `status`、`pause`、`resume`、`stop`） |
-| `/schedule <in\|at\|every\|cron> <规则> <指令>` | 定时任务与 5 字段 Cron 调度（支持一次性 `in 5m`/`at 14:30` 与周期 `every 10m`/`cron "*/5 * * * *"`，以及 `--max`/`--exact`/`--daemon` 和 `list`/`pause`/`resume`/`run`/`cancel`） |
-| `/steer <指令>`（`/s <指令>`） | 中途插话转向（在当前 tool call 结束后直接中断插入） |
-| `/queue [内容 \| clear]` | 添加到轮次后队列、查看队列或清空队列 |
-| `/btw [问题]` | 并发派发只读观察者 Worker，在不中断当前运行的前提下汇报实时状态 |
-| `/worker [taskId]` | 列出当前任务组下的 Worker，或直接进入与指定 Worker 的对话 |
-| `/planner` | 从 Worker 直连对话切回 Planner 主对话 |
-| `/settings`、`/dashboard`、`/config`、`/agents`、`/runs`、`/plugins`、`/memory` | 快速跳转到对应的 Settings 标签页 |
-| `/sessions`、`/files`、`/terminal` | 切换会话侧栏/底部面板 |
-| `/theme [system \| dark \| light]` | 查看或切换主题模式 |
-| `/remember [--global \| --session] [--pref \| --decision \| --lesson] <内容>` | 写入一条持久化记忆 |
-| `/forget <id>` | 删除指定记忆 |
-| `/status`、`/workers` | 查看当前运行状态与 Worker 状态 |
-| `/web` | 输出本地 Web UI 地址与访问令牌 |
-| `/quit`、`/exit` | 退出 ATeam-TUI |
-
----
-
-## ⚙️ 全局配置
-
-可在 **`⚙ Settings → Config`** 中可视化编辑（`Ctrl+S` 保存），或直接修改 `~/.ateam/config.yaml`：
-
-```yaml
-version: 1
-
-theme: system # system | dark | light
-
-harnesses: []
-# 自定义 ACP v2 Harness 示例：
-# harnesses:
-#   - id: internal-v2
-#     name: Internal ACP v2 Agent
-#     command: internal-agent
-#     args: ["acp"]
-#     roles: [planner, worker, coder, researcher, reviewer]
-#     protocol: acp-v2
-
-planner:
-  harness: agy
-  # model: gemini-4-neon-high
-
-workers:
-  coder:
-    harness: codex
-    # model: gpt-5.2-codex
-  researcher:
-    harness: codex
-
-reviewer:
-  harness: codex
-
-defaultWorker:
-  harness: codex
-
-orchestration:
-  maxConcurrency: 4
-  maxRetries: 2
-  maxNestedDepth: 1
-  taskTimeoutSeconds: 1800
-  runBudgetUSD: 20
-
-workspace:
-  mode: isolated
-  autoMerge: false
-  cleanup: false
-
-permissions:
-  defaultPolicy: confirm
-  autoApproveReadOnly: true
-  allowedPaths: []
-  deniedPaths: []
-```
-
----
-
-## 🧩 插件系统与内置 Web UI
-
-本地可信插件存放在 `~/.ateam/plugins/<name>/`（包含 `plugin.json` 与导出 `activate(ctx)` 的 `index.mjs`），完整示例见 [`examples/plugins/hello`](examples/plugins/hello)。
-
-可通过 **`⚙ Settings → Plugins`** 或命令行管理插件：
-
-```bash
-ateam plugin list
-ateam plugin enable <id>
-ateam plugin disable <id>
-ateam plugin reload
-ateam plugin check [id]           # 检查插件更新
-ateam plugin update [id]          # 更新插件并自动备份旧版本
-ateam plugin rollback <id> [ver]  # 回滚到历史版本
-ateam plugin pin <id>             # 锁定当前版本
-ateam plugin unpin <id>           # 解除版本锁定
-ateam plugin auto-update [off|check|apply]
-```
-
-> **安全提示**：本地插件以进程内可信代码方式加载（当前无沙箱隔离），请仅安装来源可信的插件。
-
-### 内置 Web UI（`@ateam/builtin-web-ui`）
-
-TUI 运行期间会自动启动本地 Web UI 服务（默认绑定 `127.0.0.1` 并启用 Bearer Token 认证，支持 SSE 实时推送）。在会话中输入 `/web` 即可获取访问地址，也可通过环境变量自定义：
-
-```bash
-ATEAM_WEB_HOST=127.0.0.1
-ATEAM_WEB_PORT=0
-ATEAM_WEB_TOKEN=change-me
-```
+</details>
 
 ---
 
 ## 📊 Benchmark 评测
 
-ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSONL 轨迹导出（`--trace`）、按题独立隔离（`ephemeral`）、强制共享工作区写入（`--workspace shared`）、完整 `git diff` 补丁捕获（`--diff-out`），并提供 SWE-bench 与 Terminal-Bench 官方 Docker 评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
-
-### 全量官方 Docker 评测成绩
+ATeam-TUI 内置无头评测模式（`ateam run`），并提供 **SWE-bench Verified** 与 **Terminal-Bench** 官方 Docker 评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
 
 统一使用 **`planner = worker = reviewer = codex`**（`deepseek-v4.1-flash-1017`），全程关闭联网搜索（`web_search = "disabled"`），SWE-bench 容器内强制零未来 Git 历史（`git rev-list --all --not HEAD == 0`）并屏蔽 GitHub 域名，所有分数均由官方未修改 Docker 判分脚本产出：
 
@@ -291,13 +125,13 @@ ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSON
 
 <br />
 
-| 评测基准 | 评测日期 | 评测规模 | 官方 Pass@1 | 通过题数 | 基础设施与零泄露审计 |
+| 评测基准 | 评测日期 | 评测规模 | 官方 Pass@1 | 通过题数 | 零泄露审计与难度分布 |
 |---|---|---|---|---|---|
 | **SWE-bench Verified**（`swebench.harness.run_evaluation`） | `2026-12-22` | **500 / 500**（100%） | **78.60%** | **393 / 500** | 0 基础设施报错 · 0 联网搜索 · 0 未来 Git 历史 |
 | **Terminal-Bench Core 0.1.1**（`tb run` 官方 Docker `pytest`） | `2026-12-18` | **80 / 80**（100%） | **47.50%** | **38 / 80** | 0 联网搜索 · Easy `8/12` (66.7%) · Medium `21/44` (47.7%) · Hard `9/24` (37.5%) |
 
 <details>
-<summary><strong>查看分仓库成绩与主流 Agent 公开榜单明细</strong></summary>
+<summary><strong>查看分仓库成绩与主流 Agent 公开榜单参考</strong></summary>
 
 #### SWE-bench Verified（500 题）分仓库表现
 
@@ -317,7 +151,7 @@ ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSON
 | `pallets/flask` | 1 / 1 | 100.0% |
 | **总计** | **393 / 500** | **78.60%** |
 
-#### 主流 Agent 公开榜单参考（不重跑基线，直接引用官方公开数据）
+#### 主流 Agent 公开榜单参考（直接引用官方公开数据）
 
 | Agent / 系统 | SWE-bench Verified（500 题） | Terminal-Bench | 数据来源 |
 |---|---:|---:|---|
@@ -333,11 +167,155 @@ ATeam-TUI 内置非交互无头运行模式（`ateam run`），支持增量 JSON
 
 ---
 
+## 🧭 系统架构
+
+```mermaid
+flowchart TD
+    User["用户（TUI / Web UI / ACP v2 客户端）"] --> TUI["Ink 工作台 & 模块化 Hooks<br/>会话 · 目标模式 · Cron 调度 · Docks · Settings"]
+    TUI --> Store["TuiStore & 实时事件总线<br/>流式输出 · 实时预算 · 插话/排队 · 权限弹窗"]
+    Store --> Orch["确定性编排器（Orchestrator）<br/>快速通道 · 预算熔断 · 按需审查策略"]
+    Orch --> Sched["任务 DAG 调度器"]
+    Orch --> Pool["ACP 暖进程池（HarnessPool）"]
+    Orch --> P2P["Worker P2P 消息总线 & 本地 MCP"]
+    Orch --> Perm["按 Session 隔离权限路由代理"]
+    Orch --> Mem["会话压缩与记忆管理器（SQLite）"]
+    Orch --> WS["Git Worktree 管理器<br/>自动合并 & 冲突仲裁 Integrator"]
+    Orch --> Planner["ACP v1/v2 Planner<br/>（直接回复或任务图拆解）"]
+    Sched --> Workers["隔离 ACP v1/v2 Workers<br/>（coder · researcher · tester · writer · integrator）"]
+    Workers <--> P2P
+    Workers --> Reviewer["按需触发 ACP v1/v2 Reviewer"]
+    TUI -.-> Plugins["版本化插件宿主 & 内置 Web UI"]
+```
+
+### 内置 Harness 列表
+
+| ID | Harness | 启动命令 | 协议 |
+|---|---|---|---|
+| `agy` | Antigravity *（默认 Planner）* | `agy acp` | ACP v1 |
+| `codex` | Codex *（默认 Worker / Reviewer）* | `codex-acp` | ACP v1 |
+| `claude` | Claude Agent | `claude-agent-acp` | ACP v1 |
+| `gemini` | Gemini CLI | `gemini --acp` | ACP v1 |
+| `opencode` | OpenCode | `opencode acp` | ACP v1 |
+| `copilot` | GitHub Copilot CLI | `copilot --acp --stdio` | ACP v1 |
+
+可在 **`⚙ Settings → Agents`** 检测健康状态或一键安装/更新组件；自定义 Harness 同时支持 `acp-v1` 与 `acp-v2`。更多设计细节见 [docs/architecture.md](docs/architecture.md) 与 [docs/plugin-architecture.md](docs/plugin-architecture.md)。
+
+---
+
+## ⌨️ 交互操作与斜杠命令
+
+> 建议终端窗口尺寸不小于 **80 × 24**。
+
+### 核心斜杠命令
+
+| 命令 | 说明 |
+|---|---|
+| `/goal [--max N] [--verify "<cmd>"] <目标>` | 持久自治多轮目标推进，直至彻底达成并通过验收命令（支持 `status`、`pause`、`resume`、`stop`） |
+| `/schedule <in\|at\|every\|cron> <规则> <指令>` | 一次性定时（`in 5m`、`at 14:30`）与周期/5 字段 Cron（支持 `--max`、`--exact`、`--daemon` 及 `list`/`pause`/`resume`/`run`/`cancel`） |
+| `/steer <指令>`（`/s <指令>`） | 在当前 tool call 结束后立即中断并插入新方向 |
+| `/queue [内容 \| clear]` | 排入轮次后等待队列、查看队列或清空队列 |
+| `/btw [问题]` | 并发派发只读观察者 Worker，在不中断当前运行的情况下汇报进度 |
+| `/worker [taskId]` · `/planner` | 切入当前任务组下的指定 Worker 直连对话，或一键切回 Planner |
+| `/compact [重点]` | 手动触发 LLM 语义摘要压缩（可选传入重点提示） |
+| `/remember ...` · `/forget <id>` | 写入（`--global`/`--session`/`--pref`/`--decision`/`--lesson`）或删除持久化记忆 |
+| `/theme [system \| dark \| light]` | 切换系统/暗色/亮色主题或插件主题 |
+| `/sessions` · `/files` · `/terminal` · `/settings` | 开关会话 Docks 或进入 Settings（`Dashboard`/`Config`/`Agents`/`Runs`/`Plugins`/`Memory`） |
+| `/status` · `/workers` · `/web` · `/new` · `/help` · `/quit` | 查看状态/预算/定时任务、获取 Web UI 地址、新建会话或退出 |
+
+<details>
+<summary><strong>查看完整键盘快捷键与鼠标交互说明</strong></summary>
+
+#### 键盘快捷键
+
+| 场景 | 快捷键 | 功能说明 |
+|---|---|---|
+| **输入框（空闲）** | `Enter` / `Ctrl+J` | 发送消息 / 插入换行 |
+| **输入框（运行中）** | `Enter` / `Tab` | **Steer**（当前 tool call 后中断插话） / **Queue**（轮次结束后自动发送） |
+| **行内编辑** | `Ctrl+A` / `Ctrl+E` · `Ctrl+U` / `Ctrl+K` | 行首/行尾跳转 · 删除至行首/行尾 |
+| **行内编辑** | `Ctrl+W` · `Alt+B` / `Alt+F` · `Ctrl+H` / `Ctrl+D` | 删除前词 · 按词跳转 · 向前/向后删除 |
+| **历史与 Docks** | `PgUp` / `PgDn` · `Ctrl+B` / `Ctrl+O` / `Ctrl+T` | 翻页历史 · 开关并聚焦 `Sessions` / `Files` / `Terminal` |
+| **Settings 与全局** | `[` / `]` / `Esc` · `Ctrl+R` · `Ctrl+C` | 切换标签 / 返回 Chat · 刷新管理数据 · 取消运行或退出 |
+
+#### 鼠标操作
+
+| 区域 | 支持的鼠标交互 |
+|---|---|
+| **会话对话区** | 滚轮翻阅 · **左键拖动选中自动复制** · 点击 `← Planner`、`[×]`（BTW）、`[Clear]`（队列）、`[Pause]/[Resume]/[Stop]`（目标）、`[List]/[Clear]`（定时任务） |
+| **Sessions 面板** | 单击任务组根节点切回 Planner · 单击子 Worker / `◎` BTW 节点直连对话 · 点击 `+`、`↻`、`×` · 滚轮滚动 |
+| **Files 面板** | 单击浏览目录与预览 · 点击 `..`、`←`、`.*`、`Edit`、`Save`、`Cancel`、`↻`、`×` · 编辑模式点击定位光标 |
+| **Terminal 面板** | 点击 `⏎ Run`、`Clear`、`↻`、`×` · 滚轮回看历史并点击 `↑N ↓` 一键回到底部 |
+| **顶栏与 Settings** | 会话页点击切换 `Sessions` / `Files` / `Terminal` · 点击 `⚙ Settings` / `← Chat` · 点击 Settings 标签与操作按钮 |
+
+</details>
+
+---
+
+## ⚙️ 全局配置
+
+可在 **`⚙ Settings → Config`** 中可视化编辑（`Ctrl+S` 保存），或直接修改 `~/.ateam/config.yaml`：
+
+```yaml
+version: 1
+theme: system # system | dark | light
+
+planner:
+  harness: agy
+workers:
+  coder: { harness: codex }
+  researcher: { harness: codex }
+reviewer:
+  harness: codex
+defaultWorker:
+  harness: codex
+
+orchestration:
+  maxConcurrency: 4
+  maxRetries: 2
+  maxNestedDepth: 1
+  taskTimeoutSeconds: 1800
+  runBudgetUSD: 20            # 实时成本统计、80% 预警与 100% 强制熔断
+  reviewPolicy: on_demand     # always | on_demand | never
+  fastPath: false             # 单任务完成时跳过冗余 Finalizer 冷启动
+  harnessPool: true           # 按 (harnessId, cwd) 复用暖 ACP 进程
+
+workspace:
+  mode: isolated              # isolated | shared | readonly
+  autoMerge: false            # Reviewer 放行后串行安全合入 Git Worktree
+  autoResolveConflicts: false # 合并冲突时自动派发隔离 integrator Worker 仲裁
+  cleanup: false
+
+permissions:
+  defaultPolicy: confirm      # confirm | safe | allow | deny
+  autoApproveReadOnly: true
+  allowedPaths: []
+  deniedPaths: []
+```
+
+---
+
+## 🧩 插件系统与内置 Web UI
+
+本地可信插件存放在 `~/.ateam/plugins/<name>/`（包含 `plugin.json` 与导出 `activate(ctx)` 的 `index.mjs`），完整模板见 [`examples/plugins/hello`](examples/plugins/hello)。
+
+```bash
+ateam plugin list | enable <id> | disable <id> | reload
+ateam plugin check [id] | update [id] | rollback <id> [ver] | pin <id> | unpin <id>
+ateam plugin auto-update [off|check|apply]
+```
+
+### 内置 Web UI（`@ateam/builtin-web-ui`）
+
+TUI 运行期间自动启动绑定在 `127.0.0.1` 的本地 HTTP + SSE 控制台（启用 Bearer Token 认证），完整支持对话、插话/排队/BTW、Worker 直连、自治目标模式、定时任务与实时预算。在会话中输入 `/web` 查看访问地址，或通过 `ATEAM_WEB_HOST`、`ATEAM_WEB_PORT`、`ATEAM_WEB_TOKEN` 自定义。
+
+> **安全提示**：本地插件以进程内可信代码方式运行（无沙箱隔离），请仅安装来源可信的插件。
+
+---
+
 ## 🛠️ 本地开发与验证
 
 ```bash
-pnpm typecheck   # TypeScript 类型检查（tsc --noEmit）
-pnpm test        # 运行 Vitest 单元、TUI 与集成测试
+pnpm typecheck   # TypeScript 严格类型检查（tsc --noEmit）
+pnpm test        # 运行 Vitest 单元、TUI 与集成测试（45 个测试文件、249 项用例）
 pnpm build       # 构建 dist/
 pnpm check       # 一键执行 typecheck + test + build
 ```
