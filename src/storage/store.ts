@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { RunStore } from "../orchestrator/contracts.js";
+import type { WorkerMessage, WorkerMessageKind } from "../orchestrator/message-bus.js";
 import {
   reviewResultSchema,
   taskResultSchema,
@@ -167,6 +168,16 @@ export interface StoredReview {
   review: ReviewResult;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface StoredWorkerMessage {
+  id: string;
+  runId: string;
+  fromTaskId: string;
+  toTaskId: string;
+  kind: WorkerMessageKind;
+  body: string;
+  createdAt: string;
 }
 
 export type RunRecord = StoredRun;
@@ -371,6 +382,16 @@ export class SqliteRunStore implements RunStore {
         FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS worker_messages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        from_task_id TEXT NOT NULL,
+        to_task_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
       CREATE INDEX IF NOT EXISTS idx_sessions_updated
         ON sessions(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_session_messages_session_seq
@@ -388,6 +409,8 @@ export class SqliteRunStore implements RunStore {
         ON results(run_id);
       CREATE INDEX IF NOT EXISTS idx_reviews_run
         ON reviews(run_id);
+      CREATE INDEX IF NOT EXISTS idx_worker_messages_run
+        ON worker_messages(run_id, created_at ASC);
     `);
 
     const runColumns = this.#db
@@ -703,6 +726,57 @@ export class SqliteRunStore implements RunStore {
       .prepare("SELECT * FROM reviews WHERE run_id = ? ORDER BY created_at ASC, task_id ASC")
       .all(runId) as SqliteRow[];
     return rows.map((row) => this.#mapReview(row));
+  }
+
+  saveWorkerMessage(message: WorkerMessage): StoredWorkerMessage {
+    this.#assertOpen();
+    try {
+      this.#db
+        .prepare(
+          `INSERT INTO worker_messages
+             (id, run_id, from_task_id, to_task_id, kind, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO NOTHING`
+        )
+        .run(
+          message.id,
+          message.runId,
+          message.fromTaskId,
+          message.toTaskId,
+          message.kind,
+          message.body,
+          message.createdAt
+        );
+    } catch (error) {
+      throw new RunStoreError(`Failed to save worker message ${message.id}`, { cause: error });
+    }
+    return {
+      id: message.id,
+      runId: message.runId,
+      fromTaskId: message.fromTaskId,
+      toTaskId: message.toTaskId,
+      kind: message.kind,
+      body: message.body,
+      createdAt: message.createdAt
+    };
+  }
+
+  listWorkerMessages(runId: string): StoredWorkerMessage[] {
+    this.#assertOpen();
+    const rows = this.#db
+      .prepare(
+        "SELECT * FROM worker_messages WHERE run_id = ? ORDER BY created_at ASC, id ASC"
+      )
+      .all(runId) as SqliteRow[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      runId: String(row.run_id),
+      fromTaskId: String(row.from_task_id),
+      toTaskId: String(row.to_task_id),
+      kind: String(row.kind) as WorkerMessageKind,
+      body: String(row.body),
+      createdAt: String(row.created_at)
+    }));
   }
 
   deleteRun(runId: string): boolean {

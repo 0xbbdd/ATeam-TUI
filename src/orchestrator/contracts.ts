@@ -7,6 +7,7 @@ import type {
   TeamPlan
 } from "../protocol/team.js";
 import type { MemoryManager } from "../memory/manager.js";
+import type { WorkerMessageBus } from "./message-bus.js";
 import type { ContextSummarizerInput } from "../session/compaction.js";
 import type { SessionManager } from "../session/manager.js";
 import type { StoredMemory, StoredSessionMessage } from "../storage/store.js";
@@ -28,6 +29,7 @@ export interface RunContext {
     query: string,
     role?: AgentRole
   ) => Promise<readonly StoredMemory[]>;
+  messageBus?: WorkerMessageBus;
 }
 
 export interface Planner {
@@ -94,6 +96,7 @@ export interface OrchestratorOptions {
   maxConcurrency?: number;
   maxRetries?: number;
   stallTimeoutMs?: number;
+  messageBus?: WorkerMessageBus;
   now?: () => Date;
 }
 

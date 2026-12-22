@@ -31,6 +31,14 @@ export type OrchestratorEvent =
   | { type: "task.started"; runId: string; taskId: string; role: AgentRole }
   | { type: "task.output"; runId: string; taskId: string; text: string }
   | {
+      type: "worker.message";
+      runId: string;
+      messageId: string;
+      fromTaskId: string;
+      toTaskId: string;
+      body: string;
+    }
+  | {
       type: "task.stalled";
       runId: string;
       taskId: string;

@@ -24,6 +24,10 @@ import {
   validateTaskGraph
 } from "./scheduler.js";
 import type { TaskSchedulerResult } from "./scheduler.js";
+import {
+  WorkerMessageBus,
+  parseWorkerPeerDirectives
+} from "./message-bus.js";
 
 export interface OrchestratorRunOptions {
   runId?: string;
@@ -71,6 +75,7 @@ export class Orchestrator {
   readonly #maxRetries: number;
   readonly #stallTimeoutMs: number;
   readonly #now: () => Date;
+  readonly #providedMessageBus: WorkerMessageBus | undefined;
 
   constructor(options: OrchestratorOptions) {
     const maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
@@ -93,6 +98,7 @@ export class Orchestrator {
     this.#maxRetries = maxRetries;
     this.#stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS);
     this.#now = options.now ?? (() => new Date());
+    this.#providedMessageBus = options.messageBus;
   }
 
   /**
@@ -190,6 +196,31 @@ export class Orchestrator {
       }
     }
 
+    const messageBus =
+      this.#providedMessageBus ??
+      new WorkerMessageBus({
+        onMessage: (message) => {
+          try {
+            const store = this.#store as
+              | (RunStore & { saveWorkerMessage?: (value: typeof message) => unknown })
+              | undefined;
+            store?.saveWorkerMessage?.(message);
+          } catch {
+            // Message persistence must not break live worker coordination.
+          }
+          void Promise.resolve(
+            events.emit({
+              type: "worker.message",
+              runId,
+              messageId: message.id,
+              fromTaskId: message.fromTaskId,
+              toTaskId: message.toTaskId,
+              body: message.body
+            })
+          ).catch(() => undefined);
+        }
+      });
+
     const context: RunContext = {
       runId,
       ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
@@ -207,6 +238,7 @@ export class Orchestrator {
         await events.emit(event);
       },
       now: () => this.#now(),
+      messageBus,
       ...(conversationSummary === undefined ? {} : { conversationSummary }),
       ...(ledgerSummary === undefined ? {} : { ledgerSummary }),
       ...(recentMessages === undefined ? {} : { recentMessages }),
@@ -251,6 +283,7 @@ export class Orchestrator {
 
         await this.#store?.savePlan(runId, plan);
         await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
+        this.#registerPeers(plan, messageBus);
         await this.#setRunStatus(context, "executing");
 
         let scheduled = await this.#schedule(plan, context, collectedReviews);
@@ -273,6 +306,7 @@ export class Orchestrator {
             validateTaskGraph(plan.tasks);
             await this.#store?.savePlan(runId, plan);
             await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
+            this.#registerPeers(plan, messageBus);
             await this.#setRunStatus(context, "executing");
             scheduled = await this.#schedule(plan, context, collectedReviews);
             results = scheduled.results;
@@ -375,6 +409,7 @@ export class Orchestrator {
     const { runId } = context;
     const reviewCounter = { active: 0 };
     const completedResults = new Map<string, TaskResult>();
+    const seenDirectives = new Map<string, Set<string>>();
 
     return scheduler.schedule(
       plan.tasks,
@@ -394,12 +429,14 @@ export class Orchestrator {
           taskContext,
           taskSignal,
           reviewCounter,
-          collectedReviews
+          collectedReviews,
+          seenDirectives
         );
       },
       {
         signal: context.signal,
         onTaskStart: async (task) => {
+          context.messageBus?.updatePeerStatus(task.id, "running");
           await this.#store?.updateTask(runId, task.id, "assigned");
           await context.emit({
             type: "task.started",
@@ -416,6 +453,7 @@ export class Orchestrator {
           });
         },
         onTaskProgress: async (task, text) => {
+          deliverPeerDirectives(task.id, text, context, seenDirectives);
           await context.emit({
             type: "task.output",
             runId,
@@ -424,8 +462,10 @@ export class Orchestrator {
           });
         },
         onTaskFinish: async (task, result) => {
+          deliverPeerDirectives(task.id, result.summary, context, seenDirectives);
           completedResults.set(task.id, result);
           const taskStatus = taskStatusFromResult(result);
+          context.messageBus?.updatePeerStatus(task.id, taskStatus);
           await this.#store?.saveResult(runId, result);
           await this.#store?.updateTask(runId, task.id, taskStatus);
           await context.emit({
@@ -451,7 +491,8 @@ export class Orchestrator {
     parentContext: RunContext,
     taskSignal: AbortSignal,
     reviewCounter: { active: number },
-    collectedReviews: ReviewResult[]
+    collectedReviews: ReviewResult[],
+    seenDirectives: Map<string, Set<string>>
   ): Promise<TaskResult> {
     const context: RunContext = {
       ...parentContext,
@@ -580,6 +621,7 @@ export class Orchestrator {
             attemptTask,
             context,
             (text) => {
+              deliverPeerDirectives(task.id, text, context, seenDirectives);
               lastActivityAt = Date.now();
               stallReported = false;
               void context
@@ -664,6 +706,17 @@ export class Orchestrator {
     );
   }
 
+  #registerPeers(plan: TeamPlan, messageBus: WorkerMessageBus): void {
+    for (const task of plan.tasks) {
+      messageBus.registerPeer({
+        taskId: task.id,
+        role: task.role,
+        title: task.title,
+        status: "queued"
+      });
+    }
+  }
+
   async #setRunStatus(context: RunContext, status: RunStatus): Promise<void> {
     await this.#store?.updateRun(context.runId, status);
     await context.emit({ type: "run.status", runId: context.runId, status });
@@ -675,6 +728,31 @@ export class Orchestrator {
     } catch {
       // Error reporting must not mask the original orchestration failure.
     }
+  }
+}
+
+function deliverPeerDirectives(
+  taskId: string,
+  text: string,
+  context: RunContext,
+  seenDirectives: Map<string, Set<string>>
+): void {
+  if (!context.messageBus || !text) return;
+  let seen = seenDirectives.get(taskId);
+  if (!seen) {
+    seen = new Set();
+    seenDirectives.set(taskId, seen);
+  }
+  for (const directive of parseWorkerPeerDirectives(text)) {
+    const key = `${directive.toTaskId}\u0000${directive.body}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    context.messageBus.send({
+      runId: context.runId,
+      fromTaskId: taskId,
+      toTaskId: directive.toTaskId,
+      body: directive.body
+    });
   }
 }
 

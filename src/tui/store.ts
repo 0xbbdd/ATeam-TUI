@@ -1062,6 +1062,50 @@ export class InkTuiStore implements TuiStore {
         this.#notify();
         return;
       }
+      case "worker.message": {
+        const updatedAt = this.#now().toISOString();
+        const recipientIds =
+          event.toTaskId === "*"
+            ? this.#state.workerSessions
+                .map((session) => session.taskId)
+                .filter((taskId) => taskId !== event.fromTaskId)
+            : [event.toTaskId];
+        const affected = new Set([event.fromTaskId, ...recipientIds]);
+        let sessions = ensureWorkerSession(
+          this.#state.workerSessions,
+          event.fromTaskId,
+          "worker",
+          "running",
+          updatedAt
+        );
+        for (const taskId of recipientIds) {
+          sessions = ensureWorkerSession(
+            sessions,
+            taskId,
+            "worker",
+            "running",
+            updatedAt
+          );
+        }
+        const workerSessions = sessions.map((session) => {
+          if (!affected.has(session.taskId)) return session;
+          const entry = this.#makeEntry(
+            "system",
+            `[peer ${event.fromTaskId} → ${event.toTaskId}] ${event.body}`
+          );
+          return {
+            ...session,
+            updatedAt,
+            messages: this.#limitTranscript([
+              ...session.messages,
+              { ...entry, taskId: session.taskId }
+            ])
+          };
+        });
+        this.#state = { ...this.#state, workerSessions };
+        this.#notify();
+        return;
+      }
       case "task.stalled": {
         const updatedAt = this.#now().toISOString();
         const workers = this.#state.workers.map((worker) =>

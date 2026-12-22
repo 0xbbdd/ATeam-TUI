@@ -376,6 +376,65 @@ export class HarnessPlanner implements Planner {
   }
 }
 
+export function buildTaskPrompt(
+  task: TaskSpec,
+  context: RunContext,
+  taskMemories: RunContext["memories"] = context.memories
+): string {
+  const dependencySection = formatDependencyResultsForPrompt(
+    context.dependencyResults
+  );
+  const memorySection = formatMemoriesForPrompt(taskMemories);
+  const peersSection = context.messageBus
+    ? context.messageBus.formatPeersContext(task.id)
+    : "";
+  const inboxSection = context.messageBus
+    ? context.messageBus.formatInboxContext(task.id)
+    : "";
+
+  return [
+    `You are an ATeam ${task.role}. Work only on the assigned task.`,
+    "Do not ask the user questions. If blocked, return status blocked with a concrete blocker.",
+    ...(task.workspace === "readonly" || task.role === "researcher"
+      ? [
+          "This is a read-only research task: prefer static source inspection over running slow/unbounded test suites; if you run any verification command, always wrap it in a short timeout (<= 30s)."
+        ]
+      : []),
+    "Use the provided acceptance criteria as your definition of done.",
+    "Return exactly one JSON object inside a ```json fenced block.",
+    ...(context.messageBus
+      ? [
+          "You can message teammates by emitting PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>."
+        ]
+      : []),
+    ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
+    ...(dependencySection ? ["", dependencySection] : []),
+    ...(memorySection ? ["", memorySection] : []),
+    ...(peersSection ? ["", peersSection] : []),
+    ...(inboxSection ? ["", inboxSection] : []),
+    "",
+    `Task id: ${task.id}`,
+    `Title: ${task.title}`,
+    `Instruction: ${task.instruction}`,
+    `Acceptance criteria:\n${task.acceptance.map((item) => `- ${item}`).join("\n")}`,
+    "",
+    "Required JSON shape:",
+    JSON.stringify(
+      {
+        taskId: task.id,
+        status: "done",
+        summary: "what changed or what was learned",
+        changedFiles: [],
+        artifacts: [],
+        tests: [{ command: "command", status: "passed" }],
+        blockers: []
+      },
+      null,
+      2
+    )
+  ].join("\n");
+}
+
 export class HarnessTaskExecutor implements TaskExecutor {
   readonly #options: AgentRuntimeOptions;
 
@@ -402,45 +461,7 @@ export class HarnessTaskExecutor implements TaskExecutor {
           .recallMemories(`${task.title}\n${task.instruction}`, task.role)
           .catch(() => context.memories ?? [])
       : context.memories;
-    const dependencySection = formatDependencyResultsForPrompt(
-      context.dependencyResults
-    );
-    const memorySection = formatMemoriesForPrompt(taskMemories);
-
-    const prompt = [
-      `You are an ATeam ${task.role}. Work only on the assigned task.`,
-      "Do not ask the user questions. If blocked, return status blocked with a concrete blocker.",
-      ...(task.workspace === "readonly" || task.role === "researcher"
-        ? [
-            "This is a read-only research task: prefer static source inspection over running slow/unbounded test suites; if you run any verification command, always wrap it in a short timeout (<= 30s)."
-          ]
-        : []),
-      "Use the provided acceptance criteria as your definition of done.",
-      "Return exactly one JSON object inside a ```json fenced block.",
-      ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
-      ...(dependencySection ? ["", dependencySection] : []),
-      ...(memorySection ? ["", memorySection] : []),
-      "",
-      `Task id: ${task.id}`,
-      `Title: ${task.title}`,
-      `Instruction: ${task.instruction}`,
-      `Acceptance criteria:\n${task.acceptance.map((item) => `- ${item}`).join("\n")}`,
-      "",
-      "Required JSON shape:",
-      JSON.stringify(
-        {
-          taskId: task.id,
-          status: "done",
-          summary: "what changed or what was learned",
-          changedFiles: [],
-          artifacts: [],
-          tests: [{ command: "command", status: "passed" }],
-          blockers: []
-        },
-        null,
-        2
-      )
-    ].join("\n");
+    const prompt = buildTaskPrompt(task, context, taskMemories);
 
     try {
       const options: HarnessPromptOptions = {
