@@ -12,6 +12,7 @@ import {
   globalDatabasePath
 } from "../config/index.js";
 import type { TeamConfig } from "../config/schema.js";
+import type { ReviewPolicy } from "../orchestrator/contracts.js";
 import { PluginHost, createBuiltinPlugins } from "../plugins/index.js";
 import type { WorkspaceMode } from "../protocol/team.js";
 import { createRuntime } from "../runtime.js";
@@ -43,6 +44,9 @@ export interface HeadlessRunOptions {
   readonly plannerModel?: string;
   readonly workerModel?: string;
   readonly disableReviewer?: boolean;
+  readonly reviewPolicy?: ReviewPolicy;
+  readonly fastPath?: boolean;
+  readonly directWorker?: boolean;
   readonly maxConcurrency?: number;
   readonly maxRetries?: number;
   readonly timeoutSeconds?: number;
@@ -178,6 +182,11 @@ export async function runHeadlessGoal(
       config: effectiveConfig.permissions
     });
 
+    const effectiveReviewPolicy: ReviewPolicy | undefined = options.disableReviewer
+      ? "never"
+      : options.reviewPolicy ??
+        (options.fastPath || options.directWorker ? "on_demand" : undefined);
+
     const runtime = createRuntime({
       cwd,
       config: effectiveConfig,
@@ -192,6 +201,8 @@ export async function runHeadlessGoal(
       forceWorkspaceMode: workspaceMode,
       disableMemory: ephemeral,
       ...(options.disableReviewer ? { disableReviewer: true } : {}),
+      ...(effectiveReviewPolicy ? { reviewPolicy: effectiveReviewPolicy } : {}),
+      ...(options.fastPath || options.directWorker ? { fastPath: true } : {}),
       onHarnessStderr: (harnessId, chunk) => recorder.recordStderr(harnessId, chunk)
     });
 
@@ -205,7 +216,10 @@ export async function runHeadlessGoal(
       const result = await runtime.orchestrator.run(prompt, cwd, {
         runId,
         sessionId: session.id,
-        signal: controller.signal
+        signal: controller.signal,
+        ...(options.directWorker ? { directWorker: true } : {}),
+        ...(options.fastPath || options.directWorker ? { fastPath: true } : {}),
+        ...(effectiveReviewPolicy ? { reviewPolicy: effectiveReviewPolicy } : {})
       });
       summaryText = result.summary;
       if (timedOut) {

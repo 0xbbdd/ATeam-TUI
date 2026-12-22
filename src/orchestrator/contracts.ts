@@ -88,6 +88,8 @@ export interface RunStore {
   saveReview(runId: string, review: ReviewResult): Promise<void>;
 }
 
+export type ReviewPolicy = "always" | "on_demand" | "never";
+
 export interface OrchestratorOptions {
   planner: Planner;
   executor: TaskExecutor;
@@ -100,6 +102,8 @@ export interface OrchestratorOptions {
   maxRetries?: number;
   stallTimeoutMs?: number;
   runBudgetUSD?: number;
+  reviewPolicy?: ReviewPolicy;
+  fastPath?: boolean;
   messageBus?: WorkerMessageBus;
   now?: () => Date;
 }

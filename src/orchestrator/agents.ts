@@ -431,6 +431,11 @@ export function buildTaskPrompt(
     `Instruction: ${task.instruction}`,
     `Acceptance criteria:\n${task.acceptance.map((item) => `- ${item}`).join("\n")}`,
     "",
+    "Pre-completion self-check (perform in-session before returning status=\"done\"):",
+    "- Verify exact output file paths, filenames, and executable permissions (e.g. chmod +x for scripts/CLIs).",
+    "- Check edge cases and input/output types (numeric parsing, large numbers, formatting, non-empty artifacts).",
+    "- Re-run concrete verification or test commands after your final edit and record them in `tests`.",
+    "",
     "Required JSON shape:",
     JSON.stringify(
       {

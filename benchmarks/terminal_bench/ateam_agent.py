@@ -401,6 +401,9 @@ def build_ateam_run_command(
     planner_model: str | None = None,
     worker_model: str | None = None,
     disable_reviewer: bool = False,
+    review_policy: str | None = None,
+    fast_path: bool = False,
+    direct_worker: bool = False,
     max_concurrency: int | None = None,
     max_retries: int | None = None,
     timeout_seconds: int = 900,
@@ -433,6 +436,12 @@ def build_ateam_run_command(
         cmd.append("--no-reviewer")
     elif reviewer:
         cmd.extend(["--reviewer", reviewer])
+    if review_policy and not disable_reviewer:
+        cmd.extend(["--review-policy", review_policy])
+    if fast_path:
+        cmd.append("--fast-path")
+    if direct_worker:
+        cmd.append("--direct-worker")
     if planner_model:
         cmd.extend(["--planner-model", planner_model])
     if worker_model:
@@ -520,9 +529,13 @@ class ATeamTerminalBenchAgent(BaseAgent):
         planner_model: str | None = None,
         worker_model: str | None = None,
         disable_reviewer: bool | str = False,
+        review_policy: str | None = "on_demand",
+        fast_path: bool | str = True,
+        direct_worker: bool | str = False,
         max_concurrency: int | str | None = None,
         max_retries: int | str | None = None,
         timeout_seconds: int | str = 600,
+        timeout_buffer_seconds: int | str = 30,
         permission: str = "allow",
         workspace: str = "shared",
         bootstrap_runtime: bool | str = True,
@@ -541,9 +554,13 @@ class ATeamTerminalBenchAgent(BaseAgent):
         self.planner_model = planner_model
         self.worker_model = worker_model
         self.disable_reviewer = _parse_bool(disable_reviewer, default=False)
+        self.review_policy = (str(review_policy).strip() or None) if review_policy is not None else None
+        self.fast_path = _parse_bool(fast_path, default=True)
+        self.direct_worker = _parse_bool(direct_worker, default=False)
         self.max_concurrency = _parse_optional_int(max_concurrency)
         self.max_retries = _parse_optional_int(max_retries)
         self.timeout_seconds = int(timeout_seconds)
+        self.timeout_buffer_seconds = max(0, int(timeout_buffer_seconds))
         self.permission = permission
         self.workspace = workspace
         self.bootstrap_runtime = _parse_bool(bootstrap_runtime, default=True)
@@ -552,6 +569,25 @@ class ATeamTerminalBenchAgent(BaseAgent):
         self.runtime_cache_dir = Path(runtime_cache_dir).expanduser() if runtime_cache_dir else None
         self.verbose = _parse_bool(verbose, default=False)
         self.env_vars = tuple(env_vars)
+
+    def _resolve_effective_timeout(self, session: Any) -> int:
+        """Align `ateam run --timeout` below TB's per-task timeout so finalization finishes cleanly."""
+        detected: float | None = None
+        for attr in ("max_agent_timeout_sec", "agent_timeout_sec", "timeout_sec"):
+            val = getattr(session, attr, None)
+            if isinstance(val, (int, float)) and val > 0:
+                detected = float(val)
+                break
+        if detected is None:
+            task_cfg = getattr(session, "task_config", None) or getattr(session, "_task_config", None)
+            if task_cfg is not None:
+                val = getattr(task_cfg, "max_agent_timeout_sec", None)
+                if isinstance(val, (int, float)) and val > 0:
+                    detected = float(val)
+        if detected is None:
+            return self.timeout_seconds
+        safe_cap = max(60, int(detected) - self.timeout_buffer_seconds)
+        return min(self.timeout_seconds, safe_cap)
 
     @staticmethod
     def name() -> str:
@@ -652,6 +688,11 @@ class ATeamTerminalBenchAgent(BaseAgent):
 
         ateam_bin_to_use = self.ateam_bin
         injected_codex_home = False
+        trace_path = log_dir / "ateam-trajectory.jsonl"
+        summary_path = log_dir / "ateam-summary.json"
+        summary_raw = ""
+        trace_raw: str | None = None
+        effective_timeout = self._resolve_effective_timeout(session)
 
         try:
             if has_container_exec:
@@ -670,9 +711,12 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 planner_model=self.planner_model,
                 worker_model=self.worker_model,
                 disable_reviewer=self.disable_reviewer,
+                review_policy=self.review_policy,
+                fast_path=self.fast_path,
+                direct_worker=self.direct_worker,
                 max_concurrency=self.max_concurrency,
                 max_retries=self.max_retries,
-                timeout_seconds=self.timeout_seconds,
+                timeout_seconds=effective_timeout,
                 permission=self.permission,
                 workspace=self.workspace,
                 verbose=self.verbose,
@@ -716,7 +760,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 session.send_keys(
                     [shell_script, "Enter"],
                     block=True,
-                    max_timeout_sec=self.timeout_seconds + 30,
+                    max_timeout_sec=effective_timeout + 30,
                 )
                 summary_raw = self._read_container_file(session, container_summary) or ""
                 trace_raw = self._read_container_file(session, container_trace)
@@ -724,14 +768,29 @@ class ATeamTerminalBenchAgent(BaseAgent):
             else:
                 raise TypeError(f"Unsupported Terminal-Bench session object: {type(session)!r}")
 
-            trace_path = log_dir / "ateam-trajectory.jsonl"
             if trace_raw is not None:
                 trace_path.write_text(trace_raw, encoding="utf-8")
             if summary_raw:
-                (log_dir / "ateam-summary.json").write_text(summary_raw, encoding="utf-8")
+                summary_path.write_text(summary_raw, encoding="utf-8")
 
             return self._build_agent_result(summary_raw, trace_path, exit_code)
         finally:
+            # Always salvage partial traces/summary even when TB aborts early on timeout.
+            if has_container_exec:
+                if not trace_path.exists():
+                    try:
+                        salvaged_trace = self._read_container_file(session, container_trace)
+                        if salvaged_trace:
+                            trace_path.write_text(salvaged_trace, encoding="utf-8")
+                    except Exception:
+                        pass
+                if not summary_path.exists():
+                    try:
+                        salvaged_summary = self._read_container_file(session, container_summary)
+                        if salvaged_summary:
+                            summary_path.write_text(salvaged_summary, encoding="utf-8")
+                    except Exception:
+                        pass
             # Remove injected credentials from the container once the task finishes.
             if has_container_exec and injected_codex_home:
                 try:

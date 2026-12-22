@@ -12,6 +12,7 @@ import type { SessionManager } from "../session/manager.js";
 import type {
   OrchestratorOptions,
   Planner,
+  ReviewPolicy,
   Reviewer,
   RunContext,
   RunResult,
@@ -34,6 +35,12 @@ export interface OrchestratorRunOptions {
   runId?: string;
   sessionId?: string;
   signal?: AbortSignal;
+  /** Skip Planner cold-start and execute a single bounded coder worker directly. */
+  directWorker?: boolean;
+  /** Override fast-path single-task finalization for this run. */
+  fastPath?: boolean;
+  /** Override review policy for this run. */
+  reviewPolicy?: ReviewPolicy;
 }
 
 /**
@@ -76,6 +83,8 @@ export class Orchestrator {
   readonly #maxRetries: number;
   readonly #stallTimeoutMs: number;
   readonly #runBudgetUSD: number | undefined;
+  readonly #reviewPolicy: ReviewPolicy;
+  readonly #fastPath: boolean;
   readonly #now: () => Date;
   readonly #providedMessageBus: WorkerMessageBus | undefined;
 
@@ -100,6 +109,8 @@ export class Orchestrator {
     this.#maxRetries = maxRetries;
     this.#stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS);
     this.#runBudgetUSD = options.runBudgetUSD;
+    this.#reviewPolicy = options.reviewPolicy ?? "always";
+    this.#fastPath = options.fastPath ?? false;
     this.#now = options.now ?? (() => new Date());
     this.#providedMessageBus = options.messageBus;
   }
@@ -115,7 +126,11 @@ export class Orchestrator {
   ): Promise<RunResult> {
     const signal = options.signal ?? new AbortController().signal;
     const runId = options.runId ?? randomUUID();
-    return this.#run(goal, cwd, runId, signal, this.#events, options.sessionId);
+    return this.#run(goal, cwd, runId, signal, this.#events, options.sessionId, {
+      ...(options.directWorker !== undefined ? { directWorker: options.directWorker } : {}),
+      ...(options.fastPath !== undefined ? { fastPath: options.fastPath } : {}),
+      ...(options.reviewPolicy !== undefined ? { reviewPolicy: options.reviewPolicy } : {})
+    });
   }
 
   /**
@@ -149,8 +164,16 @@ export class Orchestrator {
     runId: string,
     signal: AbortSignal,
     events: EventSink,
-    requestedSessionId?: string
+    requestedSessionId?: string,
+    runOverrides?: {
+      directWorker?: boolean;
+      fastPath?: boolean;
+      reviewPolicy?: ReviewPolicy;
+    }
   ): Promise<RunResult> {
+    const effectiveFastPath = runOverrides?.fastPath ?? this.#fastPath;
+    const effectiveDirectWorker = runOverrides?.directWorker ?? false;
+    const effectiveReviewPolicy = runOverrides?.reviewPolicy ?? this.#reviewPolicy;
     let activeSessionId = requestedSessionId;
     let conversationSummary: string | undefined;
     let recentMessages: RunContext["recentMessages"];
@@ -324,13 +347,17 @@ export class Orchestrator {
     try {
       await this.#store?.createRun(runId, goal, cwd, activeSessionId);
       await context.emit({ type: "run.started", runId, goal });
-      await this.#setRunStatus(context, "planning");
 
-      const planned = await awaitWithAbort(
-        this.#planner.createPlan(goal, context),
-        runSignal
-      );
-      plan = teamPlanSchema.parse(planned);
+      if (effectiveDirectWorker) {
+        plan = buildDirectWorkerPlan(goal);
+      } else {
+        await this.#setRunStatus(context, "planning");
+        const planned = await awaitWithAbort(
+          this.#planner.createPlan(goal, context),
+          runSignal
+        );
+        plan = teamPlanSchema.parse(planned);
+      }
 
       if (isDirectReplyPlan(plan)) {
         await this.#store?.savePlan(runId, plan);
@@ -344,12 +371,21 @@ export class Orchestrator {
         this.#registerPeers(plan, messageBus);
         await this.#setRunStatus(context, "executing");
 
-        let scheduled = await this.#schedule(plan, context, collectedReviews);
+        let scheduled = await this.#schedule(
+          plan,
+          context,
+          collectedReviews,
+          effectiveReviewPolicy
+        );
         results = scheduled.results;
 
         // A revision is only attempted after the first plan actually produced a
         // failed/blocked result. A successful first plan is finalized directly.
-        if (scheduled.status === "failed" && this.#planner.revisePlan) {
+        if (
+          scheduled.status === "failed" &&
+          !effectiveDirectWorker &&
+          this.#planner.revisePlan
+        ) {
           await this.#setRunStatus(context, "planning");
           const revised = await awaitWithAbort(
             this.#planner.revisePlan(goal, plan, results, context),
@@ -366,7 +402,12 @@ export class Orchestrator {
             await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
             this.#registerPeers(plan, messageBus);
             await this.#setRunStatus(context, "executing");
-            scheduled = await this.#schedule(plan, context, collectedReviews);
+            scheduled = await this.#schedule(
+              plan,
+              context,
+              collectedReviews,
+              effectiveReviewPolicy
+            );
             results = scheduled.results;
           }
         }
@@ -383,7 +424,12 @@ export class Orchestrator {
             summary = "Run cancelled.";
           } else {
             await this.#setRunStatus(context, "integrating");
-            summary = await this.#finalize(plan, results, context);
+            summary = await this.#finalize(
+              plan,
+              results,
+              context,
+              effectiveFastPath || effectiveDirectWorker
+            );
           }
         }
       }
@@ -471,7 +517,8 @@ export class Orchestrator {
   async #schedule(
     plan: TeamPlan,
     context: RunContext,
-    collectedReviews: ReviewResult[]
+    collectedReviews: ReviewResult[],
+    reviewPolicy: ReviewPolicy
   ): Promise<TaskSchedulerResult> {
     const scheduler = new TaskScheduler({ maxConcurrency: this.#maxConcurrency });
     const { runId } = context;
@@ -498,7 +545,8 @@ export class Orchestrator {
           taskSignal,
           reviewCounter,
           collectedReviews,
-          seenDirectives
+          seenDirectives,
+          reviewPolicy
         );
       },
       {
@@ -560,13 +608,15 @@ export class Orchestrator {
     taskSignal: AbortSignal,
     reviewCounter: { active: number },
     collectedReviews: ReviewResult[],
-    seenDirectives: Map<string, Set<string>>
+    seenDirectives: Map<string, Set<string>>,
+    reviewPolicy: ReviewPolicy
   ): Promise<TaskResult> {
     const context: RunContext = {
       ...parentContext,
       signal: taskSignal
     };
     let lastResult: TaskResult | undefined;
+    let currentAttempt = 0;
 
     const reviewInContext = async (
       candidate: TaskResult,
@@ -580,7 +630,7 @@ export class Orchestrator {
       if (
         normalized.status !== "done" ||
         !this.#reviewer ||
-        shouldSkipReadOnlyReview(task, normalized, plan)
+        shouldSkipReview(task, normalized, plan, currentAttempt, reviewPolicy)
       ) {
         return normalized;
       }
@@ -628,6 +678,7 @@ export class Orchestrator {
     };
 
     for (let attempt = 0; attempt <= this.#maxRetries; attempt += 1) {
+      currentAttempt = attempt;
       if (taskSignal.aborted) {
         return cancelledTaskResult(task, taskSignal.reason);
       }
@@ -762,8 +813,19 @@ export class Orchestrator {
   async #finalize(
     plan: TeamPlan,
     results: TaskResult[],
-    context: RunContext
+    context: RunContext,
+    fastPath: boolean
   ): Promise<string> {
+    if (
+      fastPath &&
+      plan.tasks.length === 1 &&
+      results.length === 1 &&
+      results[0]?.status === "done" &&
+      results[0].summary.trim().length > 0
+    ) {
+      return results[0].summary.trim();
+    }
+
     if (!this.#planner.finalize) {
       return defaultSummary(plan, results);
     }
@@ -835,6 +897,61 @@ function taskStatusFromResult(result: TaskResult): TaskStatus {
     case "cancelled":
       return "cancelled";
   }
+}
+
+function buildDirectWorkerPlan(goal: string): TeamPlan {
+  const firstLine = goal.trim().split(/\r?\n/)[0]?.trim() ?? "Execute task";
+  const title = firstLine.length > 90 ? `${firstLine.slice(0, 87)}...` : firstLine;
+  return {
+    version: 1,
+    mode: "delegate",
+    intent: title || "Execute task",
+    tasks: [
+      {
+        id: "t1",
+        role: "coder",
+        title: title || "Execute task",
+        instruction: goal.trim(),
+        dependsOn: [],
+        workspace: "shared",
+        acceptance: [
+          "All requested files, commands, and outputs exist at the exact required paths",
+          "Executable scripts have proper permissions and verification checks pass"
+        ],
+        priority: "high"
+      }
+    ],
+    finalization: {
+      instruction: "Return the verified task summary directly.",
+      reviewerRequired: false
+    }
+  };
+}
+
+function shouldSkipReview(
+  task: TaskSpec,
+  result: TaskResult,
+  plan: TeamPlan,
+  attempt: number,
+  policy: ReviewPolicy
+): boolean {
+  if (policy === "never") return true;
+  if (shouldSkipReadOnlyReview(task, result, plan)) return true;
+  if (policy !== "on_demand") return false;
+
+  // Always honor explicit planner requirement or risky/retry outcomes.
+  if (plan.finalization?.reviewerRequired === true) return false;
+  if (attempt > 0 || result.blockers.length > 0) return false;
+  if (result.tests.some((test) => test.status === "failed")) return false;
+
+  // Skip expensive cold-started reviewer when worker self-verified with passing tests
+  // or completed a clean single-task execution without blockers.
+  const allTestsPassed =
+    result.tests.length > 0 &&
+    result.tests.every((test) => test.status === "passed");
+  if (allTestsPassed) return true;
+  if (plan.tasks.length === 1 && result.summary.trim().length > 0) return true;
+  return false;
 }
 
 function shouldSkipReadOnlyReview(

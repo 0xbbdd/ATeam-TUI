@@ -27,6 +27,7 @@ import {
 } from "./orchestrator/agents.js";
 import { Orchestrator } from "./orchestrator/orchestrator.js";
 import type {
+  ReviewPolicy,
   RunContext,
   TaskExecutor,
   TaskPostExecuteHook
@@ -61,6 +62,10 @@ export interface RuntimeOptions {
   disableMemory?: boolean;
   /** Skip constructing the reviewer agent even when configured (useful for ablations). */
   disableReviewer?: boolean;
+  /** Override review policy ("always" | "on_demand" | "never"). */
+  reviewPolicy?: ReviewPolicy;
+  /** Enable single-task fast-path finalization (avoids redundant finalizer cold-start). */
+  fastPath?: boolean;
 }
 
 export interface ATeamRuntime {
@@ -192,6 +197,11 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     options.pluginRegistry ? { pluginRegistry: options.pluginRegistry } : {}
   );
 
+  const effectiveReviewPolicy =
+    options.reviewPolicy ?? options.config.orchestration.reviewPolicy;
+  const effectiveFastPath =
+    options.fastPath ?? options.config.orchestration.fastPath;
+
   const orchestratorOptions: ConstructorParameters<typeof Orchestrator>[0] = {
     planner,
     executor: workspaceExecutor,
@@ -203,7 +213,11 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     maxRetries: options.config.orchestration.maxRetries,
     ...(options.config.orchestration.runBudgetUSD === undefined
       ? {}
-      : { runBudgetUSD: options.config.orchestration.runBudgetUSD })
+      : { runBudgetUSD: options.config.orchestration.runBudgetUSD }),
+    ...(effectiveReviewPolicy === undefined
+      ? {}
+      : { reviewPolicy: effectiveReviewPolicy }),
+    ...(effectiveFastPath === undefined ? {} : { fastPath: effectiveFastPath })
   };
   if (reviewer !== undefined) {
     orchestratorOptions.reviewer = reviewer;

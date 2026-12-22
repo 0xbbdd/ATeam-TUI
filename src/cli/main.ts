@@ -14,6 +14,7 @@ import {
   PluginHost,
   createBuiltinPlugins
 } from "../plugins/index.js";
+import type { ReviewPolicy } from "../orchestrator/contracts.js";
 import type { WorkspaceMode } from "../protocol/team.js";
 import { createRuntime } from "../runtime.js";
 import { SqliteRunStore } from "../storage/store.js";
@@ -183,6 +184,20 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     .option("--planner-model <model>", "override planner model")
     .option("--worker-model <model>", "override worker model")
     .option("--no-reviewer", "disable reviewer stage (useful for ablations)")
+    .option(
+      "--review-policy <policy>",
+      "reviewer invocation policy: always | on_demand | never"
+    )
+    .option(
+      "--fast-path",
+      "skip redundant finalizer & on-demand review overhead on clean single-task runs",
+      false
+    )
+    .option(
+      "--direct-worker",
+      "bypass Planner cold-start and execute a single bounded coder worker directly",
+      false
+    )
     .option("--max-concurrency <n>", "override worker max concurrency")
     .option("--max-retries <n>", "override task max retries")
     .option("--timeout <seconds>", "hard run timeout in seconds", "1800")
@@ -214,6 +229,9 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           planner?: string;
           worker?: string;
           reviewer?: string | boolean;
+          reviewPolicy?: string;
+          fastPath?: boolean;
+          directWorker?: boolean;
           plannerModel?: string;
           workerModel?: string;
           maxConcurrency?: string;
@@ -253,6 +271,10 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         const disableReviewer = opts.reviewer === false;
         const reviewerHarness =
           typeof opts.reviewer === "string" ? opts.reviewer : undefined;
+        const reviewPolicy =
+          opts.reviewPolicy !== undefined
+            ? parseReviewPolicy(opts.reviewPolicy)
+            : undefined;
 
         const controller = new AbortController();
         const onSignal = (sig: NodeJS.Signals): void => {
@@ -276,6 +298,9 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             ...(opts.plannerModel ? { plannerModel: opts.plannerModel } : {}),
             ...(opts.workerModel ? { workerModel: opts.workerModel } : {}),
             disableReviewer,
+            ...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
+            ...(opts.fastPath ? { fastPath: true } : {}),
+            ...(opts.directWorker ? { directWorker: true } : {}),
             ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
             ...(maxRetries !== undefined ? { maxRetries } : {}),
             timeoutSeconds,
@@ -616,6 +641,15 @@ function parseWorkspaceMode(value: string): WorkspaceMode {
   }
   throw new Error(
     `Invalid --workspace "${value}". Expected shared, isolated, or readonly.`
+  );
+}
+
+function parseReviewPolicy(value: string): ReviewPolicy {
+  if (value === "always" || value === "on_demand" || value === "never") {
+    return value;
+  }
+  throw new Error(
+    `Invalid --review-policy "${value}". Expected always, on_demand, or never.`
   );
 }
 

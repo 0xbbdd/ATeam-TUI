@@ -35,13 +35,17 @@ export const workersConfigSchema = z
     message: "at least one worker role must be configured"
   });
 
+export const reviewPolicySchema = z.enum(["always", "on_demand", "never"]);
+
 export const orchestrationConfigSchema = z
   .object({
     maxConcurrency: z.number().int().min(1).max(256).default(4),
     maxRetries: z.number().int().min(0).max(20).default(2),
     maxNestedDepth: z.number().int().min(0).max(10).default(1),
     taskTimeoutSeconds: z.number().int().min(1).max(86_400).default(1_800),
-    runBudgetUSD: z.number().finite().positive().optional()
+    runBudgetUSD: z.number().finite().positive().optional(),
+    reviewPolicy: reviewPolicySchema.optional(),
+    fastPath: z.boolean().optional()
   })
   .strict();
 
@@ -174,6 +178,7 @@ export type WorkerRole = z.infer<typeof workerRoleSchema>;
 export type WorkersConfig = z.infer<typeof workersConfigSchema>;
 export type ReviewerConfig = z.infer<typeof reviewerConfigSchema>;
 export type DefaultWorkerConfig = z.infer<typeof defaultWorkerConfigSchema>;
+export type ReviewPolicy = z.infer<typeof reviewPolicySchema>;
 export type OrchestrationConfig = z.infer<typeof orchestrationConfigSchema>;
 export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
 export type WorkspaceConfig = z.infer<typeof workspaceConfigSchema>;
