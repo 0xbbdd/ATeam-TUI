@@ -450,6 +450,31 @@ class TestAgentIntegrityAndCLI(unittest.TestCase):
             )
             self.assertIn("export HF_ENDPOINT=https://hf-mirror.com", env_setup)
 
+    def test_sanitized_codex_config_disables_guardian_reviewer_and_exports_full_access_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            codex_home = Path(tmpdir)
+            (codex_home / "config.toml").write_text(
+                'model = "deepseek-v4.1-flash"\n'
+                'approval_policy = "on-request"\n'
+                'approvals_reviewer = "guardian_subagent"\n'
+                'sandbox_mode = "workspace-write"\n',
+                encoding="utf-8",
+            )
+            raw_tar = build_sanitized_codex_home_tar(source_codex_home=codex_home, disable_web_search=True)
+            self.assertIsNotNone(raw_tar)
+            with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r") as tf:
+                cfg = tf.extractfile("config.toml").read().decode("utf-8")  # type: ignore[union-attr]
+            self.assertIn('sandbox_mode = "danger-full-access"', cfg)
+            self.assertIn('approval_policy = "never"', cfg)
+            self.assertIn('approvals_reviewer = "user"', cfg)
+            self.assertNotIn("guardian_subagent", cfg)
+
+        env_default = build_container_env_setup(env={})
+        self.assertIn("export INITIAL_AGENT_MODE=agent-full-access", env_default)
+
+        env_disabled = build_container_env_setup(env={}, codex_agent_mode=None)
+        self.assertFalse(any("INITIAL_AGENT_MODE" in line for line in env_disabled))
+
 
 if __name__ == "__main__":
     unittest.main()

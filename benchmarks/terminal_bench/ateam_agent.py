@@ -245,6 +245,7 @@ def build_container_env_setup(
     runtime_dir: str = CONTAINER_RUNTIME_DIR,
     ateam_home: str = CONTAINER_ATEAM_HOME,
     codex_home: str | None = None,
+    codex_agent_mode: str | None = "agent-full-access",
     extra_no_proxy: Sequence[str] = (),
 ) -> list[str]:
     """
@@ -257,6 +258,10 @@ def build_container_env_setup(
       `HTTP_PROXY`/`HTTPS_PROXY`) and exports `HTTP_PROXY`/`HTTPS_PROXY` (plus
       lowercase variants) along with `NO_PROXY`/`no_proxy` preserving localhost
       and any configured LLM API hosts.
+    - When `codex_agent_mode` is set (default `"agent-full-access"`), exports
+      `INITIAL_AGENT_MODE` so `@agentclientprotocol/codex-acp` inside an already
+      isolated Docker container skips failing nested `bwrap` sandboxes and
+      redundant LLM `Guardian Review` round-trips.
     - Optionally exports `PIP_INDEX_URL` and `HF_ENDPOINT` when specified.
     """
     source_env: Mapping[str, str] = env if env is not None else {}
@@ -267,6 +272,9 @@ def build_container_env_setup(
     ]
     if codex_home:
         lines.append(f'export CODEX_HOME="{codex_home}"')
+    resolved_agent_mode = (codex_agent_mode or "").strip() or None
+    if resolved_agent_mode:
+        lines.append(f"export INITIAL_AGENT_MODE={shlex.quote(resolved_agent_mode)}")
 
     explicit_pip = (pip_index_url or "").strip() or None
     explicit_hf = (hf_endpoint or "").strip() or None
@@ -628,6 +636,7 @@ def build_sanitized_codex_home_tar(
         out_lines.append('web_search = "disabled"')
     out_lines.append('sandbox_mode = "danger-full-access"')
     out_lines.append('approval_policy = "never"')
+    out_lines.append('approvals_reviewer = "user"')
 
     skip_section = False
     for line in raw.splitlines():
@@ -641,7 +650,7 @@ def build_sanitized_codex_home_tar(
             )
         if skip_section:
             continue
-        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy)\s*=", line):
+        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy|approvals_reviewer)\s*=", line):
             continue
         out_lines.append(line)
 
@@ -816,6 +825,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
         bootstrap_runtime: bool | str = True,
         disable_web_search: bool | str = True,
         codex_home: str | None = None,
+        codex_agent_mode: str | None = "agent-full-access",
         runtime_cache_dir: str | None = None,
         package_proxy: str | None = None,
         allow_package_proxy: bool | str = False,
@@ -848,6 +858,11 @@ class ATeamTerminalBenchAgent(BaseAgent):
         self.bootstrap_runtime = _parse_bool(bootstrap_runtime, default=True)
         self.disable_web_search = _parse_bool(disable_web_search, default=True)
         self.codex_home = Path(codex_home).expanduser() if codex_home else None
+        self.codex_agent_mode = (
+            (str(codex_agent_mode).strip() or None)
+            if codex_agent_mode is not None
+            else None
+        )
         self.runtime_cache_dir = Path(runtime_cache_dir).expanduser() if runtime_cache_dir else None
         self.package_proxy = (str(package_proxy).strip() or None) if package_proxy is not None else None
         self.allow_package_proxy = _parse_bool(allow_package_proxy, default=False)
@@ -1036,6 +1051,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
                     runtime_dir=CONTAINER_RUNTIME_DIR,
                     ateam_home=CONTAINER_ATEAM_HOME,
                     codex_home=CONTAINER_CODEX_HOME if injected_codex_home else None,
+                    codex_agent_mode=self.codex_agent_mode if self._uses_codex() else None,
                 )
 
                 shell_script = "; ".join(env_setup) + f"; {ateam_cmd} > {container_summary}"

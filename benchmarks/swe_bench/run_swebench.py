@@ -359,6 +359,7 @@ def write_sanitized_codex_home(
         out_lines.append('web_search = "disabled"')
     out_lines.append('sandbox_mode = "danger-full-access"')
     out_lines.append('approval_policy = "never"')
+    out_lines.append('approvals_reviewer = "user"')
 
     skip_section = False
     for line in raw.splitlines():
@@ -372,7 +373,7 @@ def write_sanitized_codex_home(
             )
         if skip_section:
             continue
-        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy)\s*=", line):
+        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy|approvals_reviewer)\s*=", line):
             continue
         out_lines.append(line)
 
@@ -479,7 +480,7 @@ def run_instance_sandbox(
             'export PATH="/opt/ateam-runtime/bin:$PATH"; '
             'export HOME="/ateam-io/ateam-home"; '
             'export ATEAM_HOME="/ateam-io/ateam-home"; '
-            + ('export CODEX_HOME="/opt/ateam-codex-home"; ' if has_codex else "")
+            + ('export CODEX_HOME="/opt/ateam-codex-home"; export INITIAL_AGENT_MODE="agent-full-access"; ' if has_codex else "")
             + "git config --global --add safe.directory /testbed >/dev/null 2>&1 || true; "
             + " ".join(shlex.quote(c) for c in container_cmd)
         )
@@ -606,6 +607,7 @@ def run_instance_docker(
         ]
         if has_codex:
             inner_parts.append('export CODEX_HOME="/opt/ateam-codex-home"')
+            inner_parts.append('export INITIAL_AGENT_MODE="agent-full-access"')
         inner_shell = (
             "; ".join(inner_parts)
             + "; set +e; "

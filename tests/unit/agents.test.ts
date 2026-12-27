@@ -74,4 +74,60 @@ describe("HarnessTaskExecutor", () => {
     expect(result.status).toBe("failed");
     expect(result.blockers[0]).toContain("invalid structured result");
   });
+
+  it("includes strengthened pre-completion self-check guidance in worker prompts", async () => {
+    let capturedPrompt = "";
+    class CapturingHarness extends StubHarness {
+      override async prompt(opts: HarnessPromptOptions): Promise<HarnessPromptResult> {
+        capturedPrompt = opts.prompt;
+        return {
+          text: JSON.stringify({
+            taskId: "t1",
+            status: "done",
+            summary: "verified",
+            changedFiles: [],
+            artifacts: [],
+            tests: [{ command: "pytest", status: "passed" }],
+            blockers: []
+          }),
+          sessionId: "session",
+          stopReason: "end_turn"
+        };
+      }
+    }
+
+    const options: AgentRuntimeOptions = {
+      provider: { create: () => new CapturingHarness() },
+      bindings: {
+        planner: { harness: "stub" },
+        workers: { coder: { harness: "stub" } },
+        defaultWorker: { harness: "stub" }
+      },
+      resolveHarness: () => descriptor()
+    };
+    const task: TaskSpec = {
+      id: "t1",
+      role: "coder",
+      title: "Configure service",
+      instruction: "Configure nginx and verify",
+      dependsOn: [],
+      workspace: "shared",
+      acceptance: ["service responds 200"],
+      priority: "high"
+    };
+    const context: RunContext = {
+      runId: "run",
+      goal: "goal",
+      cwd: "/workspace",
+      signal: new AbortController().signal,
+      emit: async () => undefined,
+      now: () => new Date()
+    };
+
+    const result = await new HarnessTaskExecutor(options).executeTask(task, context);
+    expect(result.status).toBe("done");
+    expect(capturedPrompt).toContain("WITHOUT extra flags");
+    expect(capturedPrompt).toContain("git diff --name-only");
+    expect(capturedPrompt).toContain("end-to-end client request");
+  });
 });
