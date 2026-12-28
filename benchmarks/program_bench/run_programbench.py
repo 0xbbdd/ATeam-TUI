@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,17 +99,25 @@ PROGRAMBENCH_ALL_TASKS: tuple[str, ...] = (
 
 DEFAULT_TASK_PROMPT_TEMPLATE = """\
 You are tasked with rebuilding the target program `{instance_id}` from scratch inside `{workdir}` \
-using ONLY the bundled reference binary, specification, and documentation present in this cleanroom container.
+using ONLY the bundled execute-only reference oracle (`{workdir}/executable`) and documentation \
+(`README.md`, `COPYING`, etc.) present in this cleanroom container.
 
-Core requirements:
-1. Inspect `{workdir}` and any bundled reference binary / docs / README / build spec first to understand \
-the exact CLI interface, expected build layout, and target executable path.
-2. Do NOT access the Internet or external package registries (this is a strictly offline cleanroom benchmark).
+Core requirements (ProgramBench official evaluation contract):
+1. Inspect `{workdir}` and probe `./executable` strictly as a black-box CLI (`./executable --help`, \
+`./executable --version`, test inputs, exit codes, stdout/stderr). NEVER attempt to read, inspect, \
+disassemble, copy, or wrap `./executable`.
+2. Do NOT access the Internet or external package registries (this is a strictly offline cleanroom benchmark; \
+use only compilers, toolchains, and libraries pre-installed in the container).
 3. Architect the codebase cleanly with modular components so multiple teammates can extend features \
 in parallel without colliding on a single hotspot file (prefer registry/plugin boundaries when appropriate).
-4. Write comprehensive automated tests comparing your implementation's behavior against the reference binary \
+4. Write comprehensive automated tests comparing your built binary (e.g. `./build/app`) against `./executable` \
 across CLI flags, edge cases, exit codes, stdout/stderr, and file formats.
-5. Before finishing, verify the clean build succeeds from `{workdir}` and all tests pass cleanly.
+5. REQUIRED DELIVERABLE — `{workdir}/compile.sh`: Official `programbench eval` extracts your workspace into a \
+fresh cleanroom container, deletes `./executable`, blocks Internet access, runs `chmod +x ./compile.sh && ./compile.sh`, \
+and then tests the freshly produced `{workdir}/executable`. Therefore you MUST create an executable `{workdir}/compile.sh` \
+that compiles your implementation offline from source and places the resulting binary at `./executable` \
+(without overwriting `{workdir}/executable` during development—test `./compile.sh` inside a temporary directory copy \
+such as `/tmp/verify-build` to confirm it compiles cleanly offline and produces a working `./executable`).
 {self_manage_section}\
 """
 
@@ -256,11 +265,13 @@ def build_submission_tar_command(
 ) -> str:
     """
     Package the produced codebase inside `workdir` into an official ProgramBench
-    `submission.tar.gz` archive, excluding ATeam internal runtime metadata.
+    `submission.tar.gz` archive, excluding ATeam internal runtime metadata and
+    the execute-only reference oracle `./executable`.
     """
     return (
         f"tar -czf {shlex.quote(output_tar)} "
         f"--exclude='./.ateam' --exclude='.ateam' "
+        f"--exclude='./executable' --exclude='executable' "
         f"-C {shlex.quote(workdir)} ."
     )
 
@@ -484,16 +495,40 @@ def run_programbench_task(
         if sinkhole_cmd:
             _run_docker(["exec", container_name, "sh", "-c", sinkhole_cmd], check=False)
 
-        # 4. Write prompt file into container
+        # 4. Detect non-root `agent` user (standard in ProgramBench cleanroom images)
+        #    so the agent retains execute-only isolation on `/workspace/executable`.
+        has_agent_user = (
+            _run_docker(["exec", container_name, "id", "-u", "agent"], check=False).returncode
+            == 0
+        )
+        if has_agent_user:
+            _run_docker(
+                [
+                    "exec",
+                    container_name,
+                    "chown",
+                    "-R",
+                    "agent:agent",
+                    CONTAINER_ATEAM_HOME,
+                    CONTAINER_CODEX_HOME,
+                ],
+                check=False,
+            )
+
+        # 5. Write prompt file into container
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tmp_prompt:
             tmp_prompt.write(prompt_text)
             tmp_prompt_path = Path(tmp_prompt.name)
         try:
             _docker_cp_to_container(container_name, tmp_prompt_path, "/tmp/ateam-pb-prompt.txt")
+            _run_docker(
+                ["exec", container_name, "chmod", "644", "/tmp/ateam-pb-prompt.txt"],
+                check=False,
+            )
         finally:
             tmp_prompt_path.unlink(missing_ok=True)
 
-        # 5. Execute ATeam inside cleanroom container
+        # 6. Execute ATeam inside cleanroom container (as `agent` when present)
         ateam_argv_live = build_programbench_ateam_command(
             prompt_file="/tmp/ateam-pb-prompt.txt",
             cwd=workdir,
@@ -529,9 +564,13 @@ def run_programbench_task(
         live_bounded = wrap_command_with_hard_timeout(live_cmd, effective_timeout + 30)
         shell_script = "; ".join(env_setup) + f"; {live_bounded} > /tmp/ateam-pb-summary.json"
         host_timeout = effective_timeout + 120
+        exec_args = ["exec"]
+        if has_agent_user:
+            exec_args.extend(["-u", "agent"])
+        exec_args.extend([container_name, "bash", "-lc", shell_script])
         try:
             exec_proc = _run_docker(
-                ["exec", container_name, "bash", "-lc", shell_script],
+                exec_args,
                 check=False,
                 timeout=host_timeout,
             )
@@ -706,7 +745,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         else None,
     )
     if args.eval and not args.dry_run:
-        subprocess.run(eval_cmd, check=False)
+        run_eval_cmd = list(eval_cmd)
+        if run_eval_cmd and run_eval_cmd[0] == "uvx" and shutil.which("uvx") is None:
+            uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+            run_eval_cmd = [uv_bin, "tool", "run", *run_eval_cmd[1:]]
+        subprocess.run(run_eval_cmd, check=False)
 
     print(
         json.dumps(

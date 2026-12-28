@@ -67,6 +67,7 @@ class TestProgramBenchAdapter(unittest.TestCase):
         self.assertIn("team_recruit", prompt)
         self.assertIn("team_retire", prompt)
         self.assertIn("offline cleanroom", prompt)
+        self.assertIn("compile.sh", prompt)
 
         prompt_no_sm = build_programbench_prompt("jgm__pandoc.5caad90", self_manage=False)
         self.assertNotIn("team_recruit", prompt_no_sm)
@@ -74,6 +75,7 @@ class TestProgramBenchAdapter(unittest.TestCase):
     def test_submission_tar_excludes_ateam_dir_and_eval_cmd(self) -> None:
         tar_cmd = build_submission_tar_command("/workspace", "/tmp/submission.tar.gz")
         self.assertIn("--exclude='./.ateam'", tar_cmd)
+        self.assertIn("--exclude='./executable'", tar_cmd)
         self.assertIn("/tmp/submission.tar.gz", tar_cmd)
 
         eval_uvx = build_programbench_eval_command(Path("/tmp/pb-run"))
