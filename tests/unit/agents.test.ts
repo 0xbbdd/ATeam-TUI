@@ -129,5 +129,9 @@ describe("HarnessTaskExecutor", () => {
     expect(capturedPrompt).toContain("WITHOUT extra flags");
     expect(capturedPrompt).toContain("git diff --name-only");
     expect(capturedPrompt).toContain("end-to-end client request");
+    expect(capturedPrompt).toContain("nohup");
+    expect(capturedPrompt).toContain("SEPARATE subsequent shell command");
+    expect(capturedPrompt).toContain("tar -tzf");
+    expect(capturedPrompt).toContain("test -s");
   });
 });

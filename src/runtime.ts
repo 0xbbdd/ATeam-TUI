@@ -4,6 +4,7 @@ import { AcpV2Harness } from "./acp/v2-harness.js";
 import type { AcpPermissionHandler } from "./acp/permission.js";
 import type { HarnessDescriptor } from "./adapters/types.js";
 import { getBuiltinHarness, mergeHarnesses } from "./adapters/registry.js";
+import { ateamHome } from "./config/index.js";
 import type { TeamConfig } from "./config/schema.js";
 import type {
   EventSink,
@@ -31,6 +32,10 @@ import {
   type HarnessPoolStats
 } from "./orchestrator/harness-pool.js";
 import { Orchestrator } from "./orchestrator/orchestrator.js";
+import {
+  RoleRegistry,
+  wrapPermissionHandlerWithRolePolicy
+} from "./orchestrator/roles.js";
 import type {
   ReviewPolicy,
   RunContext,
@@ -60,6 +65,8 @@ export interface RuntimeOptions {
   databasePath?: string;
   workspaceRoot?: string;
   pluginRegistry?: PluginRegistry;
+  /** Optional shared RoleRegistry (preserves ephemeral roles across runs/TUI). */
+  roleRegistry?: RoleRegistry;
   onHarnessStderr?: (harnessId: string, chunk: string) => void;
   /** Override every task's workspace mode (e.g. "shared" for headless benchmark runs). */
   forceWorkspaceMode?: WorkspaceMode;
@@ -79,6 +86,7 @@ export interface RuntimeOptions {
 
 export interface ATeamRuntime {
   orchestrator: Orchestrator;
+  roles: RoleRegistry;
   store: SqliteRunStore;
   sessions: SessionManager;
   memories: MemoryManager;
@@ -118,16 +126,17 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     return descriptor;
   };
 
+  const effectivePermissionHandler = wrapPermissionHandlerWithRolePolicy(
+    options.permissionHandler
+  );
   const baseProvider: HarnessProvider = {
     create(descriptor, harnessCwd) {
       const harnessOptions: ConstructorParameters<typeof AcpHarness>[1] = {
         cwd: harnessCwd,
         descriptor,
-        requestTimeoutMs: options.config.orchestration.taskTimeoutSeconds * 1_000
+        requestTimeoutMs: options.config.orchestration.taskTimeoutSeconds * 1_000,
+        onPermission: effectivePermissionHandler
       };
-      if (options.permissionHandler !== undefined) {
-        harnessOptions.onPermission = options.permissionHandler;
-      }
       if (options.onHarnessStderr !== undefined) {
         const sink = options.onHarnessStderr;
         harnessOptions.onStderr = (chunk) => sink(descriptor.id, chunk);
@@ -169,10 +178,32 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   validateBinding(bindings.defaultWorker, "worker", resolveHarness);
   if (bindings.reviewer) validateBinding(bindings.reviewer, "reviewer", resolveHarness);
 
+  const pluginRoles =
+    options.pluginRegistry?.list("role").map((item) => item.template) ?? [];
+  const roles =
+    options.roleRegistry ??
+    new RoleRegistry({
+      cwd,
+      userHomeDir: ateamHome(),
+      mcpServers: options.config.mcpServers,
+      configRoles: options.config.roles,
+      pluginRoles
+    });
+  if (options.roleRegistry) {
+    for (const [name, server] of Object.entries(options.config.mcpServers)) {
+      roles.registerMcpServer(name, server);
+    }
+    for (const pluginRole of pluginRoles) {
+      roles.registerPluginRole(pluginRole);
+    }
+    roles.reloadFromDisk();
+  }
+
   const agentOptions: AgentRuntimeOptions = {
     provider,
     bindings,
-    resolveHarness
+    resolveHarness,
+    roles
   };
 
   const reviewer =
@@ -228,6 +259,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     events: options.events,
     store,
     sessions,
+    roles,
     ...(options.disableMemory ? {} : { memories }),
     maxConcurrency: options.config.orchestration.maxConcurrency,
     maxRetries: options.config.orchestration.maxRetries,
@@ -252,6 +284,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
 
   return {
     orchestrator,
+    roles,
     store,
     sessions,
     memories,
@@ -717,7 +750,10 @@ function validateBinding(
   resolveHarness: (id: string) => HarnessDescriptor
 ): void {
   const harness = resolveHarness(binding.harness);
-  if (!harness.roles.includes(role)) {
+  const supported =
+    harness.roles.includes(role) ||
+    (role !== "planner" && harness.roles.includes("worker"));
+  if (!supported) {
     throw new Error(
       `Harness "${harness.id}" does not declare support for role "${role}"`
     );

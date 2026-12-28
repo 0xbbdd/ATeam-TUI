@@ -31,6 +31,7 @@ import {
   parseWorkerPeerDirectives
 } from "./message-bus.js";
 import { TeamP2pMcpServer } from "./p2p-mcp.js";
+import type { RoleRegistry } from "./roles.js";
 
 export interface OrchestratorRunOptions {
   runId?: string;
@@ -90,6 +91,7 @@ export class Orchestrator {
   readonly #fastPath: boolean;
   readonly #now: () => Date;
   readonly #providedMessageBus: WorkerMessageBus | undefined;
+  readonly #roles: RoleRegistry | undefined;
   readonly #enableP2pMcp: boolean | undefined;
 
   constructor(options: OrchestratorOptions) {
@@ -117,6 +119,7 @@ export class Orchestrator {
     this.#fastPath = options.fastPath ?? false;
     this.#now = options.now ?? (() => new Date());
     this.#providedMessageBus = options.messageBus;
+    this.#roles = options.roles;
     this.#enableP2pMcp = options.enableP2pMcp;
   }
 
@@ -388,6 +391,7 @@ export class Orchestrator {
         runStatus = "completed";
         summary = plan.directReply!.trim();
       } else {
+        this.#registerSynthesizedRoles(plan);
         validateTaskGraph(plan.tasks);
 
         await this.#store?.savePlan(runId, plan);
@@ -422,6 +426,7 @@ export class Orchestrator {
             runStatus = "completed";
             summary = plan.directReply!.trim();
           } else {
+            this.#registerSynthesizedRoles(plan);
             validateTaskGraph(plan.tasks);
             await this.#store?.savePlan(runId, plan);
             await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
@@ -865,6 +870,19 @@ export class Orchestrator {
       this.#planner.finalize(context.goal, plan, results, context),
       context.signal
     );
+  }
+
+  #registerSynthesizedRoles(plan: TeamPlan): void {
+    if (!this.#roles || !plan.customRoles || plan.customRoles.length === 0) {
+      return;
+    }
+    for (const spec of plan.customRoles) {
+      try {
+        this.#roles.registerEphemeral(spec);
+      } catch {
+        // Ignore invalid synthesized role overrides (e.g. attempting to overwrite planner).
+      }
+    }
   }
 
   #registerPeers(plan: TeamPlan, messageBus: WorkerMessageBus): void {

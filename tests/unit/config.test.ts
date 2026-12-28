@@ -99,10 +99,26 @@ describe("config", () => {
     expect(() =>
       parseConfig({
         workers: {
-          "not-a-role": { harness: "codex" }
+          "Not A Valid Role!": { harness: "codex" }
         }
       })
     ).toThrow(ConfigError);
+
+    expect(() =>
+      parseConfig({
+        workers: {
+          planner: { harness: "codex" }
+        }
+      })
+    ).toThrow(ConfigError);
+
+    expect(
+      parseConfig({
+        workers: {
+          "security-auditor": { harness: "codex" }
+        }
+      }).workers["security-auditor"]
+    ).toEqual({ harness: "codex" });
 
     expect(() =>
       parseConfig({

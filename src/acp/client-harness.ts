@@ -11,7 +11,7 @@ import type {
   HarnessDescriptor,
   HarnessFactory,
   HarnessLaunchOptions,
-  HarnessMcpHttpServer,
+  HarnessMcpServer,
   HarnessPromptOptions,
   HarnessPromptResult,
   HarnessUsage
@@ -450,7 +450,7 @@ export class AcpHarness implements Harness {
 
   async #newSession(
     cwd: string,
-    mcpServers?: readonly HarnessMcpHttpServer[]
+    mcpServers?: readonly HarnessMcpServer[]
   ): Promise<string> {
     const response = await this.#withTimeout<acp.NewSessionResponse>(
       (signal) =>

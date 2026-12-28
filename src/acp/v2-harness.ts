@@ -12,7 +12,7 @@ import type {
   HarnessDescriptor,
   HarnessFactory,
   HarnessLaunchOptions,
-  HarnessMcpHttpServer,
+  HarnessMcpServer,
   HarnessPromptOptions,
   HarnessPromptResult,
   HarnessUsage
@@ -463,15 +463,34 @@ export class AcpV2Harness implements Harness {
 
   async #newSession(
     cwd: string,
-    mcpServers?: readonly HarnessMcpHttpServer[]
+    mcpServers?: readonly HarnessMcpServer[]
   ): Promise<string> {
+    const v2McpServers: acp.McpServer[] = mcpServers
+      ? mcpServers.map((server): acp.McpServer => {
+          if ("type" in server) {
+            return {
+              type: "http",
+              name: server.name,
+              url: server.url,
+              headers: server.headers
+            };
+          }
+          return {
+            type: "stdio",
+            name: server.name,
+            command: server.command,
+            args: server.args,
+            env: server.env
+          };
+        })
+      : [];
     const response = await this.#requestWithTimeout(
       (signal) =>
         this.#requireContext().request(
           acp.methods.agent.session.new,
           {
             cwd: resolvePath(cwd),
-            mcpServers: mcpServers ? [...mcpServers] : []
+            mcpServers: v2McpServers
           },
           { cancellationSignal: signal, stopWaitingOnCancel: true }
         ),

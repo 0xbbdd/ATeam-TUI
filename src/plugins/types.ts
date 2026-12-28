@@ -1,4 +1,5 @@
 import type { HarnessDescriptor } from "../adapters/types.js";
+import type { RoleTemplateInput } from "../orchestrator/roles.js";
 import type { TuiThemePalette } from "../tui/theme.js";
 
 /** Version of the in-process plugin contract implemented by this repository. */
@@ -47,7 +48,8 @@ export type PluginContributionKind =
   | "theme"
   | "renderer"
   | "skill"
-  | "webview";
+  | "webview"
+  | "role";
 
 /** A UI panel placement in the ATeam workbench. */
 export type PanelLocation = "left" | "right" | "bottom";
@@ -179,6 +181,11 @@ export interface WebViewContribution extends ContributionBase<"webview"> {
   }): MaybePromise<{ readonly status: number; readonly body: unknown }>;
 }
 
+/** A reusable Agent role template contributed by a plugin. */
+export interface RoleContribution extends ContributionBase<"role"> {
+  readonly template: RoleTemplateInput;
+}
+
 /** Typed lookup map used by registration and query overloads. */
 export interface PluginContributionMap {
   readonly panel: PanelContribution;
@@ -190,6 +197,7 @@ export interface PluginContributionMap {
   readonly renderer: RendererContribution;
   readonly skill: SkillContribution;
   readonly webview: WebViewContribution;
+  readonly role: RoleContribution;
 }
 
 /** Union of every contribution accepted by the P0 registry. */

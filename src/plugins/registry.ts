@@ -100,7 +100,8 @@ const KINDS: readonly PluginContributionKind[] = [
   "theme",
   "renderer",
   "skill",
-  "webview"
+  "webview",
+  "role"
 ];
 
 function assertManifest(manifest: PluginManifest): PluginManifest {

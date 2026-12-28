@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const roleSchema = z.enum([
+export const BUILTIN_ROLES = [
   "planner",
   "worker",
   "coder",
@@ -9,7 +9,20 @@ export const roleSchema = z.enum([
   "writer",
   "reviewer",
   "integrator"
-]);
+] as const;
+
+export const builtinRoleSchema = z.enum(BUILTIN_ROLES);
+export type BuiltinAgentRole = z.infer<typeof builtinRoleSchema>;
+
+export const ROLE_ID_PATTERN = /^[a-z][a-z0-9_-]{0,47}$/;
+
+export const roleSchema = z
+  .string()
+  .trim()
+  .regex(
+    ROLE_ID_PATTERN,
+    "role must be lowercase alphanumeric/hyphen/underscore starting with a letter"
+  );
 
 export type AgentRole = z.infer<typeof roleSchema>;
 
@@ -19,9 +32,29 @@ export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
 export const taskPrioritySchema = z.enum(["high", "medium", "low"]);
 export type TaskPriority = z.infer<typeof taskPrioritySchema>;
 
+export const customRoleSpecSchema = z.object({
+  id: roleSchema.refine((id) => id !== "planner", {
+    message: 'custom role id cannot be "planner"'
+  }),
+  name: z.string().trim().min(1).max(120).optional(),
+  extends: roleSchema.default("worker"),
+  description: z.string().trim().min(1).max(400).optional(),
+  whenToUse: z.string().trim().min(1).max(400).optional(),
+  persona: z.string().trim().min(1),
+  constraints: z.array(z.string().trim().min(1)).default([]),
+  checklist: z.array(z.string().trim().min(1)).default([]),
+  workspace: workspaceModeSchema.optional(),
+  allowedTools: z.array(z.string().trim().min(1)).optional(),
+  deniedTools: z.array(z.string().trim().min(1)).optional(),
+  mcpServers: z.array(z.string().trim().min(1)).optional()
+});
+export type CustomRoleSpec = z.infer<typeof customRoleSpecSchema>;
+
 export const taskSpecSchema = z.object({
   id: z.string().min(1).max(120),
-  role: roleSchema.exclude(["planner"]),
+  role: roleSchema.refine((id) => id !== "planner", {
+    message: 'task role cannot be "planner"'
+  }),
   title: z.string().min(1).max(240),
   instruction: z.string().min(1),
   dependsOn: z.array(z.string().min(1)).default([]),
@@ -43,6 +76,7 @@ export const teamPlanSchema = z
     mode: planModeSchema.optional(),
     intent: z.string().min(1),
     directReply: z.string().min(1).optional(),
+    customRoles: z.array(customRoleSpecSchema).optional(),
     tasks: z.array(taskSpecSchema).default([]),
     finalization: z
       .object({

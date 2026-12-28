@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  namedMcpServerConfigSchema,
+  roleIdSchema,
+  roleTemplateInputSchema
+} from "../orchestrator/roles.js";
 
 export const harnessSchema = z.string().trim().min(1, "harness must not be empty");
 
@@ -20,17 +25,12 @@ export const plannerConfigSchema = agentBindingSchema;
 export const reviewerConfigSchema = agentBindingSchema;
 export const defaultWorkerConfigSchema = agentBindingSchema;
 
-export const workerRoleSchema = z.enum([
-  "worker",
-  "coder",
-  "researcher",
-  "tester",
-  "writer",
-  "integrator"
-]);
+export const workerRoleSchema = roleIdSchema.refine((id) => id !== "planner", {
+  message: 'worker role cannot be "planner"'
+});
 
 export const workersConfigSchema = z
-  .partialRecord(workerRoleSchema, agentBindingSchema)
+  .record(workerRoleSchema, agentBindingSchema)
   .refine((workers) => Object.keys(workers).length > 0, {
     message: "at least one worker role must be configured"
   });
@@ -82,16 +82,7 @@ export const permissionsConfigSchema = z
   .strict();
 
 
-export const harnessRoleSchema = z.enum([
-  "planner",
-  "worker",
-  "coder",
-  "researcher",
-  "tester",
-  "writer",
-  "reviewer",
-  "integrator"
-]);
+export const harnessRoleSchema = roleIdSchema;
 
 export const harnessDescriptorSchema = z
   .object({
@@ -146,6 +137,8 @@ export const teamConfigSchema = z
   .object({
     version: z.literal(1).default(1),
     harnesses: z.array(harnessDescriptorSchema).default([]),
+    mcpServers: z.record(z.string().trim().min(1), namedMcpServerConfigSchema).default({}),
+    roles: z.array(roleTemplateInputSchema).default([]),
     planner: plannerConfigSchema.default(defaultPlanner),
     workers: workersConfigSchema.default(defaultWorkers),
     reviewer: reviewerConfigSchema.default(defaultReviewer),

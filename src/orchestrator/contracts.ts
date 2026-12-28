@@ -13,6 +13,7 @@ import type { ContextSummarizerInput } from "../session/compaction.js";
 import type { SessionManager } from "../session/manager.js";
 import type { StoredMemory, StoredSessionMessage } from "../storage/store.js";
 import type { RecordUsageInput, RunBudgetTracker } from "./budget.js";
+import type { RoleRegistry } from "./roles.js";
 
 export interface RunContext {
   runId: string;
@@ -107,6 +108,7 @@ export interface OrchestratorOptions {
   reviewPolicy?: ReviewPolicy;
   fastPath?: boolean;
   messageBus?: WorkerMessageBus;
+  roles?: RoleRegistry;
   enableP2pMcp?: boolean;
   now?: () => Date;
 }

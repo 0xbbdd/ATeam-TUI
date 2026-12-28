@@ -42,13 +42,32 @@ export interface HarnessMcpHttpServer {
   headers: Array<{ name: string; value: string }>;
 }
 
+export interface HarnessMcpSseServer {
+  type: "sse";
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+export interface HarnessMcpStdioServer {
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+}
+
+export type HarnessMcpServer =
+  | HarnessMcpHttpServer
+  | HarnessMcpSseServer
+  | HarnessMcpStdioServer;
+
 export interface HarnessPromptOptions {
   cwd: string;
   prompt: string;
   model?: string;
   modelConfigId?: string;
   sessionId?: string;
-  mcpServers?: readonly HarnessMcpHttpServer[];
+  mcpServers?: readonly HarnessMcpServer[];
   signal?: AbortSignal;
   onText?: (text: string) => void;
   onUpdate?: (update: unknown) => void;

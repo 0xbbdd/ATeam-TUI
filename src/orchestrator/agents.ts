@@ -1,6 +1,7 @@
 import type {
   Harness,
   HarnessDescriptor,
+  HarnessMcpServer,
   HarnessPromptOptions,
   HarnessPromptResult
 } from "../adapters/types.js";
@@ -34,6 +35,11 @@ import type {
   RunContext,
   TaskExecutor
 } from "./contracts.js";
+import {
+  RoleRegistry,
+  runWithRoleToolPolicy,
+  type RoleTemplate
+} from "./roles.js";
 
 export interface HarnessProvider {
   create(descriptor: HarnessDescriptor, cwd: string): Harness;
@@ -61,6 +67,7 @@ export interface AgentRuntimeOptions {
   provider: HarnessProvider;
   bindings: TeamBindings;
   resolveHarness: ResolveHarness;
+  roles?: RoleRegistry;
 }
 
 export interface GoalRoutingHint {
@@ -190,12 +197,14 @@ export class HarnessPlanner implements Planner {
     const sessionSection = formatSessionContextForPrompt(context);
     const memorySection = formatMemoriesForPrompt(context.memories);
     const routing = classifyGoalRouting(goal);
+    const roleCatalog = this.#options.roles?.formatCatalogForPlanner();
     // Prefix-cache-friendly layout (MiniMax Code WindowFreeze principle):
     // 1. Completely immutable static system rules + JSON schemas first (byte-identical across turns)
-    // 2. Frozen constraint ledger, session summary, and memories
+    // 2. Role catalog, frozen constraint ledger, session summary, and memories
     // 3. Volatile per-turn routing hint and user goal at the very tail
     const prompt = [
       PLANNER_STATIC_PREFIX,
+      ...(roleCatalog ? ["", roleCatalog] : []),
       ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
       ...(sessionSection ? ["", sessionSection] : []),
       ...(memorySection ? ["", memorySection] : []),
@@ -240,10 +249,12 @@ export class HarnessPlanner implements Planner {
   ): Promise<TeamPlan> {
     const binding = this.#options.bindings.planner;
     const memorySection = formatMemoriesForPrompt(context.memories);
+    const roleCatalog = this.#options.roles?.formatCatalogForPlanner();
     const prompt = [
-      "You are the ATeam planner. The previous plan did not complete successfully.",
-      "Inspect the results, then produce a revised task graph that addresses the failures.",
+      "You are the ATeam planner (Global Orchestrator). The previous plan did not complete successfully.",
+      "Inspect the results, then produce a revised task graph (and optional customRoles) that addresses the failures.",
       "Do not modify files. Return exactly one JSON object inside a ```json fenced block.",
+      ...(roleCatalog ? ["", roleCatalog] : []),
       ...(memorySection ? ["", memorySection] : []),
       "",
       `Goal: ${goal}`,
@@ -392,7 +403,8 @@ export class HarnessPlanner implements Planner {
 export function buildTaskPrompt(
   task: TaskSpec,
   context: RunContext,
-  taskMemories: RunContext["memories"] = context.memories
+  taskMemories: RunContext["memories"] = context.memories,
+  roleTemplate?: RoleTemplate
 ): string {
   const dependencySection = formatDependencyResultsForPrompt(
     context.dependencyResults
@@ -405,22 +417,64 @@ export function buildTaskPrompt(
     ? context.messageBus.formatInboxContext(task.id)
     : "";
 
+  const personaLines = roleTemplate?.persona
+    ? [
+        `You are an ATeam ${task.role}. Work only on the assigned task.`,
+        `Role template "${roleTemplate.id}" (${roleTemplate.name}): ${roleTemplate.persona}`
+      ]
+    : [`You are an ATeam ${task.role}. Work only on the assigned task.`];
+
+  const roleConstraintLines =
+    roleTemplate && roleTemplate.constraints.length > 0
+      ? [
+          "Role constraints:",
+          ...roleTemplate.constraints.map((item) => `- ${item}`)
+        ]
+      : [];
+
+  const toolPolicyLines: string[] = [];
+  if (roleTemplate?.allowedTools && roleTemplate.allowedTools.length > 0) {
+    toolPolicyLines.push(
+      `Allowed tools ONLY: ${roleTemplate.allowedTools.join(", ")}. Do not invoke tools outside this allowlist.`
+    );
+  }
+  if (roleTemplate?.deniedTools && roleTemplate.deniedTools.length > 0) {
+    toolPolicyLines.push(
+      `Denied tools (strictly forbidden): ${roleTemplate.deniedTools.join(", ")}.`
+    );
+  }
+
+  const checklistItems =
+    roleTemplate && roleTemplate.checklist.length > 0
+      ? roleTemplate.checklist
+      : [
+          "Verify EVERY explicitly requested deliverable file path exists and is non-empty (`test -s <file>`), with required executable permissions (e.g. `chmod +x` for scripts/CLIs). When creating archives, inspect the archive listing (`tar -tzf` / `unzip -l`) to confirm every required file is present at the expected path.",
+          "Check strict literal constraints from the prompt: exact compile/run commands WITHOUT extra flags (e.g. run `gcc <file>` directly if required), exact literal output lines/field names/schema values (e.g. names vs IDs), exact numeric/size/count limits, exact log/output regex formats (avoid extra quotes or whitespace), and edge-case types (large integers, parsing).",
+          "Inspect `git status` / `git diff --name-only` (in git repos) to confirm NO unrelated or out-of-scope files were modified.",
+          "For background servers, daemons, or git hooks, launch them fully detached (`nohup <cmd> >/tmp/<svc>.log 2>&1 </dev/null &`) and verify in a SEPARATE subsequent shell command that the process is still alive (`pgrep`/`ps`) AND passes a real end-to-end client request (e.g. `curl` / `ssh` / `git push`) after your final edit.",
+          "Re-run concrete verification or test commands after your final edit and record them in `tests`."
+        ];
+
   return [
-    `You are an ATeam ${task.role}. Work only on the assigned task.`,
+    ...personaLines,
     "Do not ask the user questions. If blocked, return status blocked with a concrete blocker.",
-    ...(task.workspace === "readonly" || task.role === "researcher"
+    ...(task.workspace === "readonly" ||
+    task.role === "researcher" ||
+    roleTemplate?.defaultWorkspace === "readonly"
       ? [
           "This is a read-only research task: prefer static source inspection over running slow/unbounded test suites; if you run any verification command, always wrap it in a short timeout (<= 30s)."
         ]
       : []),
     "Use the provided acceptance criteria as your definition of done.",
     "Return exactly one JSON object inside a ```json fenced block.",
-    ...(context.p2pMcp
+    ...roleConstraintLines,
+    ...toolPolicyLines,
+    ...(context.p2pMcp && (roleTemplate?.canMessagePeers ?? true)
       ? [
           `Real-time peer MCP tools (team_list_peers, team_send_message, team_read_inbox) are available at ${context.p2pMcp.url} (fallback: PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>).`
         ]
       : []),
-    ...(context.messageBus
+    ...(context.messageBus && (roleTemplate?.canMessagePeers ?? true)
       ? [
           "You can message teammates by emitting PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>."
         ]
@@ -437,11 +491,7 @@ export function buildTaskPrompt(
     `Acceptance criteria:\n${task.acceptance.map((item) => `- ${item}`).join("\n")}`,
     "",
     "Pre-completion self-check (perform in-session before returning status=\"done\"):",
-    "- Verify exact output file paths, filenames, and executable permissions (e.g. chmod +x for scripts/CLIs).",
-    "- Check strict literal constraints from the prompt: exact compile/run commands WITHOUT extra flags (e.g. run `gcc <file>` directly if required), exact numeric limits/counts, exact log/output regex formats (avoid extra quotes or whitespace), and edge-case types (large integers, parsing).",
-    "- Inspect `git status` / `git diff --name-only` (in git repos) to confirm NO unrelated or out-of-scope files were modified.",
-    "- For background servers, daemons, or git hooks, verify the live process stays running AND passes a real end-to-end client request (e.g. curl / ssh / git push) after your final edit.",
-    "- Re-run concrete verification or test commands after your final edit and record them in `tests`.",
+    ...checklistItems.map((item) => `- ${item}`),
     "",
     "Required JSON shape:",
     JSON.stringify(
@@ -472,11 +522,31 @@ export class HarnessTaskExecutor implements TaskExecutor {
     context: RunContext,
     onProgress?: (text: string) => void
   ): Promise<TaskResult> {
-    const binding =
+    const roleTemplate = this.#options.roles?.resolve(task.role);
+    const parentBinding =
+      roleTemplate?.extends && roleTemplate.extends !== "planner"
+        ? this.#options.bindings.workers[roleTemplate.extends]
+        : undefined;
+    const baseBinding =
       task.agent !== undefined
         ? { harness: task.agent }
         : (this.#options.bindings.workers[task.role] ??
+          parentBinding ??
           this.#options.bindings.defaultWorker);
+    const binding: RoleBinding = {
+      harness:
+        task.agent ?? roleTemplate?.binding?.harness ?? baseBinding.harness,
+      ...(roleTemplate?.binding?.model ?? baseBinding.model
+        ? { model: roleTemplate?.binding?.model ?? baseBinding.model }
+        : {}),
+      ...(roleTemplate?.binding?.modelConfigId ?? baseBinding.modelConfigId
+        ? {
+            modelConfigId:
+              roleTemplate?.binding?.modelConfigId ?? baseBinding.modelConfigId
+          }
+        : {}),
+      ...(baseBinding.prompt ? { prompt: baseBinding.prompt } : {})
+    };
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, context.cwd);
     await harness.initialize();
@@ -486,7 +556,31 @@ export class HarnessTaskExecutor implements TaskExecutor {
           .recallMemories(`${task.title}\n${task.instruction}`, task.role)
           .catch(() => context.memories ?? [])
       : context.memories;
-    const prompt = buildTaskPrompt(task, context, taskMemories);
+    const prompt = buildTaskPrompt(task, context, taskMemories, roleTemplate);
+
+    const roleMcpServers = this.#options.roles?.resolveMcpServers(task.role) ?? [];
+    const combinedMcpServers: HarnessMcpServer[] = [...roleMcpServers];
+    if (
+      context.p2pMcp &&
+      (roleTemplate?.canMessagePeers ?? true) &&
+      !combinedMcpServers.some((server) => server.name === "ateam-p2p")
+    ) {
+      combinedMcpServers.push({
+        type: "http",
+        name: "ateam-p2p",
+        url: context.p2pMcp.url,
+        headers: [
+          {
+            name: "Authorization",
+            value: `Bearer ${context.p2pMcp.token}`
+          },
+          {
+            name: "X-ATeam-Task-Id",
+            value: task.id
+          }
+        ]
+      });
+    }
 
     try {
       const effectivePrompt = binding.prompt
@@ -496,26 +590,8 @@ export class HarnessTaskExecutor implements TaskExecutor {
         cwd: context.cwd,
         prompt: effectivePrompt,
         signal: context.signal,
-        ...(context.p2pMcp
-          ? {
-              mcpServers: [
-                {
-                  type: "http" as const,
-                  name: "ateam-p2p",
-                  url: context.p2pMcp.url,
-                  headers: [
-                    {
-                      name: "Authorization",
-                      value: `Bearer ${context.p2pMcp.token}`
-                    },
-                    {
-                      name: "X-ATeam-Task-Id",
-                      value: task.id
-                    }
-                  ]
-                }
-              ]
-            }
+        ...(combinedMcpServers.length > 0
+          ? { mcpServers: combinedMcpServers }
           : {}),
         onUpdate: (update) => {
           forwardToolCallUpdate(update, context.emit, context.runId, task.id);
@@ -525,7 +601,11 @@ export class HarnessTaskExecutor implements TaskExecutor {
       if (onProgress) {
         options.onText = onProgress;
       }
-      const output = await harness.prompt(options);
+      const output = roleTemplate
+        ? await runWithRoleToolPolicy(roleTemplate, () =>
+            harness.prompt(options)
+          )
+        : await harness.prompt(options);
       recordPromptUsage(context, binding, effectivePrompt, output, `worker:${task.role}`);
       return parseTaskResult(task.id, output.text, output.stopReason);
     } finally {
@@ -832,7 +912,7 @@ export function formatBoundedTaskReports(
 }
 
 const PLANNER_STATIC_PREFIX = [
-  "You are the ATeam planner. You are the only agent that talks to the user.",
+  "You are the ATeam planner (Global Orchestrator). You are the only agent that talks to the user.",
   "Do not modify files yourself.",
   "First decide whether this request should be answered directly by you or delegated to worker tasks:",
   '- Use mode "reply" (with "directReply" and "tasks": []) for greetings, identity/capability questions (e.g. "who are you" / "你是谁"), general knowledge/conceptual Q&A, explanations, advice, or simple conversational turns that do NOT require inspecting/modifying workspace files or running commands.',
@@ -840,7 +920,8 @@ const PLANNER_STATIC_PREFIX = [
   "- For a localized bug fix, issue resolution, or single-module change, emit ONE `coder` task that investigates, implements the fix, and runs targeted verification end-to-end. Do NOT split a single fix into a serial `researcher -> coder -> tester` chain; reserve multi-task DAGs for genuinely independent parallel work or distinct subsystems.",
   "Return exactly one JSON object inside a ```json fenced block.",
   "When delegating, every task must have a unique id, a non-planner role, dependencies, workspace mode and acceptance criteria.",
-  "Allowed roles: worker, coder, researcher, tester, writer, integrator.",
+  "Default roles: worker, coder, researcher, tester, writer, integrator (plus any custom roles listed in Available Agent Roles).",
+  "Dynamic Role Synthesis: reuse an existing role whenever sufficient. When a task benefits from specialized domain expertise, strict tool allowlists/denylists, or specific configured MCP servers, you MAY define one or more entries in `customRoles` (extending `worker`, `researcher`, or `reviewer`) and assign those new role ids in `tasks`.",
   "Use readonly workspace for investigation, isolated for parallel writes, shared only for a single serialized writer.",
   "",
   "Required JSON shape (choose ONE of the two modes):",
@@ -857,12 +938,23 @@ const PLANNER_STATIC_PREFIX = [
     2
   ),
   "",
-  "2) Delegate mode (spawn workers):",
+  "2) Delegate mode (spawn workers; `customRoles` is optional):",
   JSON.stringify(
     {
       version: 1,
       mode: "delegate",
       intent: "short intent",
+      customRoles: [
+        {
+          id: "security-auditor",
+          extends: "researcher",
+          persona: "Specialized role persona when default roles are insufficient",
+          constraints: ["optional extra constraint"],
+          checklist: ["optional domain verification step"],
+          allowedTools: ["read", "search"],
+          mcpServers: ["optional-configured-mcp-name"]
+        }
+      ],
       tasks: [
         {
           id: "t1",
