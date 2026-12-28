@@ -331,6 +331,12 @@ export class TaskScheduler {
         taskStatuses
       };
     } finally {
+      if (running.size > 0) {
+        controller.abort(new Error("Task scheduler exited with running tasks"));
+        for (const pending of running.values()) {
+          void pending.catch(() => undefined);
+        }
+      }
       this.#activeControllers.delete(controller);
       for (const unlink of unlinkSignals) unlink();
     }

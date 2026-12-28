@@ -126,11 +126,9 @@ function dedupeFiles(files?: readonly string[]): string[] {
 
 function tokenizeQuery(query?: string): string[] {
   if (!query) return [];
-  return query
-    .toLowerCase()
-    .split(/[^a-z0-9_./-]+/)
-    .map((tok) => tok.trim())
-    .filter((tok) => tok.length >= 2);
+  const matches = query.toLowerCase().match(/[\p{L}\p{N}_./-]+/gu);
+  if (!matches) return [];
+  return matches.filter((tok) => tok.length >= 2 || /[^\x00-\x7f]/.test(tok));
 }
 
 function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
@@ -311,7 +309,14 @@ export class SharedBoard {
       throw new Error("board_post_note requires non-empty authorTaskId, topic, and content.");
     }
 
-    if (this.#countActiveNotes() >= this.#maxActiveNotes) {
+    const id = input.id?.trim() || `note-${++this.#noteSeq}`;
+    const supersedesActive =
+      Boolean(
+        input.supersedesId &&
+          this.#notes.get(input.supersedesId)?.status === "active"
+      ) || this.#notes.get(id)?.status === "active";
+
+    if (!supersedesActive && this.#countActiveNotes() >= this.#maxActiveNotes) {
       throw new Error(`Maximum active notes limit (${this.#maxActiveNotes}) reached.`);
     }
 
@@ -327,7 +332,6 @@ export class SharedBoard {
       }
     }
 
-    const id = input.id?.trim() || `note-${++this.#noteSeq}`;
     const note: BoardNote = {
       id,
       authorTaskId,

@@ -84,7 +84,6 @@ export interface SessionDetail {
 export const DEFAULT_RECENT_WINDOW = 12;
 export const DEFAULT_COMPACTION_THRESHOLD = 24;
 export const DEFAULT_CONTEXT_BUDGET_TOKENS = 12_000;
-export const DEFAULT_COMPACTION_TRIGGER_TOKENS = 9_000;
 export const DEFAULT_MAX_SUMMARY_TOKENS = 1_200;
 
 /**
@@ -409,7 +408,8 @@ export class SessionManager {
 
     const refreshed = this.#store.getSession(sessionId);
     if (!refreshed) return null;
-    return this.#assembleSnapshot(refreshed, allMessages, maxRecent, maxTokens);
+    const latestMessages = this.#store.listSessionMessages(sessionId);
+    return this.#assembleSnapshot(refreshed, latestMessages, maxRecent, maxTokens);
   }
 
   /**
@@ -418,6 +418,24 @@ export class SessionManager {
    * Supports manual `/compact [focus]` with `force: true`.
    */
   async compactSession(
+    sessionId: string,
+    options: SessionCompactionOptions = {}
+  ): Promise<SessionCompactionResult> {
+    const existing = this.#inFlightCompactions.get(sessionId);
+    if (existing) {
+      return existing;
+    }
+    const run = this.#compactSessionImpl(sessionId, options);
+    const wrapped = run.finally(() => {
+      if (this.#inFlightCompactions.get(sessionId) === wrapped) {
+        this.#inFlightCompactions.delete(sessionId);
+      }
+    });
+    this.#inFlightCompactions.set(sessionId, wrapped);
+    return wrapped;
+  }
+
+  async #compactSessionImpl(
     sessionId: string,
     options: SessionCompactionOptions = {}
   ): Promise<SessionCompactionResult> {
@@ -495,14 +513,19 @@ export class SessionManager {
     }
 
     const newWatermark = toCompact.at(-1)?.seq ?? session.compactedUpToSeq;
-    const updatedSession = this.#store.updateSession(sessionId, {
-      summary: nextSummary,
-      compactedUpToSeq: Math.max(session.compactedUpToSeq, newWatermark)
-    });
+    const latestSession = this.#store.getSession(sessionId) ?? session;
+    const updatedSession =
+      latestSession.compactedUpToSeq > newWatermark
+        ? latestSession
+        : this.#store.updateSession(sessionId, {
+            summary: nextSummary,
+            compactedUpToSeq: Math.max(latestSession.compactedUpToSeq, newWatermark)
+          });
 
-    const retainedAfter = this.#uncompactedMessages(updatedSession, allMessages);
+    const latestMessages = this.#store.listSessionMessages(sessionId);
+    const retainedAfter = this.#uncompactedMessages(updatedSession, latestMessages);
     const tokensAfter = this.#rawContextTokens(updatedSession, retainedAfter);
-    const usage = this.#computeUsage(updatedSession, allMessages);
+    const usage = this.#computeUsage(updatedSession, latestMessages);
 
     return {
       sessionId,
@@ -693,10 +716,14 @@ export class SessionManager {
           100,
           Math.round((totalTokens / Math.max(1, maxTokens)) * 100)
         ),
-        needsCompaction:
-          allMessages.filter((m) => m.seq > session.compactedUpToSeq).length >
-            this.#compactionThreshold ||
-          totalTokens > this.#compactionTriggerTokens
+        needsCompaction: (() => {
+          const uncompacted = this.#uncompactedMessages(session, allMessages);
+          const rawTokens = this.#rawContextTokens(session, uncompacted);
+          return (
+            uncompacted.length > this.#compactionThreshold ||
+            rawTokens > this.#compactionTriggerTokens
+          );
+        })()
       }
     };
   }

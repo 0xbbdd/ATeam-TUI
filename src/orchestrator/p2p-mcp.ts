@@ -15,7 +15,7 @@ import type {
   SharedBoard
 } from "./shared-board.js";
 import type { CustomRoleSpec, TaskResult, WorkspaceMode } from "../protocol/team.js";
-import { customRoleSpecSchema } from "../protocol/team.js";
+import { customRoleSpecSchema, roleSchema } from "../protocol/team.js";
 
 export const TEAM_P2P_MCP_PROTOCOL_VERSION = "2025-03-26";
 export const TEAM_P2P_MCP_SERVER_NAME = "ateam-p2p";
@@ -574,26 +574,6 @@ export class TeamP2pMcpServer {
     callerTaskId?: string
   ): Promise<McpToolCallResult> {
     switch (name) {
-      case "team_list_peers":
-        return this.#handleListPeers(args, callerTaskId);
-      case "team_send_message":
-        return this.#handleSendMessage(args, callerTaskId);
-      case "team_read_inbox":
-        return this.#handleReadInbox(args, callerTaskId);
-      case "board_claim":
-        return this.#handleBoardClaim(args, callerTaskId);
-      case "board_update_claim":
-        return this.#handleBoardUpdateClaim(args, callerTaskId);
-      case "board_withdraw_claim":
-        return this.#handleBoardWithdrawClaim(args, callerTaskId);
-      case "board_post_note":
-        return this.#handleBoardPostNote(args, callerTaskId);
-      case "board_delete_note":
-        return this.#handleBoardDeleteNote(args);
-      case "board_query":
-        return this.#handleBoardQuery(args);
-      case "team_list_roles":
-        return this.#handleListRoles();
       case "team_recruit":
         return this.#handleRecruit(args, callerTaskId);
       case "team_await":
@@ -601,7 +581,7 @@ export class TeamP2pMcpServer {
       case "team_retire":
         return this.#handleRetire(args, callerTaskId);
       default:
-        return toolError(`Unknown tool: ${name}`);
+        return this.handleToolCall(name, args, callerTaskId);
     }
   }
 
@@ -835,6 +815,10 @@ export class TeamP2pMcpServer {
       return toolError(
         "team_recruit requires callerTaskId (or X-ATeam-Task-Id), role, title, and instruction."
       );
+    }
+    const parsedRole = roleSchema.safeParse(role);
+    if (!parsedRole.success) {
+      return toolError(`Invalid role id "${role}": ${parsedRole.error.message}`);
     }
     const workspace =
       args.workspace === "readonly" ||
@@ -1313,6 +1297,11 @@ function readRequestBody(
     });
 
     req.on("error", (error) => fail(error));
+    req.on("close", () => {
+      if (!settled && !req.complete) {
+        fail(new Error("Request aborted"));
+      }
+    });
   });
 }
 

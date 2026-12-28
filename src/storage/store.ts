@@ -211,13 +211,11 @@ function parseJson(value: unknown): unknown {
 
 function resolveDatabasePath(input?: string | SqliteRunStoreOptions): string {
   let configured: string | undefined;
-  let busyTimeoutMs: number | undefined;
 
   if (typeof input === "string") {
     configured = input;
   } else if (input !== undefined) {
     configured = input.databasePath ?? input.path ?? input.dbPath;
-    busyTimeoutMs = input.busyTimeoutMs;
   }
 
   const databasePath = configured ?? join(process.cwd(), ".ateam", "state.sqlite");
@@ -389,7 +387,8 @@ export class SqliteRunStore implements RunStore {
         to_task_id TEXT NOT NULL,
         kind TEXT NOT NULL,
         body TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS idx_sessions_updated
@@ -556,6 +555,28 @@ export class SqliteRunStore implements RunStore {
       .run(status, nowIso(), runId, taskId);
     if (result.changes === 0n || result.changes === 0) {
       throw new RunStoreError(`Task not found: ${runId}/${taskId}`);
+    }
+  }
+
+  async saveTask(runId: string, task: TaskSpec): Promise<void> {
+    this.#assertOpen();
+    const timestamp = nowIso();
+    try {
+      this.#db
+        .prepare(
+          `INSERT INTO tasks
+             (run_id, task_id, role, status, spec_json, created_at, updated_at)
+           VALUES (?, ?, ?, 'queued', ?, ?, ?)
+           ON CONFLICT(run_id, task_id) DO UPDATE SET
+             role = excluded.role,
+             spec_json = excluded.spec_json,
+             updated_at = excluded.updated_at`
+        )
+        .run(runId, task.id, task.role, JSON.stringify(task), timestamp, timestamp);
+    } catch (error) {
+      throw new RunStoreError(`Failed to save task ${runId}/${task.id}`, {
+        cause: error
+      });
     }
   }
 
@@ -781,8 +802,11 @@ export class SqliteRunStore implements RunStore {
 
   deleteRun(runId: string): boolean {
     this.#assertOpen();
-    const result = this.#db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
-    return result.changes !== 0n && result.changes !== 0;
+    return this.#transaction(() => {
+      this.#db.prepare("DELETE FROM worker_messages WHERE run_id = ?").run(runId);
+      const result = this.#db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
+      return result.changes !== 0n && result.changes !== 0;
+    });
   }
 
   listRunsBySession(sessionId: string): StoredRun[] {

@@ -116,6 +116,10 @@ export class HarnessPool {
 
     const idleEntry = await this.#popHealthyIdle(key);
     if (idleEntry) {
+      if (this.#disposed) {
+        await this.#closeTracked(idleEntry.harness);
+        throw new Error("HarnessPool has been disposed");
+      }
       this.#hits += 1;
       const activeEntry: ActiveEntry = {
         key,
@@ -437,6 +441,7 @@ class PooledHarnessProxy implements Harness {
   #lease: HarnessLease | undefined;
   #initializing: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
+  #inFlightPrompts = 0;
   #closed = false;
 
   constructor(pool: HarnessPool, descriptor: HarnessDescriptor, cwd: string) {
@@ -483,6 +488,7 @@ class PooledHarnessProxy implements Harness {
       lease.markTainted();
     }
 
+    this.#inFlightPrompts += 1;
     try {
       const result = await lease.harness.prompt(options);
       if (result.stopReason === "cancelled" || options.signal?.aborted) {
@@ -492,6 +498,8 @@ class PooledHarnessProxy implements Harness {
     } catch (error) {
       lease.markTainted();
       throw error;
+    } finally {
+      this.#inFlightPrompts = Math.max(0, this.#inFlightPrompts - 1);
     }
   }
 
@@ -513,6 +521,9 @@ class PooledHarnessProxy implements Harness {
       const lease = this.#lease;
       this.#lease = undefined;
       if (lease) {
+        if (this.#inFlightPrompts > 0) {
+          lease.markTainted();
+        }
         await lease.release();
       }
     })();

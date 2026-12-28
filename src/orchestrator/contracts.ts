@@ -88,6 +88,7 @@ export interface RunStore {
   ): Promise<void>;
   updateRun(runId: string, status: string, summary?: string): Promise<void>;
   savePlan(runId: string, plan: TeamPlan): Promise<void>;
+  saveTask?(runId: string, task: TaskSpec): Promise<void>;
   updateTask(runId: string, taskId: string, status: string): Promise<void>;
   saveResult(runId: string, result: TaskResult): Promise<void>;
   saveReview(runId: string, review: ReviewResult): Promise<void>;

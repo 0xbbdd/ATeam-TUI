@@ -290,6 +290,7 @@ export class WorkspaceManager {
   readonly autoMerge: boolean;
   readonly autoResolveConflicts: boolean;
   readonly #active = new Map<string, ActiveWorkspace>();
+  readonly #pendingAcquires = new Set<string>();
   readonly #resolutions = new Map<string, ActiveConflictResolution>();
   #mergeQueue: Promise<void> = Promise.resolve();
 
@@ -334,33 +335,38 @@ export class WorkspaceManager {
     const { taskId, mode: taskMode } = this.#normalizeTask(task);
     validateTaskId(taskId);
 
-    if (this.#active.has(taskId)) {
+    if (this.#active.has(taskId) || this.#pendingAcquires.has(taskId)) {
       throw new WorkspaceError(`Workspace already acquired for task: ${taskId}`);
     }
 
-    await ensureDirectory(this.cwd);
-    const mode = options.mode ?? taskMode ?? this.defaultMode;
+    this.#pendingAcquires.add(taskId);
+    try {
+      await ensureDirectory(this.cwd);
+      const mode = options.mode ?? taskMode ?? this.defaultMode;
 
-    if (mode === "readonly" || mode === "shared") {
-      const active: ActiveWorkspace = {
-        taskId,
-        path: this.cwd,
-        mode,
-        managed: false,
-        kind: "cwd",
-        merged: false
-      };
+      if (mode === "readonly" || mode === "shared") {
+        const active: ActiveWorkspace = {
+          taskId,
+          path: this.cwd,
+          mode,
+          managed: false,
+          kind: "cwd",
+          merged: false
+        };
+        this.#active.set(taskId, active);
+        return this.#leaseFor(active);
+      }
+
+      if (mode !== "isolated") {
+        throw new WorkspaceError(`Unsupported workspace mode: ${String(mode)}`);
+      }
+
+      const active = await this.#createIsolatedWorkspace(taskId, options.signal);
       this.#active.set(taskId, active);
       return this.#leaseFor(active);
+    } finally {
+      this.#pendingAcquires.delete(taskId);
     }
-
-    if (mode !== "isolated") {
-      throw new WorkspaceError(`Unsupported workspace mode: ${String(mode)}`);
-    }
-
-    const active = await this.#createIsolatedWorkspace(taskId, options.signal);
-    this.#active.set(taskId, active);
-    return this.#leaseFor(active);
   }
 
   async merge(
@@ -573,7 +579,7 @@ export class WorkspaceManager {
         if (released) {
           return;
         }
-        await this.release(active.taskId);
+        await this.release(lease);
         lease.retained = active.managed && !this.cleanupOnRelease;
         released = true;
       }
@@ -673,6 +679,7 @@ export class WorkspaceManager {
         gitRoot
       ).catch(() => "");
       await runGit(["-C", gitRoot, "worktree", "prune"], gitRoot).catch(() => "");
+      await runGit(["-C", gitRoot, "branch", "-D", branch], gitRoot).catch(() => "");
       throw error;
     }
   }

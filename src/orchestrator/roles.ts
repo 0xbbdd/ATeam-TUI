@@ -16,17 +16,15 @@ import type {
 } from "../adapters/types.js";
 import type { AcpPermissionHandler, AcpPermissionRequest } from "../acp/permission.js";
 import type { CustomRoleSpec, WorkspaceMode } from "../protocol/team.js";
-import { workspaceModeSchema } from "../protocol/team.js";
+import {
+  ROLE_ID_PATTERN,
+  roleSchema,
+  workspaceModeSchema
+} from "../protocol/team.js";
 
-export const ROLE_ID_REGEX = /^[a-z][a-z0-9_-]{0,47}$/;
+export const ROLE_ID_REGEX = ROLE_ID_PATTERN;
 
-export const roleIdSchema = z
-  .string()
-  .trim()
-  .regex(
-    ROLE_ID_REGEX,
-    "role id must be lowercase alphanumeric/hyphen/underscore starting with a letter"
-  );
+export const roleIdSchema = roleSchema;
 
 export const roleKindSchema = z.enum([
   "planner",
@@ -154,7 +152,7 @@ export interface RoleToolDecision {
   readonly reason?: string;
 }
 
-const DEFAULT_WORKER_CHECKLIST: readonly string[] = [
+export const DEFAULT_WORKER_CHECKLIST: readonly string[] = [
   "Verify EVERY explicitly requested deliverable file path exists and is non-empty (`test -s <file>`), with required executable permissions (e.g. `chmod +x` for scripts/CLIs). When creating archives, inspect the archive listing (`tar -tzf` / `unzip -l`) to confirm every required file is present at the expected path.",
   "Check strict literal constraints from the prompt: exact compile/run commands WITHOUT extra flags (e.g. run `gcc <file>` directly if required), exact literal output lines/field names/schema values (e.g. names vs IDs), exact numeric/size/count limits, exact log/output regex formats (avoid extra quotes or whitespace), and edge-case types (large integers, parsing).",
   "Inspect `git status` / `git diff --name-only` (in git repos) to confirm NO unrelated or out-of-scope files were modified.",
@@ -430,23 +428,32 @@ function matchesToolPattern(pattern: string, candidates: readonly string[]): boo
   return candidates.some((candidate) => {
     const trimmed = candidate.trim();
     if (!trimmed) return false;
-    return regex.test(trimmed) || trimmed.toLowerCase().includes(normalized.replace(/\*/g, ""));
+    return regex.test(trimmed);
   });
 }
 
 function extractToolCandidates(request: AcpPermissionRequest): string[] {
   const candidates: string[] = [];
   const toolCall = request.toolCall as Record<string, unknown>;
+  const hasStructuredName =
+    (typeof toolCall.kind === "string" && toolCall.kind.trim().length > 0) ||
+    (typeof toolCall.name === "string" && toolCall.name.trim().length > 0);
   if (typeof toolCall.kind === "string" && toolCall.kind.trim()) {
     candidates.push(toolCall.kind.trim());
-  }
-  if (typeof toolCall.title === "string" && toolCall.title.trim()) {
-    candidates.push(toolCall.title.trim());
   }
   if (typeof toolCall.name === "string" && toolCall.name.trim()) {
     candidates.push(toolCall.name.trim());
   }
-  if (typeof toolCall.toolCallId === "string" && toolCall.toolCallId.trim()) {
+  if (typeof toolCall.title === "string" && toolCall.title.trim()) {
+    // Only treat single-token identifier titles (e.g. "read_file", "mcp:github:list")
+    // or fallback titles (when kind/name are absent) as tool candidates so free-form
+    // descriptions like "Write README.md" or "Read src/editor.ts" never false-match.
+    const title = toolCall.title.trim();
+    if (!hasStructuredName || !/\s/.test(title)) {
+      candidates.push(title);
+    }
+  }
+  if (!hasStructuredName && typeof toolCall.toolCallId === "string" && toolCall.toolCallId.trim()) {
     candidates.push(toolCall.toolCallId.trim());
   }
   return candidates;
@@ -467,6 +474,17 @@ export function evaluateRoleToolAccess(
     return {
       allowed: false,
       reason: `Role "${template.id}" has permissionCeiling="deny".`
+    };
+  }
+
+  if (
+    template.permissionCeiling === "safe" &&
+    kind !== "read" &&
+    kind !== "search"
+  ) {
+    return {
+      allowed: false,
+      reason: `Role "${template.id}" has permissionCeiling="safe" and cannot perform "${kind || "unknown"}" tool calls.`
     };
   }
 
@@ -518,6 +536,27 @@ export function runWithRoleToolPolicy<T>(
   fn: () => T
 ): T {
   return activeRoleToolPolicy.run(template, fn);
+}
+
+/**
+ * Creates a permission handler bound directly to a specific RoleTemplate so
+ * permission checks do not rely solely on AsyncLocalStorage propagation.
+ */
+export function createRolePermissionHandler(
+  template: RoleTemplate,
+  baseHandler?: AcpPermissionHandler
+): AcpPermissionHandler {
+  return async (request) => {
+    const decision = evaluateRoleToolAccess(template, request);
+    if (!decision.allowed) {
+      return "deny";
+    }
+    if (!baseHandler) {
+      const kind = request.toolCall.kind;
+      return kind === "read" || kind === "search" ? "allow" : "deny";
+    }
+    return baseHandler(request);
+  };
 }
 
 /**

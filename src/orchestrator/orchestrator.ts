@@ -263,6 +263,7 @@ export class Orchestrator {
       const compactionSchedule = this.#sessions.scheduleDualWatermarkCompaction(
         activeSessionId,
         {
+          signal: runSignal,
           ...(this.#planner.summarizeContext
             ? { summarizer: (input) => this.#planner.summarizeContext!(input) }
             : {})
@@ -270,6 +271,13 @@ export class Orchestrator {
       );
       if (compactionSchedule.mode === "blocking" && compactionSchedule.promise) {
         await compactionSchedule.promise.catch(() => undefined);
+        const refreshed = await this.#sessions.prepareContext(activeSessionId, {
+          signal: runSignal
+        });
+        if (refreshed?.summary) conversationSummary = refreshed.summary;
+        if (refreshed && refreshed.recentMessages.length > 0) {
+          recentMessages = refreshed.recentMessages;
+        }
       }
     }
 
@@ -422,8 +430,9 @@ export class Orchestrator {
       promise: Promise<TaskResult>;
     }
     const recruitedEntries = new Map<string, RecruitedTaskEntry>();
-    const recruitReviewCounter = { active: 0 };
+    const sharedReviewCounter = { active: 0 };
     const recruitSeenDirectives = new Map<string, Set<string>>();
+    const drainedRecruitedIds = new Set<string>();
 
     const recruiter: TeamRecruiter | undefined = effectiveSelfManage
       ? {
@@ -520,6 +529,7 @@ export class Orchestrator {
               priority: "medium"
             };
             plan.tasks.push(spec);
+            await this.#store?.saveTask?.(runId, spec);
             messageBus.registerPeer({
               taskId: spec.id,
               role: spec.role,
@@ -577,7 +587,7 @@ export class Orchestrator {
                   plan,
                   context,
                   runSignal,
-                  recruitReviewCounter,
+                  sharedReviewCounter,
                   collectedReviews,
                   recruitSeenDirectives,
                   effectiveReviewPolicy
@@ -629,6 +639,22 @@ export class Orchestrator {
                 sharedBoard.withdrawAllByOwner(spec.id, "withdrawn", "Task errored");
                 entry.result = failed;
                 entry.status = failed.status;
+                const failedStatus = taskStatusFromResult(failed);
+                messageBus.updatePeerStatus(spec.id, failedStatus);
+                await this.#store?.saveResult(runId, failed).catch(() => undefined);
+                await this.#store?.updateTask(runId, spec.id, failedStatus).catch(() => undefined);
+                await this.#safeEmit(context, {
+                  type: "task.finished",
+                  runId,
+                  taskId: spec.id,
+                  result: failed
+                });
+                await this.#safeEmit(context, {
+                  type: "task.status",
+                  runId,
+                  taskId: spec.id,
+                  status: failedStatus
+                });
                 return failed;
               } finally {
                 releaseRecruitSlot();
@@ -653,11 +679,23 @@ export class Orchestrator {
             if (!entry) {
               return { found: false, taskId, status: "failed" };
             }
-            if (!entry.result && waitMs > 0) {
-              await Promise.race([
-                entry.promise.then(() => undefined),
-                new Promise<void>((resolveWait) => setTimeout(resolveWait, waitMs))
-              ]);
+            if (!entry.result && waitMs > 0 && !runSignal.aborted) {
+              let timer: NodeJS.Timeout | undefined;
+              let onAbort: (() => void) | undefined;
+              try {
+                await Promise.race([
+                  entry.promise.then(() => undefined),
+                  new Promise<void>((resolveWait) => {
+                    timer = setTimeout(resolveWait, waitMs);
+                    timer.unref?.();
+                    onAbort = () => resolveWait();
+                    runSignal.addEventListener("abort", onAbort, { once: true });
+                  })
+                ]);
+              } finally {
+                if (timer) clearTimeout(timer);
+                if (onAbort) runSignal.removeEventListener("abort", onAbort);
+              }
             }
             return {
               found: true,
@@ -710,14 +748,13 @@ export class Orchestrator {
 
     const drainRecruitedTasks = async (): Promise<TaskResult[]> => {
       const drained: TaskResult[] = [];
-      const visited = new Set<string>();
       while (true) {
         const pending: Array<[string, RecruitedTaskEntry]> = [];
         for (const [id, entry] of recruitedEntries.entries()) {
-          if (!visited.has(id)) pending.push([id, entry]);
+          if (!drainedRecruitedIds.has(id)) pending.push([id, entry]);
         }
         if (pending.length === 0) break;
-        for (const [id] of pending) visited.add(id);
+        for (const [id] of pending) drainedRecruitedIds.add(id);
         const batch = await Promise.all(pending.map(([, entry]) => entry.promise));
         drained.push(...batch);
       }
@@ -747,8 +784,10 @@ export class Orchestrator {
       };
     };
 
+    let runCreated = false;
     try {
       await this.#store?.createRun(runId, goal, cwd, activeSessionId);
+      runCreated = true;
       await context.emit({ type: "run.started", runId, goal });
 
       if (effectiveDirectWorker) {
@@ -782,16 +821,26 @@ export class Orchestrator {
         let scheduled = await this.#schedule(
           plan,
           context,
+          sharedReviewCounter,
           collectedReviews,
           effectiveReviewPolicy
         );
-        const recruitedResults = await drainRecruitedTasks();
+        let recruitedResults = await drainRecruitedTasks();
         results = [...scheduled.results, ...recruitedResults];
+
+        const hasFailedResult = (batch: readonly TaskResult[]): boolean =>
+          batch.some(
+            (r) =>
+              r.status === "failed" ||
+              r.status === "blocked" ||
+              r.status === "cancelled"
+          );
 
         // A revision is only attempted after the first plan actually produced a
         // failed/blocked result. A successful first plan is finalized directly.
         if (
-          scheduled.status === "failed" &&
+          (scheduled.status === "failed" ||
+            (!runSignal.aborted && hasFailedResult(recruitedResults))) &&
           !effectiveDirectWorker &&
           this.#planner.revisePlan
         ) {
@@ -816,19 +865,20 @@ export class Orchestrator {
             scheduled = await this.#schedule(
               plan,
               context,
+              sharedReviewCounter,
               collectedReviews,
               effectiveReviewPolicy
             );
-            const revisedRecruited = await drainRecruitedTasks();
-            results = [...scheduled.results, ...revisedRecruited];
+            recruitedResults = await drainRecruitedTasks();
+            results = [...scheduled.results, ...recruitedResults];
           }
         }
 
         if (!isDirectReplyPlan(plan)) {
           runStatus =
-            scheduled.status === "cancelled"
+            scheduled.status === "cancelled" || runSignal.aborted
               ? "cancelled"
-              : scheduled.status === "failed"
+              : scheduled.status === "failed" || hasFailedResult(recruitedResults)
                 ? "failed"
                 : "completed";
 
@@ -863,6 +913,7 @@ export class Orchestrator {
         failureReported = true;
       }
     } finally {
+      signal.removeEventListener("abort", onExternalAbort);
       unsubscribeBoard();
       if (p2pMcpServer) {
         await p2pMcpServer.close().catch(() => undefined);
@@ -901,7 +952,9 @@ export class Orchestrator {
       }
     }
 
-    await this.#store?.updateRun(runId, runStatus, summary);
+    if (runCreated) {
+      await this.#store?.updateRun(runId, runStatus, summary);
+    }
     await context.emit({ type: "run.status", runId, status: runStatus });
     await context.emit({
       type: "run.finished",
@@ -921,7 +974,6 @@ export class Orchestrator {
       }
     }
 
-    signal.removeEventListener("abort", onExternalAbort);
     return {
       runId,
       ...(activeSessionId === undefined ? {} : { sessionId: activeSessionId }),
@@ -935,12 +987,12 @@ export class Orchestrator {
   async #schedule(
     plan: TeamPlan,
     context: RunContext,
+    reviewCounter: { active: number },
     collectedReviews: ReviewResult[],
     reviewPolicy: ReviewPolicy
   ): Promise<TaskSchedulerResult> {
     const scheduler = new TaskScheduler({ maxConcurrency: this.#maxConcurrency });
     const { runId } = context;
-    const reviewCounter = { active: 0 };
     const completedResults = new Map<string, TaskResult>();
     const seenDirectives = new Map<string, Set<string>>();
 
@@ -984,15 +1036,6 @@ export class Orchestrator {
             runId,
             taskId: task.id,
             status: "running"
-          });
-        },
-        onTaskProgress: async (task, text) => {
-          deliverPeerDirectives(task.id, text, context, seenDirectives);
-          await context.emit({
-            type: "task.output",
-            runId,
-            taskId: task.id,
-            text
           });
         },
         onTaskFinish: async (task, result) => {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Orchestrator } from "../../src/orchestrator/orchestrator.js";
 import { RoleRegistry } from "../../src/orchestrator/roles.js";
 import { SharedBoard } from "../../src/orchestrator/shared-board.js";
+import { SqliteRunStore } from "../../src/storage/store.js";
 import type {
   Planner,
   RunContext,
@@ -502,6 +503,134 @@ describe("P2: Live SharedBoard & Recruitment Topology in TUI and Web UI", () => 
     } finally {
       await webRegistry.runHooks("tui/stopping", bridge);
       await webRegistry.dispose();
+    }
+  });
+
+  it("persists dynamically recruited tasks in SqliteRunStore and supports CJK queries + superseding notes at capacity", async () => {
+    const store = new SqliteRunStore(":memory:");
+    try {
+      const board = new SharedBoard({ maxActiveNotes: 1 });
+      const n1 = board.postNote({
+        authorTaskId: "t1",
+        kind: "discovery",
+        topic: "认证模块边界",
+        content: "使用 JWT 中间件隔离鉴权逻辑"
+      });
+      // CJK query should match relevant note, not match unrelated queries
+      expect(board.query({ query: "认证" }).notes.map((n) => n.id)).toEqual([n1.id]);
+      expect(board.query({ query: "不存在的模块" }).notes).toHaveLength(0);
+      // Superseding an active note succeeds even when at maxActiveNotes=1
+      const n2 = board.postNote({
+        authorTaskId: "t1",
+        kind: "discovery",
+        topic: "认证模块边界 v2",
+        content: "升级到 OAuth2 + JWT",
+        supersedesId: n1.id
+      });
+      expect(board.query().notes.map((n) => n.id)).toEqual([n2.id]);
+
+      const basePlan: TeamPlan = {
+        version: 1,
+        mode: "delegate",
+        intent: "Recruit under SQLite",
+        tasks: [
+          {
+            id: "t1",
+            role: "coder",
+            title: "Lead task",
+            instruction: "Recruit helper",
+            dependsOn: [],
+            workspace: "shared",
+            acceptance: ["Helper runs and persists"],
+            priority: "high"
+          }
+        ],
+        finalization: { instruction: "Done", reviewerRequired: false }
+      };
+
+      const orchestrator = new Orchestrator({
+        planner: {
+          async createPlan() {
+            return basePlan;
+          },
+          async finalize(_goal, _plan, results) {
+            return `Finalized ${results.length} tasks`;
+          }
+        },
+        executor: {
+          async executeTask(task, ctx) {
+            if (task.id === "t1" && ctx.p2pMcp) {
+              const recruitRes = await fetch(ctx.p2pMcp.url, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${ctx.p2pMcp.token}`,
+                  "Content-Type": "application/json",
+                  "X-ATeam-Task-Id": task.id
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: {
+                    name: "team_recruit",
+                    arguments: {
+                      role: "researcher",
+                      title: "Investigate schema",
+                      instruction: "Check SQLite tables"
+                    }
+                  }
+                })
+              });
+              const payload = (await recruitRes.json()) as {
+                result?: { content?: Array<{ text: string }> };
+              };
+              const recruited = JSON.parse(payload.result?.content?.[0]?.text ?? "{}") as {
+                ok: boolean;
+                taskId: string;
+              };
+              expect(recruited.ok).toBe(true);
+              await fetch(ctx.p2pMcp.url, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${ctx.p2pMcp.token}`,
+                  "Content-Type": "application/json",
+                  "X-ATeam-Task-Id": task.id
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "tools/call",
+                  params: {
+                    name: "team_await",
+                    arguments: { taskId: recruited.taskId, waitMs: 5000 }
+                  }
+                })
+              });
+            }
+            return {
+              taskId: task.id,
+              status: "done",
+              summary: `Completed ${task.id}`,
+              changedFiles: [],
+              artifacts: [],
+              tests: [],
+              blockers: []
+            };
+          }
+        },
+        events: { emit() {} },
+        store,
+        selfManage: true,
+        reviewPolicy: "never"
+      });
+
+      const run = await orchestrator.run("Test SQLite recruitment", "/tmp");
+      expect(run.status).toBe("completed");
+      expect(run.results.map((r) => r.taskId).sort()).toEqual(["r1", "t1"]);
+      expect(store.getTask(run.runId, "r1")?.status).toBe("completed");
+      expect(store.getResult(run.runId, "r1")?.result.status).toBe("done");
+    } finally {
+      store.close();
     }
   });
 });

@@ -505,4 +505,52 @@ describe("RoleRegistry & Role Templates", () => {
       await pluginRegistry.dispose();
     }
   });
+
+  it("prevents substring bypasses in allowedTools/deniedTools, enforces permissionCeiling=safe, and parses --workspace <mode>", () => {
+    const registry = new RoleRegistry();
+    const auditor = registry.registerEphemeral({
+      id: "strict-auditor",
+      extends: "researcher",
+      persona: "Strict read-only auditor.",
+      constraints: [],
+      checklist: [],
+      allowedTools: ["read", "search"]
+    });
+
+    // "read" must NOT match free-form title "Write README.md"
+    expect(
+      evaluateRoleToolAccess(auditor, makePermissionRequest("edit", "Write README.md")).allowed
+    ).toBe(false);
+    // deniedTools: ["edit"] must NOT block reading "src/editor.ts"
+    expect(
+      evaluateRoleToolAccess(auditor, makePermissionRequest("read", "Read src/editor.ts")).allowed
+    ).toBe(true);
+
+    // permissionCeiling: "safe" denies non-read/search tool calls
+    expect(
+      evaluateRoleToolAccess(
+        { id: "safe-role", defaultWorkspace: "shared", permissionCeiling: "safe" },
+        makePermissionRequest("execute", "run_tests")
+      ).allowed
+    ).toBe(false);
+    expect(
+      evaluateRoleToolAccess(
+        { id: "safe-role", defaultWorkspace: "shared", permissionCeiling: "safe" },
+        makePermissionRequest("read", "read_file")
+      ).allowed
+    ).toBe(true);
+
+    // `/role create <id> --workspace readonly <persona>` sets defaultWorkspace instead of swallowing "readonly"
+    const parsed = parseRoleCreateArgs([
+      "my-auditor",
+      "--workspace",
+      "readonly",
+      "Inspect",
+      "auth",
+      "flows"
+    ]);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.defaultWorkspace).toBe("readonly");
+    expect(parsed?.persona).toBe("Inspect auth flows");
+  });
 });

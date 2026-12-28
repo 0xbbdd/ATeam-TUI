@@ -36,10 +36,13 @@ import type {
   TaskExecutor
 } from "./contracts.js";
 import {
+  DEFAULT_WORKER_CHECKLIST,
   RoleRegistry,
+  createRolePermissionHandler,
   runWithRoleToolPolicy,
   type RoleTemplate
 } from "./roles.js";
+import type { AcpPermissionHandler } from "../acp/permission.js";
 
 export interface HarnessProvider {
   create(descriptor: HarnessDescriptor, cwd: string): Harness;
@@ -68,6 +71,7 @@ export interface AgentRuntimeOptions {
   bindings: TeamBindings;
   resolveHarness: ResolveHarness;
   roles?: RoleRegistry;
+  permissionHandler?: AcpPermissionHandler;
 }
 
 export interface GoalRoutingHint {
@@ -237,6 +241,14 @@ export class HarnessPlanner implements Planner {
       context,
       "planner:plan"
     );
+    const trailing = streamExtractor.flush();
+    if (trailing.length > 0) {
+      void context.emit({
+        type: "planner.output",
+        runId: context.runId,
+        text: trailing
+      });
+    }
     return parsePlannerOutput(text, goal);
   }
 
@@ -309,10 +321,6 @@ export class HarnessPlanner implements Planner {
     results: TaskResult[],
     context: RunContext
   ): Promise<string> {
-    if (!this.#options.bindings.planner) {
-      return summarizeResults(results);
-    }
-
     const sessionSection = formatSessionContextForPrompt(context);
     const memorySection = formatMemoriesForPrompt(context.memories);
     const prompt = [
@@ -355,6 +363,14 @@ export class HarnessPlanner implements Planner {
       context,
       "planner:finalize"
     );
+    const trailing = streamExtractor.flush();
+    if (trailing.length > 0) {
+      void context.emit({
+        type: "planner.output",
+        runId: context.runId,
+        text: trailing
+      });
+    }
     return unwrapFinalAnswerText(text);
   }
 
@@ -378,8 +394,9 @@ export class HarnessPlanner implements Planner {
   ): Promise<string> {
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, cwd);
-    await harness.initialize();
+    const plannerTemplate = this.#options.roles?.resolve("planner");
     try {
+      await harness.initialize();
       const effectivePrompt = binding.prompt
         ? `${binding.prompt}\n\n${prompt}`
         : prompt;
@@ -388,10 +405,22 @@ export class HarnessPlanner implements Planner {
         prompt: effectivePrompt,
         signal,
         ...(onText ? { onText } : {}),
-        ...(onUpdate ? { onUpdate } : {})
+        ...(onUpdate ? { onUpdate } : {}),
+        ...(plannerTemplate
+          ? {
+              onPermission: createRolePermissionHandler(
+                plannerTemplate,
+                this.#options.permissionHandler
+              )
+            }
+          : {})
       };
       applyModelBinding(options, binding);
-      const result = await harness.prompt(options);
+      const result = plannerTemplate
+        ? await runWithRoleToolPolicy(plannerTemplate, () =>
+            harness.prompt(options)
+          )
+        : await harness.prompt(options);
       recordPromptUsage(context, binding, effectivePrompt, result, label ?? "planner");
       return result.text;
     } finally {
@@ -447,13 +476,7 @@ export function buildTaskPrompt(
   const checklistItems =
     roleTemplate && roleTemplate.checklist.length > 0
       ? roleTemplate.checklist
-      : [
-          "Verify EVERY explicitly requested deliverable file path exists and is non-empty (`test -s <file>`), with required executable permissions (e.g. `chmod +x` for scripts/CLIs). When creating archives, inspect the archive listing (`tar -tzf` / `unzip -l`) to confirm every required file is present at the expected path.",
-          "Check strict literal constraints from the prompt: exact compile/run commands WITHOUT extra flags (e.g. run `gcc <file>` directly if required), exact literal output lines/field names/schema values (e.g. names vs IDs), exact numeric/size/count limits, exact log/output regex formats (avoid extra quotes or whitespace), and edge-case types (large integers, parsing).",
-          "Inspect `git status` / `git diff --name-only` (in git repos) to confirm NO unrelated or out-of-scope files were modified.",
-          "For background servers, daemons, or git hooks, launch them fully detached (`nohup <cmd> >/tmp/<svc>.log 2>&1 </dev/null &`) and verify in a SEPARATE subsequent shell command that the process is still alive (`pgrep`/`ps`) AND passes a real end-to-end client request (e.g. `curl` / `ssh` / `git push`) after your final edit.",
-          "Re-run concrete verification or test commands after your final edit and record them in `tests`."
-        ];
+      : DEFAULT_WORKER_CHECKLIST;
 
   return [
     ...personaLines,
@@ -485,7 +508,7 @@ export function buildTaskPrompt(
             : [])
         ]
       : []),
-    ...(context.messageBus && (roleTemplate?.canMessagePeers ?? true)
+    ...(!context.p2pMcp && context.messageBus && (roleTemplate?.canMessagePeers ?? true)
       ? [
           "You can message teammates by emitting PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>."
         ]
@@ -560,40 +583,41 @@ export class HarnessTaskExecutor implements TaskExecutor {
     };
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, context.cwd);
-    await harness.initialize();
-
-    const taskMemories = context.recallMemories
-      ? await context
-          .recallMemories(`${task.title}\n${task.instruction}`, task.role)
-          .catch(() => context.memories ?? [])
-      : context.memories;
-    const prompt = buildTaskPrompt(task, context, taskMemories, roleTemplate);
-
-    const roleMcpServers = this.#options.roles?.resolveMcpServers(task.role) ?? [];
-    const combinedMcpServers: HarnessMcpServer[] = [...roleMcpServers];
-    if (
-      context.p2pMcp &&
-      (roleTemplate?.canMessagePeers ?? true) &&
-      !combinedMcpServers.some((server) => server.name === "ateam-p2p")
-    ) {
-      combinedMcpServers.push({
-        type: "http",
-        name: "ateam-p2p",
-        url: context.p2pMcp.url,
-        headers: [
-          {
-            name: "Authorization",
-            value: `Bearer ${context.p2pMcp.token}`
-          },
-          {
-            name: "X-ATeam-Task-Id",
-            value: task.id
-          }
-        ]
-      });
-    }
 
     try {
+      await harness.initialize();
+
+      const taskMemories = context.recallMemories
+        ? await context
+            .recallMemories(`${task.title}\n${task.instruction}`, task.role)
+            .catch(() => context.memories ?? [])
+        : context.memories;
+      const prompt = buildTaskPrompt(task, context, taskMemories, roleTemplate);
+
+      const roleMcpServers = this.#options.roles?.resolveMcpServers(task.role) ?? [];
+      const combinedMcpServers: HarnessMcpServer[] = [...roleMcpServers];
+      if (
+        context.p2pMcp &&
+        (roleTemplate?.canMessagePeers ?? true) &&
+        !combinedMcpServers.some((server) => server.name === "ateam-p2p")
+      ) {
+        combinedMcpServers.push({
+          type: "http",
+          name: "ateam-p2p",
+          url: context.p2pMcp.url,
+          headers: [
+            {
+              name: "Authorization",
+              value: `Bearer ${context.p2pMcp.token}`
+            },
+            {
+              name: "X-ATeam-Task-Id",
+              value: task.id
+            }
+          ]
+        });
+      }
+
       const effectivePrompt = binding.prompt
         ? `${binding.prompt}\n\n${prompt}`
         : prompt;
@@ -603,6 +627,14 @@ export class HarnessTaskExecutor implements TaskExecutor {
         signal: context.signal,
         ...(combinedMcpServers.length > 0
           ? { mcpServers: combinedMcpServers }
+          : {}),
+        ...(roleTemplate
+          ? {
+              onPermission: createRolePermissionHandler(
+                roleTemplate,
+                this.#options.permissionHandler
+              )
+            }
           : {}),
         onUpdate: (update) => {
           forwardToolCallUpdate(update, context.emit, context.runId, task.id);
@@ -629,30 +661,43 @@ export class HarnessTaskExecutor implements TaskExecutor {
       (input.role !== "planner"
         ? this.#options.bindings.workers[input.role]
         : undefined) ?? this.#options.bindings.defaultWorker;
+    const roleTemplate = this.#options.roles?.resolve(input.role);
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, input.cwd);
-    await harness.initialize();
-    const historyLines = (input.history ?? [])
-      .slice(-10)
-      .map((entry) => `- [${entry.kind}] ${entry.text.slice(0, 600)}`)
-      .join("\n");
-    const prompt = [
-      `You are the ATeam ${input.role} worker assigned to task ${input.taskId} ("${input.title}").`,
-      "The user is messaging you directly in your worker session inside the active task group.",
-      "Reply directly, concisely, and helpfully in natural language (same language as the user). Do not wrap your reply in JSON.",
-      ...(historyLines ? ["", "Recent worker session trace:", historyLines] : []),
-      "",
-      `User message: ${input.message}`
-    ].join("\n");
     try {
+      await harness.initialize();
+      const historyLines = (input.history ?? [])
+        .slice(-10)
+        .map((entry) => `- [${entry.kind}] ${entry.text.slice(0, 600)}`)
+        .join("\n");
+      const prompt = [
+        `You are the ATeam ${input.role} worker assigned to task ${input.taskId} ("${input.title}").`,
+        "The user is messaging you directly in your worker session inside the active task group.",
+        "Reply directly, concisely, and helpfully in natural language (same language as the user). Do not wrap your reply in JSON.",
+        ...(historyLines ? ["", "Recent worker session trace:", historyLines] : []),
+        "",
+        `User message: ${input.message}`
+      ].join("\n");
       const options: HarnessPromptOptions = {
         cwd: input.cwd,
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
         signal: input.signal,
-        ...(input.onText ? { onText: input.onText } : {})
+        ...(input.onText ? { onText: input.onText } : {}),
+        ...(roleTemplate
+          ? {
+              onPermission: createRolePermissionHandler(
+                roleTemplate,
+                this.#options.permissionHandler
+              )
+            }
+          : {})
       };
       applyModelBinding(options, binding);
-      const output = await harness.prompt(options);
+      const output = roleTemplate
+        ? await runWithRoleToolPolicy(roleTemplate, () =>
+            harness.prompt(options)
+          )
+        : await harness.prompt(options);
       return unwrapFinalAnswerText(output.text);
     } finally {
       await harness.close();
@@ -663,28 +708,41 @@ export class HarnessTaskExecutor implements TaskExecutor {
     const binding =
       this.#options.bindings.workers.researcher ??
       this.#options.bindings.defaultWorker;
+    const observerTemplate = this.#options.roles?.resolve("researcher");
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, input.cwd);
-    await harness.initialize();
-    const prompt = [
-      "You are a read-only ATeam /btw observer worker.",
-      "The user asked a side-channel question while the main agent session is active.",
-      "Do NOT modify files or run destructive commands. Give a concise, direct observation in the user's language.",
-      "",
-      "Live session snapshot:",
-      input.sessionSummary,
-      "",
-      `User /btw question: ${input.question}`
-    ].join("\n");
     try {
+      await harness.initialize();
+      const prompt = [
+        "You are a read-only ATeam /btw observer worker.",
+        "The user asked a side-channel question while the main agent session is active.",
+        "Do NOT modify files or run destructive commands. Give a concise, direct observation in the user's language.",
+        "",
+        "Live session snapshot:",
+        input.sessionSummary,
+        "",
+        `User /btw question: ${input.question}`
+      ].join("\n");
       const options: HarnessPromptOptions = {
         cwd: input.cwd,
         prompt: binding.prompt ? `${binding.prompt}\n\n${prompt}` : prompt,
         signal: input.signal,
-        ...(input.onText ? { onText: input.onText } : {})
+        ...(input.onText ? { onText: input.onText } : {}),
+        ...(observerTemplate
+          ? {
+              onPermission: createRolePermissionHandler(
+                observerTemplate,
+                this.#options.permissionHandler
+              )
+            }
+          : {})
       };
       applyModelBinding(options, binding);
-      const output = await harness.prompt(options);
+      const output = observerTemplate
+        ? await runWithRoleToolPolicy(observerTemplate, () =>
+            harness.prompt(options)
+          )
+        : await harness.prompt(options);
       return unwrapFinalAnswerText(output.text);
     } finally {
       await harness.close();
@@ -780,50 +838,63 @@ export class HarnessReviewer implements Reviewer {
 
     const descriptor = this.#options.resolveHarness(binding.harness);
     const harness = this.#options.provider.create(descriptor, context.cwd);
-    await harness.initialize();
-    const reviewMemories = context.recallMemories
-      ? await context
-          .recallMemories(
-            `${task.title}\n${task.acceptance.join("\n")}`,
-            "reviewer"
-          )
-          .catch(() => context.memories ?? [])
-      : context.memories;
-    const memorySection = formatMemoriesForPrompt(reviewMemories);
-
-    const prompt = [
-      "You are the ATeam reviewer. Verify the task result against its acceptance criteria.",
-      "Do not modify files. Return exactly one JSON object inside a ```json fenced block.",
-      ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
-      ...(memorySection ? ["", memorySection] : []),
-      "",
-      `Task: ${JSON.stringify(task, null, 2)}`,
-      `Result: ${formatBoundedTaskReports([result])}`,
-      "",
-      "Required JSON shape:",
-      JSON.stringify(
-        {
-          taskId: task.id,
-          approved: true,
-          summary: "review summary",
-          issues: []
-        },
-        null,
-        2
-      )
-    ].join("\n");
-
+    const reviewerTemplate = this.#options.roles?.resolve("reviewer");
     try {
+      await harness.initialize();
+      const reviewMemories = context.recallMemories
+        ? await context
+            .recallMemories(
+              `${task.title}\n${task.acceptance.join("\n")}`,
+              "reviewer"
+            )
+            .catch(() => context.memories ?? [])
+        : context.memories;
+      const memorySection = formatMemoriesForPrompt(reviewMemories);
+
+      const prompt = [
+        "You are the ATeam reviewer. Verify the task result against its acceptance criteria.",
+        "Do not modify files. Return exactly one JSON object inside a ```json fenced block.",
+        ...(context.ledgerSummary ? ["", context.ledgerSummary] : []),
+        ...(memorySection ? ["", memorySection] : []),
+        "",
+        `Task: ${JSON.stringify(task, null, 2)}`,
+        `Result: ${formatBoundedTaskReports([result])}`,
+        "",
+        "Required JSON shape:",
+        JSON.stringify(
+          {
+            taskId: task.id,
+            approved: true,
+            summary: "review summary",
+            issues: []
+          },
+          null,
+          2
+        )
+      ].join("\n");
+
       const effectivePrompt = binding.prompt
         ? `${binding.prompt}\n\n${prompt}`
         : prompt;
       const reviewOptions: HarnessPromptOptions = {
         cwd: context.cwd,
         prompt: effectivePrompt,
-        signal: context.signal
+        signal: context.signal,
+        ...(reviewerTemplate
+          ? {
+              onPermission: createRolePermissionHandler(
+                reviewerTemplate,
+                this.#options.permissionHandler
+              )
+            }
+          : {})
       };
       applyModelBinding(reviewOptions, binding);
-      const output = await harness.prompt(reviewOptions);
+      const output = reviewerTemplate
+        ? await runWithRoleToolPolicy(reviewerTemplate, () =>
+            harness.prompt(reviewOptions)
+          )
+        : await harness.prompt(reviewOptions);
       recordPromptUsage(context, binding, effectivePrompt, output, "reviewer");
       return parseWithSchema(output.text, reviewResultSchema);
     } finally {
@@ -988,12 +1059,6 @@ const PLANNER_STATIC_PREFIX = [
   )
 ].join("\n");
 
-function summarizeResults(results: TaskResult[]): string {
-  return results
-    .map((result) => `${result.taskId}: ${result.status} - ${result.summary}`)
-    .join("\n");
-}
-
 function applyModelBinding(
   options: HarnessPromptOptions,
   binding: RoleBinding
@@ -1130,11 +1195,29 @@ export class PlannerReplyStreamExtractor {
   #buffer = "";
   #scanPos = 0;
   readonly #keyPattern: RegExp;
+  readonly #suppressDelegate: boolean;
 
   constructor(options: { allowSummaryKey?: boolean } = {}) {
+    this.#suppressDelegate = !options.allowSummaryKey;
     this.#keyPattern = options.allowSummaryKey
       ? /"(?:directReply|reply|answer|response|summary|message)"\s*:\s*"/
       : /"(?:directReply|reply|answer|response)"\s*:\s*"/;
+  }
+
+  flush(): string {
+    if (this.#mode === "detect" && this.#buffer.length > 0) {
+      const trimmedStart = this.#buffer.trimStart();
+      if (
+        !trimmedStart.startsWith("{") &&
+        !/^```(?:json)?\s*\{/i.test(trimmedStart)
+      ) {
+        this.#mode = "done";
+        const out = this.#buffer;
+        this.#buffer = "";
+        return out;
+      }
+    }
+    return "";
   }
 
   push(chunk: string): string {
@@ -1173,6 +1256,10 @@ export class PlannerReplyStreamExtractor {
     }
 
     if (this.#mode === "json-scan") {
+      if (this.#suppressDelegate && /"mode"\s*:\s*"delegate"/i.test(this.#buffer)) {
+        this.#mode = "done";
+        return "";
+      }
       const match = this.#keyPattern.exec(this.#buffer);
       if (!match) return "";
       this.#scanPos = match.index + match[0].length;

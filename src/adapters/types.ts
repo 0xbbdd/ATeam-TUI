@@ -1,3 +1,4 @@
+import type { AcpPermissionHandler } from "../acp/permission.js";
 import type { AgentRole } from "../protocol/team.js";
 
 export interface HarnessDescriptor {
@@ -71,6 +72,7 @@ export interface HarnessPromptOptions {
   signal?: AbortSignal;
   onText?: (text: string) => void;
   onUpdate?: (update: unknown) => void;
+  onPermission?: AcpPermissionHandler;
 }
 
 export interface HarnessUsage {

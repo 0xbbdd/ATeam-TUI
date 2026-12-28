@@ -1,10 +1,8 @@
 export * from "./protocol/team.js";
 export * from "./protocol/events.js";
 export * from "./adapters/types.js";
-export * from "./orchestrator/contracts.js";
 export * from "./adapters/registry.js";
 export * from "./protocol/parse.js";
-export * from "./acp/server.js";
 export * from "./adapters/doctor.js";
 export * from "./runtime.js";
 export * from "./acp/index.js";
@@ -19,5 +17,3 @@ export * from "./cli/file-controller.js";
 export * from "./cli/headless.js";
 export * from "./cli/terminal-controller.js";
 export * from "./cli/trace.js";
-export * from "./acp/v2-harness.js";
-export * from "./acp/v2-server.js";

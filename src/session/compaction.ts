@@ -345,7 +345,8 @@ export function truncateByTokens(text: string, maxTokens: number): string {
     Math.floor((text.length * safeBudget) / Math.max(1, totalTokens)) - 36
   );
   if (targetChars <= 48) {
-    return `${text.slice(0, 44)}...`;
+    const sliceLen = Math.max(1, Math.min(44, Math.floor(text.length * 0.7)));
+    return `${text.slice(0, sliceLen)}...`;
   }
   const headLen = Math.floor(targetChars * 0.68);
   const tailLen = Math.max(12, targetChars - headLen);

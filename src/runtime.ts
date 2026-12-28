@@ -207,7 +207,10 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     provider,
     bindings,
     resolveHarness,
-    roles
+    roles,
+    ...(options.permissionHandler
+      ? { permissionHandler: options.permissionHandler }
+      : {})
   };
 
   const reviewer =
@@ -237,7 +240,8 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     options.config.orchestration.taskTimeoutSeconds,
     options.forceWorkspaceMode,
     options.config.workspace.autoMerge,
-    options.config.workspace.autoResolveConflicts ?? false
+    options.config.workspace.autoResolveConflicts ?? false,
+    roles
   );
 
   const databasePath =
@@ -350,6 +354,7 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
   readonly #forcedWorkspaceMode: WorkspaceMode | undefined;
   readonly #autoMerge: boolean;
   readonly #autoResolveConflicts: boolean;
+  readonly #roles: RoleRegistry | undefined;
 
   constructor(
     inner: TaskExecutor,
@@ -357,7 +362,8 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
     defaultTimeoutSeconds = 1_800,
     forcedWorkspaceMode?: WorkspaceMode,
     autoMerge = false,
-    autoResolveConflicts = false
+    autoResolveConflicts = false,
+    roles?: RoleRegistry
   ) {
     this.#inner = inner;
     this.#workspaces = workspaces;
@@ -365,6 +371,7 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
     this.#forcedWorkspaceMode = forcedWorkspaceMode;
     this.#autoMerge = autoMerge;
     this.#autoResolveConflicts = autoResolveConflicts;
+    this.#roles = roles;
   }
 
   async executeTask(
@@ -382,7 +389,10 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
       context.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    const timeoutSeconds = task.timeoutSeconds ?? this.#defaultTimeoutSeconds;
+    const timeoutSeconds =
+      task.timeoutSeconds ??
+      this.#roles?.resolve(task.role)?.defaultTimeoutSeconds ??
+      this.#defaultTimeoutSeconds;
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort(
@@ -459,9 +469,9 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
         ...outcome.value,
         artifacts: [...outcome.value.artifacts, `workspace:${lease.path}`]
       };
+      clearTimeout(timer);
       let finalResult = completed;
       if (afterExecute) {
-        clearTimeout(timer);
         const reviewContext: RunContext = {
           ...context,
           cwd: lease.path
@@ -690,13 +700,15 @@ export class WorkspaceTaskExecutor implements TaskExecutor {
           ? manager.release(lease, { cleanup: false })
           : lease.release();
         await release.catch((error: unknown) => {
-          void context.emit({
-            type: "run.error",
-            runId: context.runId,
-            message: `Workspace cleanup failed for ${task.id}: ${
-              error instanceof Error ? error.message : String(error)
-            }`
-          });
+          void Promise.resolve(
+            context.emit({
+              type: "run.error",
+              runId: context.runId,
+              message: `Workspace cleanup failed for ${task.id}: ${
+                error instanceof Error ? error.message : String(error)
+              }`
+            })
+          ).catch(() => undefined);
         });
       }
     }
@@ -820,7 +832,7 @@ async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promi
 }
 
 function isCompletedTaskResult(result: TaskResult): boolean {
-  return result.status === "done" || (result.status as string) === "completed";
+  return result.status === "done";
 }
 
 function abortMessage(reason: unknown): string {
