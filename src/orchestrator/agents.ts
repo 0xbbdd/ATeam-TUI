@@ -471,7 +471,17 @@ export function buildTaskPrompt(
     ...toolPolicyLines,
     ...(context.p2pMcp && (roleTemplate?.canMessagePeers ?? true)
       ? [
-          `Real-time peer MCP tools (team_list_peers, team_send_message, team_read_inbox) are available at ${context.p2pMcp.url} (fallback: PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>).`
+          `Real-time peer MCP tools (team_list_peers, team_send_message, team_read_inbox) are available at ${context.p2pMcp.url} (fallback: PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>).`,
+          ...(context.p2pMcp.hasSharedBoard
+            ? [
+                "Mutable Shared Board MCP tools (board_claim, board_update_claim, board_withdraw_claim, board_post_note, board_delete_note, board_query) are available: claim your target files before editing, pull relevant discoveries via board_query, post shared conventions to avoid concurrent edits to hotspot files, and withdraw/update claims immediately when narrowing or handing off work."
+              ]
+            : []),
+          ...(context.p2pMcp.hasRecruitment
+            ? [
+                "Self-Managing Team Mode is enabled (team_list_roles, team_recruit, team_await, team_retire): when you encounter a distinct parallel component or missing dependency, recruit a bounded teammate via team_recruit (optionally synthesizing a customRole) and call team_retire when your sub-problem is done so your claims are withdrawn while your notes remain on the shared board."
+              ]
+            : [])
         ]
       : []),
     ...(context.messageBus && (roleTemplate?.canMessagePeers ?? true)

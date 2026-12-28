@@ -263,6 +263,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     ...(options.disableMemory ? {} : { memories }),
     maxConcurrency: options.config.orchestration.maxConcurrency,
     maxRetries: options.config.orchestration.maxRetries,
+    maxNestedDepth: options.config.orchestration.maxNestedDepth,
     ...(options.config.orchestration.runBudgetUSD === undefined
       ? {}
       : { runBudgetUSD: options.config.orchestration.runBudgetUSD }),

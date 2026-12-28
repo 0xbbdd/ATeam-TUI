@@ -30,8 +30,16 @@ import {
   WorkerMessageBus,
   parseWorkerPeerDirectives
 } from "./message-bus.js";
-import { TeamP2pMcpServer } from "./p2p-mcp.js";
+import {
+  TeamP2pMcpServer,
+  type AwaitRecruitResponse,
+  type RecruitRequest,
+  type RecruitResponse,
+  type RetireResponse,
+  type TeamRecruiter
+} from "./p2p-mcp.js";
 import type { RoleRegistry } from "./roles.js";
+import { SharedBoard } from "./shared-board.js";
 
 export interface OrchestratorRunOptions {
   runId?: string;
@@ -41,9 +49,11 @@ export interface OrchestratorRunOptions {
   directWorker?: boolean;
   /** Override fast-path single-task finalization for this run. */
   fastPath?: boolean;
+  /** Enable SMAT-inspired self-managing mode (SharedBoard + bounded team_recruit/team_retire). */
+  selfManage?: boolean;
   /** Override review policy for this run. */
   reviewPolicy?: ReviewPolicy;
-  /** Enable or disable the local TeamP2pMcpServer for this run. Defaults to auto (enabled when plan.tasks.length > 1). */
+  /** Enable or disable the local TeamP2pMcpServer for this run. Defaults to auto (enabled when plan.tasks.length > 1 or selfManage is true). */
   enableP2pMcp?: boolean;
 }
 
@@ -85,12 +95,16 @@ export class Orchestrator {
   readonly #memories: MemoryManager | undefined;
   readonly #maxConcurrency: number;
   readonly #maxRetries: number;
+  readonly #maxNestedDepth: number;
+  readonly #maxRecruitedTasks: number | undefined;
   readonly #stallTimeoutMs: number;
   readonly #runBudgetUSD: number | undefined;
   readonly #reviewPolicy: ReviewPolicy;
   readonly #fastPath: boolean;
+  readonly #selfManage: boolean;
   readonly #now: () => Date;
   readonly #providedMessageBus: WorkerMessageBus | undefined;
+  readonly #providedSharedBoard: SharedBoard | undefined;
   readonly #roles: RoleRegistry | undefined;
   readonly #enableP2pMcp: boolean | undefined;
 
@@ -113,12 +127,16 @@ export class Orchestrator {
     this.#memories = options.memories;
     this.#maxConcurrency = maxConcurrency;
     this.#maxRetries = maxRetries;
+    this.#maxNestedDepth = Math.max(0, options.maxNestedDepth ?? 2);
+    this.#maxRecruitedTasks = options.maxRecruitedTasks;
     this.#stallTimeoutMs = Math.max(0, options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS);
     this.#runBudgetUSD = options.runBudgetUSD;
     this.#reviewPolicy = options.reviewPolicy ?? "always";
     this.#fastPath = options.fastPath ?? false;
+    this.#selfManage = options.selfManage ?? false;
     this.#now = options.now ?? (() => new Date());
     this.#providedMessageBus = options.messageBus;
+    this.#providedSharedBoard = options.sharedBoard;
     this.#roles = options.roles;
     this.#enableP2pMcp = options.enableP2pMcp;
   }
@@ -137,6 +155,7 @@ export class Orchestrator {
     return this.#run(goal, cwd, runId, signal, this.#events, options.sessionId, {
       ...(options.directWorker !== undefined ? { directWorker: options.directWorker } : {}),
       ...(options.fastPath !== undefined ? { fastPath: options.fastPath } : {}),
+      ...(options.selfManage !== undefined ? { selfManage: options.selfManage } : {}),
       ...(options.reviewPolicy !== undefined ? { reviewPolicy: options.reviewPolicy } : {}),
       ...(options.enableP2pMcp !== undefined ? { enableP2pMcp: options.enableP2pMcp } : {})
     });
@@ -177,12 +196,14 @@ export class Orchestrator {
     runOverrides?: {
       directWorker?: boolean;
       fastPath?: boolean;
+      selfManage?: boolean;
       reviewPolicy?: ReviewPolicy;
       enableP2pMcp?: boolean;
     }
   ): Promise<RunResult> {
     const effectiveFastPath = runOverrides?.fastPath ?? this.#fastPath;
     const effectiveDirectWorker = runOverrides?.directWorker ?? false;
+    const effectiveSelfManage = runOverrides?.selfManage ?? this.#selfManage;
     const effectiveReviewPolicy = runOverrides?.reviewPolicy ?? this.#reviewPolicy;
     const effectiveEnableP2pMcp = runOverrides?.enableP2pMcp ?? this.#enableP2pMcp;
     let activeSessionId = requestedSessionId;
@@ -277,6 +298,9 @@ export class Orchestrator {
         }
       });
 
+    const sharedBoard =
+      this.#providedSharedBoard ?? new SharedBoard({ now: () => this.#now() });
+
     let runStatus: RunResult["status"] = "failed";
     let summary = "";
     let failureReported = false;
@@ -334,6 +358,7 @@ export class Orchestrator {
           }
         : {}),
       messageBus,
+      sharedBoard,
       ...(conversationSummary === undefined ? {} : { conversationSummary }),
       ...(ledgerSummary === undefined ? {} : { ledgerSummary }),
       ...(recentMessages === undefined ? {} : { recentMessages }),
@@ -356,19 +381,341 @@ export class Orchestrator {
     const collectedReviews: ReviewResult[] = [];
     let p2pMcpServer: TeamP2pMcpServer | undefined;
 
+    // Bounded dynamic recruitment state for Self-Managing Team Mode (P1).
+    const maxRecruitedLimit =
+      this.#maxRecruitedTasks ?? Math.max(this.#maxConcurrency * 4, 16);
+    const taskDepths = new Map<string, number>();
+    const retiredTasks = new Set<string>();
+    let recruitedSeq = 0;
+    let activeRecruitedCount = 0;
+    const recruitSlotQueue: Array<() => void> = [];
+    const acquireRecruitSlot = (): Promise<void> => {
+      if (activeRecruitedCount < this.#maxConcurrency) {
+        activeRecruitedCount += 1;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolveSlot) => {
+        recruitSlotQueue.push(() => {
+          activeRecruitedCount += 1;
+          resolveSlot();
+        });
+      });
+    };
+    const releaseRecruitSlot = (): void => {
+      activeRecruitedCount = Math.max(0, activeRecruitedCount - 1);
+      const next = recruitSlotQueue.shift();
+      if (next) next();
+    };
+    interface RecruitedTaskEntry {
+      spec: TaskSpec;
+      status: AwaitRecruitResponse["status"];
+      result?: TaskResult;
+      promise: Promise<TaskResult>;
+    }
+    const recruitedEntries = new Map<string, RecruitedTaskEntry>();
+    const recruitReviewCounter = { active: 0 };
+    const recruitSeenDirectives = new Map<string, Set<string>>();
+
+    const recruiter: TeamRecruiter | undefined = effectiveSelfManage
+      ? {
+          listRoles: () => {
+            if (!this.#roles) {
+              return [
+                {
+                  id: "worker",
+                  scope: "builtin",
+                  defaultWorkspace: "isolated",
+                  whenToUse: "General bounded task execution"
+                },
+                {
+                  id: "coder",
+                  scope: "builtin",
+                  defaultWorkspace: "isolated",
+                  whenToUse: "Code implementation and testing"
+                },
+                {
+                  id: "researcher",
+                  scope: "builtin",
+                  defaultWorkspace: "readonly",
+                  whenToUse: "Read-only investigation"
+                }
+              ];
+            }
+            return this.#roles
+              .list()
+              .filter((r) => r.id !== "planner")
+              .map((r) => ({
+                id: r.id,
+                scope: r.scope,
+                defaultWorkspace: r.defaultWorkspace,
+                whenToUse: r.whenToUse
+              }));
+          },
+          recruit: async (req: RecruitRequest): Promise<RecruitResponse> => {
+            if (runSignal.aborted) {
+              return { ok: false, status: "rejected", reason: "Run has been cancelled." };
+            }
+            if (budgetExceeded) {
+              return { ok: false, status: "rejected", reason: budgetSummary() };
+            }
+            const callerDepth = taskDepths.get(req.callerTaskId) ?? 0;
+            const nextDepth = callerDepth + 1;
+            if (nextDepth > this.#maxNestedDepth) {
+              return {
+                ok: false,
+                status: "rejected",
+                reason: `Recruitment depth limit reached (${nextDepth} > maxNestedDepth=${this.#maxNestedDepth}).`
+              };
+            }
+            if (recruitedEntries.size >= maxRecruitedLimit) {
+              return {
+                ok: false,
+                status: "rejected",
+                reason: `Recruited teammate limit reached (${maxRecruitedLimit}).`
+              };
+            }
+            if (req.role === "planner") {
+              return {
+                ok: false,
+                status: "rejected",
+                reason: 'Cannot recruit the built-in "planner" role.'
+              };
+            }
+            if (req.customRole && this.#roles) {
+              try {
+                this.#roles.registerEphemeral(req.customRole);
+              } catch (error) {
+                return {
+                  ok: false,
+                  status: "rejected",
+                  reason: `Invalid customRole: ${errorMessage(error)}`
+                };
+              }
+            }
+
+            const roleTemplate = this.#roles?.resolve(req.role);
+            const taskId = `r${++recruitedSeq}`;
+            taskDepths.set(taskId, nextDepth);
+
+            const spec: TaskSpec = {
+              id: taskId,
+              role: req.role,
+              title: req.title,
+              instruction: req.instruction,
+              dependsOn: [],
+              workspace: req.workspace ?? roleTemplate?.defaultWorkspace ?? "isolated",
+              acceptance:
+                req.acceptance && req.acceptance.length > 0
+                  ? [...req.acceptance]
+                  : [`Complete recruited task: ${req.title}`],
+              priority: "medium"
+            };
+            plan.tasks.push(spec);
+            messageBus.registerPeer({
+              taskId: spec.id,
+              role: spec.role,
+              title: spec.title,
+              status: "queued"
+            });
+
+            const entry: RecruitedTaskEntry = {
+              spec,
+              status: activeRecruitedCount < this.#maxConcurrency ? "running" : "queued",
+              promise: Promise.resolve({
+                taskId,
+                status: "done",
+                summary: "",
+                changedFiles: [],
+                artifacts: [],
+                tests: [],
+                blockers: []
+              })
+            };
+            const willQueue = activeRecruitedCount >= this.#maxConcurrency;
+
+            entry.promise = (async (): Promise<TaskResult> => {
+              await acquireRecruitSlot();
+              try {
+                entry.status = "running";
+                messageBus.updatePeerStatus(spec.id, "running");
+                await this.#store?.updateTask(runId, spec.id, "running");
+                await context.emit({
+                  type: "task.started",
+                  runId,
+                  taskId: spec.id,
+                  role: spec.role
+                });
+                await context.emit({
+                  type: "task.status",
+                  runId,
+                  taskId: spec.id,
+                  status: "running"
+                });
+
+                const taskResult = await this.#executeTaskWithRetries(
+                  spec,
+                  plan,
+                  context,
+                  runSignal,
+                  recruitReviewCounter,
+                  collectedReviews,
+                  recruitSeenDirectives,
+                  effectiveReviewPolicy
+                );
+
+                deliverPeerDirectives(
+                  spec.id,
+                  taskResult.summary,
+                  context,
+                  recruitSeenDirectives
+                );
+                sharedBoard.withdrawAllByOwner(
+                  spec.id,
+                  taskResult.status === "done" ? "completed" : "withdrawn",
+                  `Task ${spec.id} finished (${taskResult.status})`
+                );
+
+                entry.result = taskResult;
+                entry.status = retiredTasks.has(spec.id)
+                  ? "retired"
+                  : taskResult.status;
+                const taskStatus = taskStatusFromResult(taskResult);
+                messageBus.updatePeerStatus(spec.id, taskStatus);
+                await this.#store?.saveResult(runId, taskResult);
+                await this.#store?.updateTask(runId, spec.id, taskStatus);
+                await context.emit({
+                  type: "task.finished",
+                  runId,
+                  taskId: spec.id,
+                  result: taskResult
+                });
+                await context.emit({
+                  type: "task.status",
+                  runId,
+                  taskId: spec.id,
+                  status: taskStatus
+                });
+                return taskResult;
+              } catch (error) {
+                const failed: TaskResult = {
+                  taskId: spec.id,
+                  status: runSignal.aborted ? "cancelled" : "failed",
+                  summary: "",
+                  changedFiles: [],
+                  artifacts: [],
+                  tests: [],
+                  blockers: [errorMessage(error)]
+                };
+                sharedBoard.withdrawAllByOwner(spec.id, "withdrawn", "Task errored");
+                entry.result = failed;
+                entry.status = failed.status;
+                return failed;
+              } finally {
+                releaseRecruitSlot();
+              }
+            })();
+
+            recruitedEntries.set(taskId, entry);
+            return {
+              ok: true,
+              taskId,
+              status: willQueue ? "queued" : "recruited",
+              role: spec.role,
+              depth: nextDepth,
+              activeWorkers: activeRecruitedCount
+            };
+          },
+          awaitTask: async (
+            taskId: string,
+            waitMs = 0
+          ): Promise<AwaitRecruitResponse> => {
+            const entry = recruitedEntries.get(taskId);
+            if (!entry) {
+              return { found: false, taskId, status: "failed" };
+            }
+            if (!entry.result && waitMs > 0) {
+              await Promise.race([
+                entry.promise.then(() => undefined),
+                new Promise<void>((resolveWait) => setTimeout(resolveWait, waitMs))
+              ]);
+            }
+            return {
+              found: true,
+              taskId,
+              status: entry.status,
+              ...(entry.result ? { result: entry.result } : {})
+            };
+          },
+          retire: async (
+            taskId: string,
+            retireSummary: string,
+            withdrawClaims = true
+          ): Promise<RetireResponse> => {
+            retiredTasks.add(taskId);
+            const withdrawnClaims = withdrawClaims
+              ? sharedBoard.withdrawAllByOwner(taskId, "completed", "Retired cleanly")
+              : 0;
+            if (retireSummary.trim().length > 0) {
+              try {
+                sharedBoard.postNote({
+                  authorTaskId: taskId,
+                  kind: "discovery",
+                  topic: `Retired ${taskId}`,
+                  content: retireSummary.trim()
+                });
+              } catch {
+                // Non-fatal if board note limit is reached.
+              }
+            }
+            const entry = recruitedEntries.get(taskId);
+            if (entry) entry.status = "retired";
+            return {
+              ok: true,
+              taskId,
+              withdrawnClaims,
+              summary: retireSummary.trim()
+            };
+          }
+        }
+      : undefined;
+
+    const drainRecruitedTasks = async (): Promise<TaskResult[]> => {
+      const drained: TaskResult[] = [];
+      const visited = new Set<string>();
+      while (true) {
+        const pending: Array<[string, RecruitedTaskEntry]> = [];
+        for (const [id, entry] of recruitedEntries.entries()) {
+          if (!visited.has(id)) pending.push([id, entry]);
+        }
+        if (pending.length === 0) break;
+        for (const [id] of pending) visited.add(id);
+        const batch = await Promise.all(pending.map(([, entry]) => entry.promise));
+        drained.push(...batch);
+      }
+      return drained;
+    };
+
     const ensureP2pMcpStarted = async (taskCount: number): Promise<void> => {
       const shouldStart =
+        effectiveSelfManage ||
         effectiveEnableP2pMcp === true ||
         (effectiveEnableP2pMcp !== false && taskCount > 1);
       if (!shouldStart || p2pMcpServer) return;
       const server = new TeamP2pMcpServer({
         runId,
         messageBus,
+        sharedBoard,
+        ...(recruiter ? { recruiter } : {}),
         now: () => this.#now()
       });
       const started = await server.start();
       p2pMcpServer = server;
-      context.p2pMcp = { url: started.url, token: started.token };
+      context.p2pMcp = {
+        url: started.url,
+        token: started.token,
+        hasSharedBoard: true,
+        ...(recruiter ? { hasRecruitment: true } : {})
+      };
     };
 
     try {
@@ -396,6 +743,9 @@ export class Orchestrator {
 
         await this.#store?.savePlan(runId, plan);
         await context.emit({ type: "plan.created", runId, tasks: plan.tasks });
+        for (const task of plan.tasks) {
+          taskDepths.set(task.id, 0);
+        }
         this.#registerPeers(plan, messageBus);
         await ensureP2pMcpStarted(plan.tasks.length);
         await this.#setRunStatus(context, "executing");
@@ -406,7 +756,8 @@ export class Orchestrator {
           collectedReviews,
           effectiveReviewPolicy
         );
-        results = scheduled.results;
+        const recruitedResults = await drainRecruitedTasks();
+        results = [...scheduled.results, ...recruitedResults];
 
         // A revision is only attempted after the first plan actually produced a
         // failed/blocked result. A successful first plan is finalized directly.
@@ -439,7 +790,8 @@ export class Orchestrator {
               collectedReviews,
               effectiveReviewPolicy
             );
-            results = scheduled.results;
+            const revisedRecruited = await drainRecruitedTasks();
+            results = [...scheduled.results, ...revisedRecruited];
           }
         }
 
@@ -615,6 +967,11 @@ export class Orchestrator {
         },
         onTaskFinish: async (task, result) => {
           deliverPeerDirectives(task.id, result.summary, context, seenDirectives);
+          context.sharedBoard?.withdrawAllByOwner(
+            task.id,
+            result.status === "done" ? "completed" : "withdrawn",
+            `Task ${task.id} finished (${result.status})`
+          );
           completedResults.set(task.id, result);
           const taskStatus = taskStatusFromResult(result);
           context.messageBus?.updatePeerStatus(task.id, taskStatus);

@@ -14,6 +14,7 @@ import type { SessionManager } from "../session/manager.js";
 import type { StoredMemory, StoredSessionMessage } from "../storage/store.js";
 import type { RecordUsageInput, RunBudgetTracker } from "./budget.js";
 import type { RoleRegistry } from "./roles.js";
+import type { SharedBoard } from "./shared-board.js";
 
 export interface RunContext {
   runId: string;
@@ -35,6 +36,7 @@ export interface RunContext {
   recordUsage?: (input: RecordUsageInput) => void;
   budget?: RunBudgetTracker;
   messageBus?: WorkerMessageBus;
+  sharedBoard?: SharedBoard;
   p2pMcp?: TeamP2pMcpEndpoint;
 }
 
@@ -103,11 +105,15 @@ export interface OrchestratorOptions {
   memories?: MemoryManager;
   maxConcurrency?: number;
   maxRetries?: number;
+  maxNestedDepth?: number;
+  maxRecruitedTasks?: number;
   stallTimeoutMs?: number;
   runBudgetUSD?: number;
   reviewPolicy?: ReviewPolicy;
   fastPath?: boolean;
+  selfManage?: boolean;
   messageBus?: WorkerMessageBus;
+  sharedBoard?: SharedBoard;
   roles?: RoleRegistry;
   enableP2pMcp?: boolean;
   now?: () => Date;
