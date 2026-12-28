@@ -204,7 +204,7 @@ def build_programbench_ateam_command(
     max_concurrency: int = 4,
     max_retries: int = 2,
     timeout_seconds: int = 3600,
-    workspace: str = "isolated",
+    workspace: str = "shared",
     verbose: bool = False,
 ) -> list[str]:
     cmd = shlex.split(ateam_bin) + [
@@ -289,12 +289,14 @@ def _run_docker(
     check: bool = True,
     capture: bool = True,
     input_bytes: bytes | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["docker", *args],
         check=check,
         capture_output=capture,
         input=input_bytes,
+        timeout=timeout,
     )
 
 
@@ -336,7 +338,7 @@ def run_programbench_task(
     self_manage: bool = True,
     max_concurrency: int = 4,
     max_retries: int = 2,
-    workspace: str = "isolated",
+    workspace: str = "shared",
     pull_image: bool = True,
     keep_container: bool = False,
     codex_home: Path | None = None,
@@ -357,70 +359,60 @@ def run_programbench_task(
     stderr_path = task_out_dir / "ateam-stderr.log"
 
     effective_timeout = max(60, timeout_seconds - 60)
-    workdir = PROGRAMBENCH_DEFAULT_WORKDIR
-    prompt_text = build_programbench_prompt(
-        instance_id,
-        workdir,
-        self_manage=self_manage,
-        extra_instructions=extra_instructions,
-    )
-    ateam_argv = build_programbench_ateam_command(
-        prompt_file="/tmp/ateam-pb-prompt.txt",
-        cwd=workdir,
-        trace_file="/tmp/ateam-pb-trace.jsonl",
-        planner=planner,
-        worker=worker,
-        reviewer=reviewer,
-        planner_model=planner_model,
-        worker_model=worker_model,
-        disable_reviewer=disable_reviewer,
-        review_policy=review_policy,
-        fast_path=fast_path,
-        direct_worker=direct_worker,
-        self_manage=self_manage,
-        max_concurrency=max_concurrency,
-        max_retries=max_retries,
-        timeout_seconds=effective_timeout,
-        workspace=workspace,
-        verbose=verbose,
-    )
-    ateam_cmd = " ".join(shlex.quote(part) for part in ateam_argv)
-    # ProgramBench strictly forbids internet access during inference:
-    # allow_package_proxy=False keeps HTTP_PROXY/HTTPS_PROXY unset.
-    env_setup = build_container_env_setup(
-        env=os.environ,
-        env_vars=DEFAULT_PASSTHROUGH_ENV_VARS,
-        allow_package_proxy=False,
-        runtime_dir=CONTAINER_RUNTIME_DIR,
-        ateam_home=CONTAINER_ATEAM_HOME,
-        codex_home=CONTAINER_CODEX_HOME,
-        codex_agent_mode="agent-full-access",
-    )
-    bounded_cmd = wrap_command_with_hard_timeout(ateam_cmd, effective_timeout + 30)
-    tar_cmd = build_submission_tar_command(workdir, "/tmp/submission.tar.gz")
-
-    plan_payload: dict[str, Any] = {
-        "instance_id": instance_id,
-        "image": image,
-        "workdir": workdir,
-        "timeout_seconds": timeout_seconds,
-        "effective_ateam_timeout": effective_timeout,
-        "self_manage": self_manage,
-        "max_concurrency": max_concurrency,
-        "workspace": workspace,
-        "submission_path": str(submission_path),
-        "ateam_command": ateam_argv,
-        "container_env_setup": env_setup,
-        "submission_tar_cmd": tar_cmd,
-    }
-    if dry_run:
-        return {"dry_run": True, **plan_payload}
-
-    started = time.monotonic()
     uses_codex = any(
         r in (None, "codex")
         for r in (planner, worker, None if disable_reviewer else reviewer)
     )
+
+    if dry_run:
+        workdir = PROGRAMBENCH_DEFAULT_WORKDIR
+        ateam_argv = build_programbench_ateam_command(
+            prompt_file="/tmp/ateam-pb-prompt.txt",
+            cwd=workdir,
+            trace_file="/tmp/ateam-pb-trace.jsonl",
+            planner=planner,
+            worker=worker,
+            reviewer=reviewer,
+            planner_model=planner_model,
+            worker_model=worker_model,
+            disable_reviewer=disable_reviewer,
+            review_policy=review_policy,
+            fast_path=fast_path,
+            direct_worker=direct_worker,
+            self_manage=self_manage,
+            max_concurrency=max_concurrency,
+            max_retries=max_retries,
+            timeout_seconds=effective_timeout,
+            workspace=workspace,
+            verbose=verbose,
+        )
+        env_setup = build_container_env_setup(
+            env=os.environ,
+            env_vars=DEFAULT_PASSTHROUGH_ENV_VARS,
+            allow_package_proxy=False,
+            runtime_dir=CONTAINER_RUNTIME_DIR,
+            ateam_home=CONTAINER_ATEAM_HOME,
+            codex_home=CONTAINER_CODEX_HOME if uses_codex else None,
+            codex_agent_mode="agent-full-access" if uses_codex else None,
+        )
+        tar_cmd = build_submission_tar_command(workdir, "/tmp/submission.tar.gz")
+        return {
+            "dry_run": True,
+            "instance_id": instance_id,
+            "image": image,
+            "workdir": workdir,
+            "timeout_seconds": timeout_seconds,
+            "effective_ateam_timeout": effective_timeout,
+            "self_manage": self_manage,
+            "max_concurrency": max_concurrency,
+            "workspace": workspace,
+            "submission_path": str(submission_path),
+            "ateam_command": ateam_argv,
+            "container_env_setup": env_setup,
+            "submission_tar_cmd": tar_cmd,
+        }
+
+    started = time.monotonic()
     bundle_path = ensure_runtime_bundle(include_codex_acp=uses_codex)
 
     if pull_image:
@@ -473,6 +465,7 @@ def run_programbench_task(
         _run_docker(["exec", container_name, "chmod", "-R", "a+rX", CONTAINER_RUNTIME_DIR])
 
         # 2. Inject sanitized Codex config (web_search disabled, no Guardian Review)
+        injected_codex_home = False
         if uses_codex:
             codex_tar = build_sanitized_codex_home_tar(
                 source_codex_home=codex_home,
@@ -484,6 +477,7 @@ def run_programbench_task(
                     input_bytes=codex_tar,
                 )
                 _run_docker(["exec", container_name, "chmod", "700", CONTAINER_CODEX_HOME])
+                injected_codex_home = True
 
         # 3. Sinkhole search engines inside container
         sinkhole_cmd = build_hosts_sinkhole_command(SEARCH_ENGINE_SINKHOLE_HOSTS)
@@ -520,15 +514,36 @@ def run_programbench_task(
             workspace=workspace,
             verbose=verbose,
         )
+        # ProgramBench strictly forbids internet access during inference:
+        # allow_package_proxy=False keeps HTTP_PROXY/HTTPS_PROXY unset.
+        env_setup = build_container_env_setup(
+            env=os.environ,
+            env_vars=DEFAULT_PASSTHROUGH_ENV_VARS,
+            allow_package_proxy=False,
+            runtime_dir=CONTAINER_RUNTIME_DIR,
+            ateam_home=CONTAINER_ATEAM_HOME,
+            codex_home=CONTAINER_CODEX_HOME if injected_codex_home else None,
+            codex_agent_mode="agent-full-access" if uses_codex else None,
+        )
         live_cmd = " ".join(shlex.quote(p) for p in ateam_argv_live)
         live_bounded = wrap_command_with_hard_timeout(live_cmd, effective_timeout + 30)
         shell_script = "; ".join(env_setup) + f"; {live_bounded} > /tmp/ateam-pb-summary.json"
-        exec_proc = _run_docker(
-            ["exec", container_name, "bash", "-lc", shell_script],
-            check=False,
-        )
-        if exec_proc.stderr:
-            stderr_path.write_bytes(exec_proc.stderr)
+        host_timeout = effective_timeout + 120
+        try:
+            exec_proc = _run_docker(
+                ["exec", container_name, "bash", "-lc", shell_script],
+                check=False,
+                timeout=host_timeout,
+            )
+            exec_rc = exec_proc.returncode
+            if exec_proc.stderr:
+                stderr_path.write_bytes(exec_proc.stderr)
+        except subprocess.TimeoutExpired as exc:
+            exec_rc = 124
+            err_bytes = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", "replace")
+            stderr_path.write_bytes(
+                err_bytes + f"\n[programbench-runner] Container exec hard timeout after {host_timeout}s\n".encode("utf-8")
+            )
 
         # 6. Salvage trace, summary, and package official submission.tar.gz
         _docker_cp_from_container(container_name, "/tmp/ateam-pb-trace.jsonl", trace_path)
@@ -558,9 +573,9 @@ def run_programbench_task(
             "instance_id": instance_id,
             "image": image,
             "workdir": workdir,
-            "exit_code": exec_proc.returncode,
+            "exit_code": exec_rc,
             "status": (summary_obj or {}).get(
-                "status", "completed" if exec_proc.returncode == 0 else "failed"
+                "status", "completed" if exec_rc == 0 else "failed"
             ),
             "elapsed_seconds": elapsed_sec,
             "submission_path": str(submission_path),
@@ -615,7 +630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--max-concurrency", type=int, default=4)
     parser.add_argument("--max-retries", type=int, default=2)
-    parser.add_argument("--workspace", default="isolated", choices=("isolated", "shared"))
+    parser.add_argument("--workspace", default="shared", choices=("shared", "isolated"))
     parser.add_argument("--no-pull", action="store_true")
     parser.add_argument("--keep-container", action="store_true")
     parser.add_argument("--codex-home", default=None)

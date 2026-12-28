@@ -238,6 +238,7 @@ async function processPrompt(
         content: [{ type: "text", text: prompt }]
       }
     });
+    if (session.cancelled || session.idleSent) return;
     await client.notify(acp.methods.client.session.update, {
       sessionId: session.id,
       update: {
@@ -245,6 +246,7 @@ async function processPrompt(
         state: "running"
       }
     });
+    if (session.cancelled || session.idleSent) return;
 
     await client.notify(acp.methods.client.session.update, {
       sessionId: session.id,

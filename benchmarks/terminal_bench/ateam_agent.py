@@ -146,14 +146,6 @@ def _parse_optional_int(value: Any) -> int | None:
     return int(value)
 
 
-def _is_localhost_url(value: str) -> bool:
-    lowered = value.strip().lower()
-    return any(
-        host in lowered
-        for host in ("127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0")
-    )
-
-
 def _extract_url_hostname(raw_url: str) -> str | None:
     text = raw_url.strip()
     if not text:
@@ -447,23 +439,25 @@ def detect_tb_task_timeout_seconds(
         else (Path.home() / ".cache" / "terminal-bench",)
     )
     # Match exact task_id or dot/dash normalized container-name variant
-    candidate_ids = [task_id]
+    normalized_task_id = task_id.replace(".", "-")
     for root in roots:
         if not root.exists() or not root.is_dir():
             continue
-        for cid in candidate_ids:
-            direct = root / cid / "task.yaml"
-            if direct.is_file():
-                parsed = _parse_task_yaml_agent_timeout(direct)
-                if parsed is not None:
-                    return parsed
-            for found in root.glob(f"*/*/{cid}/task.yaml"):
+        direct = root / task_id / "task.yaml"
+        if direct.is_file():
+            parsed = _parse_task_yaml_agent_timeout(direct)
+            if parsed is not None:
+                return parsed
+        for pattern in (f"*/*/{task_id}/task.yaml", f"*/{task_id}/task.yaml"):
+            for found in root.glob(pattern):
                 if found.is_file():
                     parsed = _parse_task_yaml_agent_timeout(found)
                     if parsed is not None:
                         return parsed
-            for found in root.glob(f"*/{cid}/task.yaml"):
-                if found.is_file():
+        # Fallback: match dot/dash normalized container-name variant (e.g. sanitize-git-repo-hard -> sanitize-git-repo.hard)
+        for pattern in ("*/*/*/task.yaml", "*/*/task.yaml", "*/task.yaml"):
+            for found in root.glob(pattern):
+                if found.is_file() and found.parent.name.replace(".", "-") == normalized_task_id:
                     parsed = _parse_task_yaml_agent_timeout(found)
                     if parsed is not None:
                         return parsed
@@ -510,16 +504,25 @@ def build_container_cleanup_command(runtime_dir: str = CONTAINER_RUNTIME_DIR) ->
     Clean up any orphaned ATeam / codex-acp / interrupted apt/dpkg processes
     without disturbing completed user daemons (nginx, flask, jupyter, qemu, etc.),
     and repair any interrupted dpkg state so `run-tests.sh` never hits dpkg locks.
+
+    Uses a bracketed first character in the `pkill -f` regex so `sh -c "..."`
+    never matches its own command line and terminates itself prematurely.
     """
-    quoted_runtime = shlex.quote(runtime_dir)
+    if runtime_dir:
+        first_char = runtime_dir[0]
+        rest = re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", runtime_dir[1:])
+        pkill_pattern = f"[{first_char}]{rest}"
+    else:
+        pkill_pattern = "[/]opt/ateam-runtime"
+    quoted_pattern = shlex.quote(pkill_pattern)
     return (
         f"if command -v pkill >/dev/null 2>&1; then "
-        f"pkill -TERM -f {quoted_runtime} 2>/dev/null || true; "
+        f"pkill -TERM -f {quoted_pattern} 2>/dev/null || true; "
         f"pkill -TERM -x apt-get 2>/dev/null || true; "
         f"pkill -TERM -x apt 2>/dev/null || true; "
         f"pkill -TERM -x dpkg 2>/dev/null || true; "
         f"sleep 1; "
-        f"pkill -KILL -f {quoted_runtime} 2>/dev/null || true; "
+        f"pkill -KILL -f {quoted_pattern} 2>/dev/null || true; "
         f"pkill -KILL -x apt-get 2>/dev/null || true; "
         f"pkill -KILL -x apt 2>/dev/null || true; "
         f"pkill -KILL -x dpkg 2>/dev/null || true; "
@@ -771,6 +774,45 @@ def ensure_runtime_bundle(
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
+def sanitize_codex_config_toml(
+    raw: str,
+    *,
+    disable_web_search: bool = True,
+) -> str:
+    """
+    Sanitize a host Codex `config.toml` for headless/container execution.
+    Strips host-only `[mcp_servers.*]`, `[[mcp_servers]]`, `[projects.*]`, and
+    `[tui]` sections (including headers with trailing `#` comments), enforces
+    `sandbox_mode = "danger-full-access"`, `approval_policy = "never"`, and
+    `approvals_reviewer = "user"`, and optionally disables `web_search`.
+    """
+    out_lines: list[str] = []
+    if disable_web_search:
+        out_lines.append('web_search = "disabled"')
+    out_lines.append('sandbox_mode = "danger-full-access"')
+    out_lines.append('approval_policy = "never"')
+    out_lines.append('approvals_reviewer = "user"')
+
+    header_re = re.compile(r"^\s*\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$")
+    skip_section = False
+    for line in raw.splitlines():
+        match = header_re.match(line)
+        if match:
+            sec = match.group(1).strip()
+            skip_section = (
+                sec.startswith("mcp_servers")
+                or sec.startswith("projects")
+                or sec == "tui"
+            )
+        if skip_section:
+            continue
+        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy|approvals_reviewer)\s*=", line):
+            continue
+        out_lines.append(line)
+
+    return "\n".join(out_lines) + "\n"
+
+
 def build_sanitized_codex_home_tar(
     source_codex_home: Path | None = None,
     disable_web_search: bool = True,
@@ -791,31 +833,10 @@ def build_sanitized_codex_home_tar(
     if not config_src.exists():
         return None
 
-    raw = config_src.read_text(encoding="utf-8")
-    out_lines: list[str] = []
-    if disable_web_search:
-        out_lines.append('web_search = "disabled"')
-    out_lines.append('sandbox_mode = "danger-full-access"')
-    out_lines.append('approval_policy = "never"')
-    out_lines.append('approvals_reviewer = "user"')
-
-    skip_section = False
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            sec = stripped[1:-1].strip()
-            skip_section = (
-                sec.startswith("mcp_servers")
-                or sec.startswith("projects")
-                or sec == "tui"
-            )
-        if skip_section:
-            continue
-        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy|approvals_reviewer)\s*=", line):
-            continue
-        out_lines.append(line)
-
-    sanitized_config = ("\n".join(out_lines) + "\n").encode("utf-8")
+    sanitized_config = sanitize_codex_config_toml(
+        config_src.read_text(encoding="utf-8"),
+        disable_web_search=disable_web_search,
+    ).encode("utf-8")
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
@@ -1063,22 +1084,6 @@ class ATeamTerminalBenchAgent(BaseAgent):
         # Default worker/reviewer in ATeam is codex, so assume codex unless all explicit roles are non-codex.
         return any(role in (None, "codex") for role in roles)
 
-    def _collect_env_exports(self, for_container: bool = False) -> str:
-        exports: list[str] = []
-        for var in self.env_vars:
-            val = os.environ.get(var)
-            if not val:
-                continue
-            if for_container and var in PROXY_ENV_KEYS:
-                if not self.allow_package_proxy or _is_localhost_url(val):
-                    continue
-            exports.append(f"export {var}={shlex.quote(val)}")
-        if self.pip_index_url:
-            exports.append(f"export PIP_INDEX_URL={shlex.quote(self.pip_index_url)}")
-        if self.hf_endpoint:
-            exports.append(f"export HF_ENDPOINT={shlex.quote(self.hf_endpoint)}")
-        return "; ".join(exports)
-
     def _bootstrap_container(self, session: Any) -> tuple[str, bool]:
         """
         Ensure `ateam`, `node`, `codex-acp`, and sanitized Codex config are present
@@ -1220,11 +1225,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
                     codex_agent_mode=self.codex_agent_mode if self._uses_codex() else None,
                 )
 
-                grace = (
-                    max(5, min(15, self.timeout_buffer_seconds - 10))
-                    if self.timeout_buffer_seconds > 15
-                    else 15
-                )
+                grace = min(15, max(0, self.timeout_buffer_seconds - 5))
                 hard_cap = effective_timeout + grace
                 bounded_ateam_cmd = wrap_command_with_hard_timeout(ateam_cmd, hard_cap)
                 shell_script = "; ".join(env_setup) + f"; {bounded_ateam_cmd} > {container_summary}"
@@ -1243,12 +1244,26 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 )
                 trace_raw = self._read_container_file(session, container_trace)
             elif hasattr(session, "send_keys"):
-                env_prefix = self._collect_env_exports(for_container=False)
+                env_setup = build_container_env_setup(
+                    env=os.environ,
+                    env_vars=self.env_vars,
+                    allow_package_proxy=self.allow_package_proxy,
+                    package_proxy=self.package_proxy,
+                    bridge_host=self.proxy_bridge_host,
+                    pip_index_url=self.pip_index_url,
+                    hf_endpoint=self.hf_endpoint,
+                    runtime_dir=CONTAINER_RUNTIME_DIR,
+                    ateam_home=CONTAINER_ATEAM_HOME,
+                    codex_home=None,
+                    codex_agent_mode=self.codex_agent_mode if self._uses_codex() else None,
+                )
+                grace = min(15, max(0, self.timeout_buffer_seconds - 5))
+                bounded_ateam_cmd = wrap_command_with_hard_timeout(ateam_cmd, effective_timeout + grace)
                 encoded_prompt = base64.b64encode(effective_instruction.encode("utf-8")).decode("ascii")
                 shell_script = (
                     f"printf %s {shlex.quote(encoded_prompt)} | base64 -d > {container_prompt} && "
-                    f"{(env_prefix + '; ') if env_prefix else ''}"
-                    f"{ateam_cmd} > {container_summary}"
+                    f"{'; '.join(env_setup)}; "
+                    f"{bounded_ateam_cmd} > {container_summary}"
                 )
                 session.send_keys(
                     [shell_script, "Enter"],
@@ -1257,7 +1272,8 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 )
                 summary_raw = self._read_container_file(session, container_summary) or ""
                 trace_raw = self._read_container_file(session, container_trace)
-                exit_code = 0
+                parsed_send = parse_ateam_summary(summary_raw)
+                exit_code = int(parsed_send.get("exitCode", 0)) if parsed_send else 1
             else:
                 raise TypeError(f"Unsupported Terminal-Bench session object: {type(session)!r}")
 

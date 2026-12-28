@@ -359,7 +359,8 @@ class TestResolveEffectiveTimeout(unittest.TestCase):
         self.assertIn("timeout -k 10 345 ateam run --timeout 330", wrapped)
 
         cleanup_cmd = build_container_cleanup_command()
-        self.assertIn("/opt/ateam-runtime", cleanup_cmd)
+        self.assertIn("[/]opt/ateam-runtime", cleanup_cmd)
+        self.assertNotIn("pkill -TERM -f /opt/ateam-runtime", cleanup_cmd)
         self.assertIn("dpkg --configure -a", cleanup_cmd)
         self.assertIn("apt-get", cleanup_cmd)
 

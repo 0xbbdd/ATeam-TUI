@@ -60,7 +60,7 @@ class TestProgramBenchAdapter(unittest.TestCase):
         self.assertIn("--review-policy", cmd)
         self.assertIn("on_demand", cmd)
         self.assertIn("--workspace", cmd)
-        self.assertIn("isolated", cmd)
+        self.assertIn("shared", cmd)
 
         prompt = build_programbench_prompt("jgm__pandoc.5caad90", self_manage=True)
         self.assertIn("board_claim", prompt)

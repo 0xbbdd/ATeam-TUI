@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -30,6 +31,10 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import yaml
+
+
+def _replace_app_path(text: str, app_dir: Path) -> str:
+    return re.sub(r"/app(?=/|[^A-Za-z0-9_-]|$)", lambda _: str(app_dir), text)
 
 
 DEFAULT_TASKS: tuple[str, ...] = (
@@ -105,34 +110,40 @@ def run_pytest_verifier(
     app_dir: Path,
     pytest_bin: str,
     verify_dir: Path,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, int, str]:
     """Run the official `tests/test_outputs.py` with `/app` mapped to `app_dir`."""
     verify_dir.mkdir(parents=True, exist_ok=True)
     src_test = task_dir / "tests" / "test_outputs.py"
     mapped_test = verify_dir / "test_outputs.py"
     raw = src_test.read_text(encoding="utf-8")
-    mapped = raw.replace("/app", str(app_dir))
+    mapped = _replace_app_path(raw, app_dir)
     mapped_test.write_text(mapped, encoding="utf-8")
 
-    proc = subprocess.run(
-        [pytest_bin, "-rA", str(mapped_test)],
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    return proc.returncode == 0, proc.returncode, output
+    try:
+        proc = subprocess.run(
+            [pytest_bin, "-rA", str(mapped_test)],
+            cwd=str(app_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        return proc.returncode == 0, proc.returncode, output
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return False, 124, f"{out}\n{err}\n[pytest] timed out after 90s"
 
 
 def parse_json_object(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if not text:
-        return {}
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from benchmarks.terminal_bench.ateam_agent import parse_ateam_summary
+
+    return parse_ateam_summary(raw) or {}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -184,7 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         try:
             agent_cwd = provision_task_workspace(task_id, task_dir, app_dir)
-            instruction = raw_instruction.replace("/app", str(app_dir))
+            instruction = _replace_app_path(raw_instruction, app_dir)
             prompt_file = logs_dir / f"{task_id}.prompt.txt"
             prompt_file.write_text(instruction, encoding="utf-8")
 
@@ -220,17 +231,27 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             print(f"[{idx}/{len(args.tasks)}] {task_id} ({difficulty}/{category}): running...", flush=True)
             t0 = time.monotonic()
-            proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            run_timeout = max(60, int(args.timeout) + 120)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=run_timeout)
+                proc_rc, proc_stdout, proc_stderr = proc.returncode, proc.stdout, proc.stderr
+            except subprocess.TimeoutExpired as exc:
+                proc_rc = 124
+                proc_stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                proc_stderr = (
+                    (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+                    + f"\n[local-tb] Hard timeout after {run_timeout}s\n"
+                )
             elapsed_s = round(time.monotonic() - t0, 2)
 
-            if proc.stderr:
-                (logs_dir / f"{task_id}.stderr.log").write_text(proc.stderr, encoding="utf-8")
-            (logs_dir / f"{task_id}.summary.json").write_text(proc.stdout, encoding="utf-8")
-            summary = parse_json_object(proc.stdout)
+            if proc_stderr:
+                (logs_dir / f"{task_id}.stderr.log").write_text(proc_stderr, encoding="utf-8")
+            (logs_dir / f"{task_id}.summary.json").write_text(proc_stdout, encoding="utf-8")
+            summary = parse_json_object(proc_stdout)
             metrics = summary.get("metrics") or {}
 
             passed, pytest_rc, pytest_out = run_pytest_verifier(
-                task_dir, app_dir, args.pytest_bin, verify_dir
+                task_dir, app_dir, args.pytest_bin, verify_dir, env=env
             )
             (logs_dir / f"{task_id}.pytest.log").write_text(pytest_out, encoding="utf-8")
 
@@ -240,8 +261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "category": category,
                 "passed": passed,
                 "pytest_exit_code": pytest_rc,
-                "ateam_status": summary.get("status", "failed" if proc.returncode != 0 else "completed"),
-                "ateam_exit_code": proc.returncode,
+                "ateam_status": summary.get("status", "failed" if proc_rc != 0 else "completed"),
+                "ateam_exit_code": proc_rc,
                 "elapsed_seconds": elapsed_s,
                 "plan_tasks": metrics.get("planTaskCount", 0),
                 "tool_calls": metrics.get("toolCallsStarted", 0),

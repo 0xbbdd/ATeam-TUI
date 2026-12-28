@@ -234,10 +234,16 @@ def ensure_repo_cache(repo: str, repo_cache: Path) -> Path:
     with _repo_lock(repo):
         if not bare_dir.exists():
             url = f"https://github.com/{repo}.git"
-            subprocess.run(
-                ["git", "clone", "--bare", url, str(bare_dir)],
-                check=True,
-            )
+            tmp_dir = repo_cache / f".{safe_name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+            try:
+                subprocess.run(
+                    ["git", "clone", "--bare", url, str(tmp_dir)],
+                    check=True,
+                )
+                os.replace(tmp_dir, bare_dir)
+            except Exception:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
     return bare_dir
 
 
@@ -353,32 +359,17 @@ def write_sanitized_codex_home(
     dest_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(dest_dir, 0o700)
 
-    raw = config_src.read_text(encoding="utf-8")
-    out_lines: list[str] = []
-    if disable_web_search:
-        out_lines.append('web_search = "disabled"')
-    out_lines.append('sandbox_mode = "danger-full-access"')
-    out_lines.append('approval_policy = "never"')
-    out_lines.append('approvals_reviewer = "user"')
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from benchmarks.terminal_bench.ateam_agent import sanitize_codex_config_toml
 
-    skip_section = False
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            sec = stripped[1:-1].strip()
-            skip_section = (
-                sec.startswith("mcp_servers")
-                or sec.startswith("projects")
-                or sec == "tui"
-            )
-        if skip_section:
-            continue
-        if re.match(r"^\s*(web_search|sandbox_mode|approval_policy|approvals_reviewer)\s*=", line):
-            continue
-        out_lines.append(line)
-
+    sanitized = sanitize_codex_config_toml(
+        config_src.read_text(encoding="utf-8"),
+        disable_web_search=disable_web_search,
+    )
     cfg_dst = dest_dir / "config.toml"
-    cfg_dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    cfg_dst.write_text(sanitized, encoding="utf-8")
     os.chmod(cfg_dst, 0o600)
 
     for fname in ("cc-switch-model-catalog.json", "auth.json", "models.json"):
@@ -420,9 +411,24 @@ def run_instance_local(
             diff_file=diff_file,
             args=args,
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        local_timeout = max(60, int(args.timeout) + 120)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=local_timeout)
+            rc, stdout_text, stderr_text = proc.returncode, proc.stdout, proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr_text = (
+                (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+                + f"\n[local-runner] Hard timeout after {local_timeout}s\n"
+            )
         patch = diff_file.read_text(encoding="utf-8") if diff_file.exists() else ""
-        return proc.returncode, proc.stdout, proc.stderr, patch
+        if not patch.strip():
+            fallback = subprocess.run(["git", "diff", "HEAD"], cwd=str(work_dir), capture_output=True, text=True)
+            if fallback.returncode == 0 and fallback.stdout.strip():
+                patch = fallback.stdout
+                diff_file.write_text(patch, encoding="utf-8")
+        return rc, stdout_text, stderr_text, patch
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
@@ -453,6 +459,7 @@ def run_instance_sandbox(
 
     work_dir = Path(tempfile.mkdtemp(prefix=f"swebench-sbx-repo-{instance_id}-"))
     io_dir = Path(tempfile.mkdtemp(prefix=f"swebench-sbx-io-{instance_id}-"))
+    container_name: str | None = None
     try:
         with _repo_lock(repo):
             prepare_clean_repo_snapshot(bare_repo, base_commit, work_dir)
@@ -521,8 +528,11 @@ def run_instance_sandbox(
             "NO_PROXY",
         ):
             val = os.environ.get(env_key)
-            if val and not _is_localhost_url(val):
-                docker_cmd.extend(["-e", env_key])
+            if not val:
+                continue
+            if env_key.endswith("_BASE_URL") and _is_localhost_url(val):
+                continue
+            docker_cmd.extend(["-e", env_key])
 
         docker_cmd.extend([args.sandbox_image, "bash", "-lc", inner_shell])
 
@@ -554,6 +564,8 @@ def run_instance_sandbox(
         diff_file.write_text(patch, encoding="utf-8")
         return rc, stdout_text, stderr_text, patch
     finally:
+        if container_name:
+            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
         shutil.rmtree(work_dir, ignore_errors=True)
         shutil.rmtree(io_dir, ignore_errors=True)
 
@@ -576,6 +588,7 @@ def run_instance_docker(
     )
     ensure_docker_image(image)
     io_dir = Path(tempfile.mkdtemp(prefix=f"swebench-docker-{instance_id}-"))
+    container_name: str | None = None
     try:
         shutil.copy2(prompt_file, io_dir / "prompt.txt")
         codex_dir = io_dir / "codex-home"
@@ -584,7 +597,7 @@ def run_instance_docker(
             source_codex_home=Path(args.codex_home).expanduser() if args.codex_home else None,
             disable_web_search=True,
         )
-        ateam_bin = "/opt/ateam-runtime/bin/ateam" if runtime_dir is not None else args.docker_ateam_bin
+        ateam_bin = args.docker_ateam_bin or ("/opt/ateam-runtime/bin/ateam" if runtime_dir is not None else "ateam")
         container_cmd = build_ateam_command(
             ateam_bin=ateam_bin,
             prompt_file=Path("/ateam-io/prompt.txt"),
@@ -649,8 +662,11 @@ def run_instance_docker(
             "NO_PROXY",
         ):
             val = os.environ.get(env_key)
-            if val and not _is_localhost_url(val):
-                docker_cmd.extend(["-e", env_key])
+            if not val:
+                continue
+            if env_key.endswith("_BASE_URL") and _is_localhost_url(val):
+                continue
+            docker_cmd.extend(["-e", env_key])
         docker_cmd.extend([image, "bash", "-lc", inner_shell])
 
         try:
@@ -662,6 +678,21 @@ def run_instance_docker(
             )
             rc, stdout_text, stderr_text = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
+            subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    container_name,
+                    "sh",
+                    "-c",
+                    "if [ ! -s /ateam-io/patch.diff ]; then git -C /testbed diff HEAD > /ateam-io/patch.diff 2>/dev/null || true; fi; "
+                    "rm -rf /opt/ateam-codex-home/* >/dev/null 2>&1 || true; "
+                    "chmod -R a+rwx /ateam-io >/dev/null 2>&1 || true",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
             subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
             rc = 124
             stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -677,7 +708,8 @@ def run_instance_docker(
             diff_file.write_text(patch, encoding="utf-8")
         return rc, stdout_text, stderr_text, patch
     finally:
-        subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
+        if container_name:
+            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True)
         shutil.rmtree(io_dir, ignore_errors=True)
 
 
@@ -699,14 +731,12 @@ def read_completed_instance_ids(predictions_path: Path) -> set[str]:
 
 
 def parse_json_summary(raw: str) -> dict[str, Any]:
-    text = raw.strip()
-    if not text:
-        return {}
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from benchmarks.terminal_bench.ateam_agent import parse_ateam_summary
+
+    return parse_ateam_summary(raw) or {}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -733,7 +763,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repo-cache", default="~/.cache/ateam-swebench/repos", help="Bare git repo cache")
     parser.add_argument("--runtime-cache", default="~/.cache/ateam-tb", help="Cache dir for extracted ATeam sandbox/docker runtime")
     parser.add_argument("--ateam-bin", default="ateam", help="Local ateam CLI command (e.g. 'ateam' or 'node dist/cli/index.js')")
-    parser.add_argument("--docker-ateam-bin", default="ateam", help="ateam CLI command inside Docker container")
+    parser.add_argument("--docker-ateam-bin", default=None, help="Explicit ateam CLI command inside Docker container (defaults to mounted /opt/ateam-runtime/bin/ateam)")
     parser.add_argument("--docker-ateam-mount", default=None, help="Host ATeam repo path mounted to /opt/ateam")
     parser.add_argument(
         "--docker-image-template",
@@ -828,7 +858,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             preview_bin = (
                 "/opt/ateam-runtime/bin/ateam"
                 if args.mode == "sandbox"
-                else (args.ateam_bin if args.mode == "local" else args.docker_ateam_bin)
+                else (
+                    args.ateam_bin
+                    if args.mode == "local"
+                    else (args.docker_ateam_bin or "/opt/ateam-runtime/bin/ateam")
+                )
             )
             preview_cmd = build_ateam_command(
                 ateam_bin=preview_bin,
@@ -982,7 +1016,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"    --max_workers 2 \\\n"
             f"    --run_id {out_dir.name}"
         )
-    return 0
+    return 1 if remaining_queue else 0
 
 
 if __name__ == "__main__":

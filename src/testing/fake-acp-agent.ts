@@ -53,6 +53,14 @@ function fakeTeamResponse(prompt: string): string | undefined {
       finalization: { instruction: "Summarize the result", reviewerRequired: false }
     }) + "\n```";
   }
+  if (prompt.includes("You are the ATeam reviewer")) {
+    return "```json\n" + JSON.stringify({
+      taskId: "t1",
+      approved: true,
+      summary: "Fake review approved",
+      issues: []
+    }) + "\n```";
+  }
   if (prompt.includes("You are an ATeam")) {
     return "```json\n" + JSON.stringify({
       taskId: "t1",
@@ -62,14 +70,6 @@ function fakeTeamResponse(prompt: string): string | undefined {
       artifacts: [],
       tests: [{ command: "fake-check", status: "passed" }],
       blockers: []
-    }) + "\n```";
-  }
-  if (prompt.includes("You are the ATeam reviewer")) {
-    return "```json\n" + JSON.stringify({
-      taskId: "t1",
-      approved: true,
-      summary: "Fake review approved",
-      issues: []
     }) + "\n```";
   }
   if (prompt.includes("Produce a concise final answer")) {
