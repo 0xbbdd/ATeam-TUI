@@ -114,10 +114,15 @@ _LOCALHOST_HOSTNAMES: frozenset[str] = frozenset(
     {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 )
 _VALID_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+_MAX_AGENT_TIMEOUT_RE = re.compile(
+    r"^\s*max_agent_timeout_sec\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$",
+    re.MULTILINE,
+)
 
 CONTAINER_RUNTIME_DIR = "/opt/ateam-runtime"
 CONTAINER_ATEAM_HOME = "/opt/ateam-home"
 CONTAINER_CODEX_HOME = "/opt/ateam-codex-home"
+SHORT_TIME_BUDGET_THRESHOLD_SECONDS = 360
 
 _BUNDLE_THREAD_LOCK = threading.Lock()
 
@@ -368,6 +373,162 @@ def build_container_env_setup(
         lines.append(f"export {var}={shlex.quote(val)}")
 
     return lines
+
+
+def _extract_task_id_from_context(
+    session: Any,
+    logging_dir: Path | None = None,
+) -> str | None:
+    if logging_dir is not None:
+        resolved = Path(logging_dir)
+        # Terminal-Bench layout: .../<task_id>/<task_id>.<attempt>.<run_id>/agent-logs
+        if resolved.name == "agent-logs" and len(resolved.parents) >= 2:
+            candidate = resolved.parents[1].name.strip()
+            if candidate:
+                return candidate
+        # Fallback: inspect trial folder name `<task_id>.<n>-of-<m>.<run_id>`
+        parent_name = resolved.parent.name if resolved.name == "agent-logs" else resolved.name
+        match = re.match(r"^(.+?)\.\d+-of-\d+\.", parent_name)
+        if match:
+            return match.group(1)
+
+    container = getattr(session, "container", None)
+    cname = getattr(container, "name", None)
+    if isinstance(cname, str) and cname.strip():
+        cleaned = cname.strip().lstrip("/")
+        match = re.match(r"^(.+?)-\d+-of-\d+-", cleaned)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _parse_task_yaml_agent_timeout(task_yaml_path: Path) -> float | None:
+    try:
+        content = task_yaml_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _MAX_AGENT_TIMEOUT_RE.search(content)
+    if not match:
+        return None
+    try:
+        val = float(match.group(1))
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def detect_tb_task_timeout_seconds(
+    session: Any,
+    logging_dir: Path | None = None,
+    dataset_cache_dirs: Sequence[Path] | None = None,
+) -> float | None:
+    """
+    Detect Terminal-Bench's per-task `max_agent_timeout_sec` from session
+    attributes or (when `TmuxSession` omits task config) from the cached
+    `<task_id>/task.yaml` file.
+    """
+    for attr in ("max_agent_timeout_sec", "agent_timeout_sec", "timeout_sec"):
+        val = getattr(session, attr, None)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    task_cfg = getattr(session, "task_config", None) or getattr(session, "_task_config", None)
+    if task_cfg is not None:
+        val = getattr(task_cfg, "max_agent_timeout_sec", None)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+
+    task_id = _extract_task_id_from_context(session, logging_dir)
+    if not task_id:
+        return None
+
+    roots = (
+        tuple(Path(p).expanduser() for p in dataset_cache_dirs)
+        if dataset_cache_dirs is not None
+        else (Path.home() / ".cache" / "terminal-bench",)
+    )
+    # Match exact task_id or dot/dash normalized container-name variant
+    candidate_ids = [task_id]
+    for root in roots:
+        if not root.exists() or not root.is_dir():
+            continue
+        for cid in candidate_ids:
+            direct = root / cid / "task.yaml"
+            if direct.is_file():
+                parsed = _parse_task_yaml_agent_timeout(direct)
+                if parsed is not None:
+                    return parsed
+            for found in root.glob(f"*/*/{cid}/task.yaml"):
+                if found.is_file():
+                    parsed = _parse_task_yaml_agent_timeout(found)
+                    if parsed is not None:
+                        return parsed
+            for found in root.glob(f"*/{cid}/task.yaml"):
+                if found.is_file():
+                    parsed = _parse_task_yaml_agent_timeout(found)
+                    if parsed is not None:
+                        return parsed
+    return None
+
+
+def build_time_budget_prompt(
+    instruction: str,
+    effective_timeout: int,
+    threshold_seconds: int = SHORT_TIME_BUDGET_THRESHOLD_SECONDS,
+) -> str:
+    """
+    Append a concise time-budget pacing note for short-deadline tasks so the
+    worker converges on a verified end-to-end solution before TB's cutoff.
+    """
+    if effective_timeout <= 0 or effective_timeout > threshold_seconds:
+        return instruction
+    note = (
+        f"\n\n[Time Budget Notice: You have ~{effective_timeout}s before this task times out. "
+        "Prioritize a working end-to-end solution and verify all explicit deliverables early "
+        "rather than over-exploring or running slow redundant builds.]"
+    )
+    return instruction.rstrip() + note
+
+
+def wrap_command_with_hard_timeout(cmd: str, hard_timeout_seconds: int) -> str:
+    """
+    Wrap a shell command with `timeout -k 10` (or plain `timeout` on minimal
+    busybox) when available so container processes cannot outlive TB's agent
+    timeout and leak into subsequent test commands.
+    """
+    cap = max(30, int(hard_timeout_seconds))
+    return (
+        f"if timeout -k 1 1 true >/dev/null 2>&1; then "
+        f"timeout -k 10 {cap} {cmd}; "
+        f"elif command -v timeout >/dev/null 2>&1; then "
+        f"timeout {cap} {cmd}; "
+        f"else {cmd}; fi"
+    )
+
+
+def build_container_cleanup_command(runtime_dir: str = CONTAINER_RUNTIME_DIR) -> str:
+    """
+    Clean up any orphaned ATeam / codex-acp / interrupted apt/dpkg processes
+    without disturbing completed user daemons (nginx, flask, jupyter, qemu, etc.),
+    and repair any interrupted dpkg state so `run-tests.sh` never hits dpkg locks.
+    """
+    quoted_runtime = shlex.quote(runtime_dir)
+    return (
+        f"if command -v pkill >/dev/null 2>&1; then "
+        f"pkill -TERM -f {quoted_runtime} 2>/dev/null || true; "
+        f"pkill -TERM -x apt-get 2>/dev/null || true; "
+        f"pkill -TERM -x apt 2>/dev/null || true; "
+        f"pkill -TERM -x dpkg 2>/dev/null || true; "
+        f"sleep 1; "
+        f"pkill -KILL -f {quoted_runtime} 2>/dev/null || true; "
+        f"pkill -KILL -x apt-get 2>/dev/null || true; "
+        f"pkill -KILL -x apt 2>/dev/null || true; "
+        f"pkill -KILL -x dpkg 2>/dev/null || true; "
+        f"fi; "
+        f"if command -v dpkg >/dev/null 2>&1 && [ -d /var/lib/dpkg/updates ] && "
+        f"[ -n \"$(ls -A /var/lib/dpkg/updates 2>/dev/null)\" ]; then "
+        f"DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true; "
+        f"fi"
+    )
 
 
 def build_hosts_sinkhole_command(
@@ -827,6 +988,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
         codex_home: str | None = None,
         codex_agent_mode: str | None = "agent-full-access",
         runtime_cache_dir: str | None = None,
+        dataset_cache_dir: str | None = None,
         package_proxy: str | None = None,
         allow_package_proxy: bool | str = False,
         sinkhole_search_hosts: bool | str = True,
@@ -864,6 +1026,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
             else None
         )
         self.runtime_cache_dir = Path(runtime_cache_dir).expanduser() if runtime_cache_dir else None
+        self.dataset_cache_dir = Path(dataset_cache_dir).expanduser() if dataset_cache_dir else None
         self.package_proxy = (str(package_proxy).strip() or None) if package_proxy is not None else None
         self.allow_package_proxy = _parse_bool(allow_package_proxy, default=False)
         self.sinkhole_search_hosts = _parse_bool(sinkhole_search_hosts, default=True)
@@ -874,20 +1037,18 @@ class ATeamTerminalBenchAgent(BaseAgent):
         self.verbose = _parse_bool(verbose, default=False)
         self.env_vars = tuple(env_vars)
 
-    def _resolve_effective_timeout(self, session: Any) -> int:
+    def _resolve_effective_timeout(
+        self,
+        session: Any,
+        logging_dir: Path | None = None,
+    ) -> int:
         """Align `ateam run --timeout` below TB's per-task timeout so finalization finishes cleanly."""
-        detected: float | None = None
-        for attr in ("max_agent_timeout_sec", "agent_timeout_sec", "timeout_sec"):
-            val = getattr(session, attr, None)
-            if isinstance(val, (int, float)) and val > 0:
-                detected = float(val)
-                break
-        if detected is None:
-            task_cfg = getattr(session, "task_config", None) or getattr(session, "_task_config", None)
-            if task_cfg is not None:
-                val = getattr(task_cfg, "max_agent_timeout_sec", None)
-                if isinstance(val, (int, float)) and val > 0:
-                    detected = float(val)
+        cache_dirs = (self.dataset_cache_dir,) if self.dataset_cache_dir is not None else None
+        detected = detect_tb_task_timeout_seconds(
+            session,
+            logging_dir=logging_dir,
+            dataset_cache_dirs=cache_dirs,
+        )
         if detected is None:
             return self.timeout_seconds
         safe_cap = max(60, int(detected) - self.timeout_buffer_seconds)
@@ -1008,12 +1169,17 @@ class ATeamTerminalBenchAgent(BaseAgent):
         summary_path = log_dir / "ateam-summary.json"
         summary_raw = ""
         trace_raw: str | None = None
-        effective_timeout = self._resolve_effective_timeout(session)
+        effective_timeout = self._resolve_effective_timeout(session, logging_dir=log_dir)
+        effective_instruction = build_time_budget_prompt(instruction, effective_timeout)
 
         try:
             if has_container_exec:
                 ateam_bin_to_use, injected_codex_home = self._bootstrap_container(session)
-                prompt_tar = _single_file_tar("ateam-tb-prompt.txt", instruction.encode("utf-8"), mode=0o644)
+                prompt_tar = _single_file_tar(
+                    "ateam-tb-prompt.txt",
+                    effective_instruction.encode("utf-8"),
+                    mode=0o644,
+                )
                 session.container.put_archive("/tmp", prompt_tar)
 
             ateam_argv = build_ateam_run_command(
@@ -1054,7 +1220,14 @@ class ATeamTerminalBenchAgent(BaseAgent):
                     codex_agent_mode=self.codex_agent_mode if self._uses_codex() else None,
                 )
 
-                shell_script = "; ".join(env_setup) + f"; {ateam_cmd} > {container_summary}"
+                grace = (
+                    max(5, min(15, self.timeout_buffer_seconds - 10))
+                    if self.timeout_buffer_seconds > 15
+                    else 15
+                )
+                hard_cap = effective_timeout + grace
+                bounded_ateam_cmd = wrap_command_with_hard_timeout(ateam_cmd, hard_cap)
+                shell_script = "; ".join(env_setup) + f"; {bounded_ateam_cmd} > {container_summary}"
                 exec_kwargs: dict[str, Any] = {"demux": True}
                 user = str(getattr(session, "_user", "") or "").strip()
                 if user:
@@ -1071,7 +1244,7 @@ class ATeamTerminalBenchAgent(BaseAgent):
                 trace_raw = self._read_container_file(session, container_trace)
             elif hasattr(session, "send_keys"):
                 env_prefix = self._collect_env_exports(for_container=False)
-                encoded_prompt = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
+                encoded_prompt = base64.b64encode(effective_instruction.encode("utf-8")).decode("ascii")
                 shell_script = (
                     f"printf %s {shlex.quote(encoded_prompt)} | base64 -d > {container_prompt} && "
                     f"{(env_prefix + '; ') if env_prefix else ''}"
@@ -1111,6 +1284,13 @@ class ATeamTerminalBenchAgent(BaseAgent):
                             summary_path.write_text(salvaged_summary, encoding="utf-8")
                     except Exception:
                         pass
+            # Clean up any orphaned runtime or interrupted apt/dpkg processes so
+            # subsequent test commands never hit dpkg locks or bandwidth contention.
+            if has_container_exec:
+                try:
+                    session.container.exec_run(["sh", "-c", build_container_cleanup_command()])
+                except Exception:
+                    pass
             # Remove injected credentials from the container once the task finishes.
             if has_container_exec and injected_codex_home:
                 try:

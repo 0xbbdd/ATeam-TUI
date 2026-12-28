@@ -20,11 +20,15 @@ from benchmarks.terminal_bench.ateam_agent import (
     ATeamTerminalBenchAgent,
     SEARCH_ENGINE_SINKHOLE_HOSTS,
     build_ateam_run_command,
+    build_container_cleanup_command,
     build_container_env_setup,
     build_hosts_sinkhole_command,
     build_sanitized_codex_home_tar,
+    build_time_budget_prompt,
+    detect_tb_task_timeout_seconds,
     main,
     resolve_container_proxy_url,
+    wrap_command_with_hard_timeout,
 )
 
 
@@ -310,6 +314,55 @@ class TestResolveEffectiveTimeout(unittest.TestCase):
         agent = ATeamTerminalBenchAgent(timeout_seconds=480, timeout_buffer_seconds=30)
         self.assertEqual(agent._resolve_effective_timeout(SimpleNamespace()), 480)
 
+    def test_detects_timeout_from_cached_task_yaml_via_logging_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            task_dir = root / "cache" / "terminal-bench-core" / "0.1.1" / "sanitize-git-repo.hard"
+            task_dir.mkdir(parents=True)
+            (task_dir / "task.yaml").write_text(
+                "instruction: sanitize\nmax_agent_timeout_sec: 360.0\nmax_test_timeout_sec: 60.0\n",
+                encoding="utf-8",
+            )
+            log_dir = (
+                root
+                / "runs"
+                / "sanitize-git-repo.hard"
+                / "sanitize-git-repo.hard.1-of-1.full-80-v2"
+                / "agent-logs"
+            )
+            log_dir.mkdir(parents=True)
+
+            session = SimpleNamespace(container=SimpleNamespace(name="sanitize-git-repo-hard-1-of-1-full-80-v2"))
+            detected = detect_tb_task_timeout_seconds(
+                session,
+                logging_dir=log_dir,
+                dataset_cache_dirs=(root / "cache",),
+            )
+            self.assertEqual(detected, 360.0)
+
+            agent = ATeamTerminalBenchAgent(
+                timeout_seconds=900,
+                timeout_buffer_seconds=30,
+                dataset_cache_dir=str(root / "cache"),
+            )
+            self.assertEqual(agent._resolve_effective_timeout(session, logging_dir=log_dir), 330)
+
+    def test_time_budget_prompt_and_hard_timeout_wrapper_and_cleanup(self) -> None:
+        short_prompt = build_time_budget_prompt("fix the bug", effective_timeout=330)
+        self.assertIn("Time Budget Notice", short_prompt)
+        self.assertIn("~330s", short_prompt)
+
+        long_prompt = build_time_budget_prompt("fix the bug", effective_timeout=600)
+        self.assertEqual(long_prompt, "fix the bug")
+
+        wrapped = wrap_command_with_hard_timeout("ateam run --timeout 330", 345)
+        self.assertIn("timeout -k 10 345 ateam run --timeout 330", wrapped)
+
+        cleanup_cmd = build_container_cleanup_command()
+        self.assertIn("/opt/ateam-runtime", cleanup_cmd)
+        self.assertIn("dpkg --configure -a", cleanup_cmd)
+        self.assertIn("apt-get", cleanup_cmd)
+
 
 class TestAgentIntegrityAndCLI(unittest.TestCase):
     def test_sanitized_codex_home_keeps_web_search_disabled_by_default(self) -> None:
@@ -415,6 +468,11 @@ class TestAgentIntegrityAndCLI(unittest.TestCase):
         self.assertIn("export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple", script)
         self.assertIn("export HF_ENDPOINT=https://hf-mirror.com", script)
         self.assertIn("--timeout 270", script)
+        self.assertIn("timeout -k 10 285", script)
+        cleanup_calls = [
+            cmd[2] for cmd in executed if len(cmd) >= 3 and cmd[:2] == ["sh", "-c"] and "dpkg --configure -a" in cmd[2]
+        ]
+        self.assertEqual(len(cleanup_calls), 1)
 
     def test_cli_exposes_proxy_and_mirror_flags_in_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
