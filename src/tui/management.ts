@@ -5,6 +5,7 @@ export type TuiTab =
   | "chat"
   | "config"
   | "agents"
+  | "roles"
   | "runs"
   | "plugins"
   | "memory";
@@ -131,6 +132,52 @@ export interface TuiPluginStatus {
   rollbackAvailable?: boolean;
 }
 
+export type TuiRoleScope =
+  | "builtin"
+  | "plugin"
+  | "user"
+  | "workspace"
+  | "ephemeral";
+
+export interface TuiRoleTemplateSummary {
+  id: string;
+  name: string;
+  extends?: string;
+  kind: "planner" | "executor" | "reviewer" | "observer";
+  description: string;
+  whenToUse: string;
+  persona: string;
+  constraints: string[];
+  checklist: string[];
+  defaultWorkspace: "readonly" | "shared" | "isolated";
+  allowedTools?: string[];
+  deniedTools?: string[];
+  mcpServers: string[];
+  canMessagePeers: boolean;
+  harness?: string;
+  model?: string;
+  scope: TuiRoleScope;
+  sourcePath?: string;
+}
+
+export interface TuiRoleCreateInput {
+  id: string;
+  name?: string;
+  extends?: string;
+  description?: string;
+  whenToUse?: string;
+  persona: string;
+  constraints?: string[];
+  checklist?: string[];
+  defaultWorkspace?: "readonly" | "shared" | "isolated";
+  allowedTools?: string[];
+  deniedTools?: string[];
+  mcpServers?: string[];
+  harness?: string;
+  model?: string;
+  scope?: "workspace" | "user" | "ephemeral";
+}
+
 export interface TuiManagementSnapshot {
   configPath: string;
   plannerHarness: string;
@@ -141,6 +188,8 @@ export interface TuiManagementSnapshot {
   maxConcurrency: number;
   theme?: TuiThemeMode;
   agents: TuiAgentStatus[];
+  roles?: TuiRoleTemplateSummary[];
+  configuredMcpServers?: string[];
   runs: TuiRunSummary[];
   sessions?: TuiSessionSummary[];
   memories?: TuiMemoryRecord[];
@@ -192,4 +241,13 @@ export interface TuiManagementController {
   ): Promise<TuiCompactSessionResult>;
   addMemory?(input: TuiMemoryInput): Promise<TuiManagementSnapshot>;
   deleteMemory?(id: string): Promise<TuiManagementSnapshot>;
+  createRole?(input: TuiRoleCreateInput): Promise<TuiManagementSnapshot>;
+  saveRole?(
+    id: string,
+    scope: "workspace" | "user"
+  ): Promise<TuiManagementSnapshot>;
+  deleteRole?(
+    id: string,
+    scope?: "workspace" | "user" | "ephemeral"
+  ): Promise<TuiManagementSnapshot>;
 }

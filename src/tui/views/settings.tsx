@@ -13,6 +13,7 @@ import type {
   TuiPermissionPolicy,
   TuiPluginAutoUpdateConfig,
   TuiPluginStatus,
+  TuiRoleTemplateSummary,
   TuiRunSummary,
   TuiTab
 } from "../management.js";
@@ -54,7 +55,8 @@ export const SETTINGS_TABS: ReadonlyArray<{
   { id: "agents", label: "Agents", short: "Agents" },
   { id: "runs", label: "Runs", short: "Runs" },
   { id: "plugins", label: "Plugins", short: "Plug" },
-  { id: "memory", label: "Memory", short: "Mem" }
+  { id: "memory", label: "Memory", short: "Mem" },
+  { id: "roles", label: "Roles", short: "Roles" }
 ];
 
 export const CONFIG_FIELDS: ReadonlyArray<{ key: ConfigField; label: string }> =
@@ -992,6 +994,214 @@ export function MemoryRow({
   );
 }
 
+export function RolesPage({
+  roles,
+  configuredMcpServers,
+  selectedIndex,
+  actionState,
+  registerClick,
+  onSelectIndex,
+  onSaveProject,
+  onSaveGlobal,
+  onDeleteSelected,
+  onRefresh
+}: {
+  roles: TuiRoleTemplateSummary[];
+  configuredMcpServers: string[];
+  selectedIndex: number;
+  actionState: MemoryActionState;
+  registerClick: RegisterClick;
+  onSelectIndex: (index: number) => void;
+  onSaveProject: () => void;
+  onSaveGlobal: () => void;
+  onDeleteSelected: () => void;
+  onRefresh: () => void;
+}): React.JSX.Element {
+  const selected = roles[selectedIndex];
+  const ephemeralCount = roles.filter((r) => r.scope === "ephemeral").length;
+  const customCount = roles.filter(
+    (r) => r.scope === "workspace" || r.scope === "user" || r.scope === "plugin"
+  ).length;
+
+  return (
+    <Box flexDirection="column" flexGrow={1}>
+      <Panel
+        title={`Agent Role Templates (${roles.length} total · ${customCount} custom · ${ephemeralCount} ephemeral)`}
+      >
+        <Box justifyContent="space-between" marginBottom={1}>
+          <Text dimColor>
+            ↑/↓ select · s project · g global · d delete · r refresh
+          </Text>
+          <Box flexShrink={0}>
+            <Clickable
+              id="roles-save-project"
+              registerClick={registerClick}
+              onClick={onSaveProject}
+            >
+              <Text color="green" bold>
+                {" [s Save] "}
+              </Text>
+            </Clickable>
+            <Clickable
+              id="roles-save-global"
+              registerClick={registerClick}
+              onClick={onSaveGlobal}
+            >
+              <Text color="cyan" bold>
+                {" [g Global] "}
+              </Text>
+            </Clickable>
+            <Clickable
+              id="roles-delete"
+              registerClick={registerClick}
+              onClick={onDeleteSelected}
+            >
+              <Text color="red" bold>
+                {" [d Del] "}
+              </Text>
+            </Clickable>
+            <Clickable
+              id="roles-refresh"
+              registerClick={registerClick}
+              onClick={onRefresh}
+            >
+              <Text color="yellow">{" [r Ref] "}</Text>
+            </Clickable>
+          </Box>
+        </Box>
+
+        {actionState.message ? (
+          <Box marginBottom={1}>
+            <Text
+              color={
+                actionState.status === "error"
+                  ? "red"
+                  : actionState.status === "working"
+                    ? "yellow"
+                    : "green"
+              }
+            >
+              {actionState.message}
+            </Text>
+          </Box>
+        ) : null}
+
+        {roles.length === 0 ? (
+          <Text dimColor>No role templates loaded.</Text>
+        ) : (
+          <Box flexDirection="column">
+            {roles.slice(0, 10).map((role, index) => {
+              const isSelected = index === selectedIndex;
+              const scopeColor =
+                role.scope === "ephemeral"
+                  ? "magenta"
+                  : role.scope === "workspace"
+                    ? "green"
+                    : role.scope === "user"
+                      ? "cyan"
+                      : role.scope === "plugin"
+                        ? "yellow"
+                        : "gray";
+              return (
+                <Clickable
+                  key={role.id}
+                  id={`role-row-${role.id}`}
+                  registerClick={registerClick}
+                  onClick={() => onSelectIndex(index)}
+                >
+                  <Box
+                    justifyContent="space-between"
+                    {...(isSelected ? { backgroundColor: "blue" as const } : {})}
+                  >
+                    <Text
+                      wrap="truncate-end"
+                      {...(isSelected ? { color: "black" as const } : {})}
+                    >
+                      {isSelected ? "› " : "  "}
+                      <Text bold color={isSelected ? "black" : "white"}>
+                        {role.id}
+                      </Text>{" "}
+                      <Text color={isSelected ? "black" : scopeColor}>
+                        [{role.scope}]
+                      </Text>{" "}
+                      {role.description}
+                    </Text>
+                    <Box flexShrink={0}>
+                      <Text
+                        dimColor={!isSelected}
+                        {...(isSelected ? { color: "black" as const } : {})}
+                      >
+                        {" "}
+                        {role.defaultWorkspace}
+                        {role.mcpServers.length > 0
+                          ? ` · mcp:${role.mcpServers.length}`
+                          : ""}
+                      </Text>
+                    </Box>
+                  </Box>
+                </Clickable>
+              );
+            })}
+          </Box>
+        )}
+
+        {selected ? (
+          <Box
+            flexDirection="column"
+            marginTop={1}
+            borderStyle="single"
+            borderColor="gray"
+            paddingX={1}
+          >
+            <Text bold color="cyan">
+              {selected.name} ({selected.id}) · {selected.scope}
+              {selected.extends ? ` · extends ${selected.extends}` : ""} · kind:{" "}
+              {selected.kind}
+            </Text>
+            <Text>
+              Workspace: <Text bold>{selected.defaultWorkspace}</Text> · Peers:{" "}
+              {selected.canMessagePeers ? "enabled" : "disabled"}
+              {selected.harness ? ` · Harness: ${selected.harness}` : ""}
+              {selected.model ? ` · Model: ${selected.model}` : ""}
+            </Text>
+            <Text>
+              MCP Servers:{" "}
+              <Text color="yellow">
+                {selected.mcpServers.length > 0
+                  ? selected.mcpServers.join(", ")
+                  : "(none)"}
+              </Text>
+              {configuredMcpServers.length > 0
+                ? ` (available: ${configuredMcpServers.join(", ")})`
+                : ""}
+            </Text>
+            <Text>
+              Tools — Allow:{" "}
+              <Text color="green">
+                {selected.allowedTools && selected.allowedTools.length > 0
+                  ? selected.allowedTools.join(", ")
+                  : "(any)"}
+              </Text>{" "}
+              · Deny:{" "}
+              <Text color="red">
+                {selected.deniedTools && selected.deniedTools.length > 0
+                  ? selected.deniedTools.join(", ")
+                  : "(none)"}
+              </Text>
+            </Text>
+            <Text wrap="truncate-end">Persona: {selected.persona}</Text>
+            {selected.sourcePath ? (
+              <Text dimColor wrap="truncate-end">
+                File: {selected.sourcePath}
+              </Text>
+            ) : null}
+          </Box>
+        ) : null}
+      </Panel>
+    </Box>
+  );
+}
+
 export function fallbackManagementSnapshot(
   state: TuiState
 ): TuiManagementSnapshot {
@@ -1004,6 +1214,8 @@ export function fallbackManagementSnapshot(
     permissionPolicy: "ask",
     maxConcurrency: 4,
     agents: [],
+    roles: [],
+    configuredMcpServers: [],
     runs: [],
     sessions: [],
     memories: [],

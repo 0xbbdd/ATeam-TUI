@@ -32,6 +32,11 @@ import {
 import type { AgentBinding, TeamConfig } from "../config/schema.js";
 import { MemoryManager } from "../memory/manager.js";
 import {
+  RoleRegistry,
+  mcpServerName,
+  type RoleTemplate
+} from "../orchestrator/roles.js";
+import {
   SessionManager,
   type ContextSummarizer
 } from "../session/index.js";
@@ -48,6 +53,8 @@ import type {
   TuiPermissionPolicy,
   TuiPluginAutoUpdateConfig,
   TuiPluginStatus,
+  TuiRoleCreateInput,
+  TuiRoleTemplateSummary,
   TuiSessionDetail,
   TuiSessionSummary,
   TuiThemeMode
@@ -55,10 +62,12 @@ import type {
 
 export interface ManagementControllerOptions {
   configPath: string;
+  cwd?: string;
   databasePath?: string;
   pluginHost?: PluginHost;
   pluginRegistry?: PluginRegistry;
   pluginRoot?: string;
+  roleRegistry?: RoleRegistry;
   install?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
   update?: (descriptor: HarnessDescriptor) => Promise<HarnessInstallResult>;
   summarizeContext?: ContextSummarizer;
@@ -73,6 +82,24 @@ export function createManagementController(
   const pluginRegistry = options.pluginHost?.registry ?? options.pluginRegistry;
   const resolvePluginRoot = (): string =>
     options.pluginHost?.root ?? options.pluginRoot ?? join(ateamHome(), "plugins");
+  const roles =
+    options.roleRegistry ??
+    new RoleRegistry({
+      cwd: options.cwd ?? process.cwd(),
+      userHomeDir: ateamHome()
+    });
+  const syncRoles = (config: TeamConfig): RoleRegistry => {
+    for (const [name, server] of Object.entries(config.mcpServers)) {
+      roles.registerMcpServer(name, server);
+    }
+    const pluginRoles =
+      pluginRegistry?.list("role").map((item) => item.template) ?? [];
+    for (const pluginRole of pluginRoles) {
+      roles.registerPluginRole(pluginRole);
+    }
+    roles.reloadFromDisk();
+    return roles;
+  };
   const allHarnesses = (config: TeamConfig): HarnessDescriptor[] => {
     const pluginHarnesses =
       pluginRegistry?.list("harness").map((item) => item.descriptor) ?? [];
@@ -236,6 +263,7 @@ export function createManagementController(
     }
 
     const pluginInfo = await readPluginsSnapshot();
+    const activeRoles = syncRoles(config);
 
     return {
       configPath: options.configPath,
@@ -247,6 +275,8 @@ export function createManagementController(
       maxConcurrency: config.orchestration.maxConcurrency,
       theme: config.ui.theme,
       agents,
+      roles: activeRoles.list().map(toTuiRoleSummary),
+      configuredMcpServers: activeRoles.listConfiguredMcpServers(),
       runs,
       sessions,
       memories,
@@ -577,7 +607,84 @@ export function createManagementController(
         store.close();
       }
       return refresh();
+    },
+    async createRole(input: TuiRoleCreateInput): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const activeRoles = syncRoles(config);
+      const payload = {
+        id: input.id,
+        ...(input.name ? { name: input.name } : {}),
+        ...(input.extends ? { extends: input.extends } : {}),
+        ...(input.description ? { description: input.description } : {}),
+        ...(input.whenToUse ? { whenToUse: input.whenToUse } : {}),
+        persona: input.persona,
+        ...(input.constraints ? { constraints: input.constraints } : {}),
+        ...(input.checklist ? { checklist: input.checklist } : {}),
+        ...(input.defaultWorkspace
+          ? { defaultWorkspace: input.defaultWorkspace }
+          : {}),
+        ...(input.allowedTools ? { allowedTools: input.allowedTools } : {}),
+        ...(input.deniedTools ? { deniedTools: input.deniedTools } : {}),
+        ...(input.mcpServers ? { mcpServers: input.mcpServers } : {}),
+        ...(input.harness || input.model
+          ? {
+              binding: {
+                ...(input.harness ? { harness: input.harness } : {}),
+                ...(input.model ? { model: input.model } : {})
+              }
+            }
+          : {})
+      };
+      if (input.scope === "ephemeral") {
+        activeRoles.registerEphemeral(payload);
+      } else {
+        activeRoles.saveRole(payload, input.scope ?? "workspace");
+      }
+      return refresh();
+    },
+    async saveRole(
+      id: string,
+      scope: "workspace" | "user"
+    ): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const activeRoles = syncRoles(config);
+      activeRoles.saveRole(id, scope);
+      return refresh();
+    },
+    async deleteRole(
+      id: string,
+      scope?: "workspace" | "user" | "ephemeral"
+    ): Promise<TuiManagementSnapshot> {
+      const config = readGlobalConfig(options.configPath);
+      const activeRoles = syncRoles(config);
+      activeRoles.deleteRole(id, scope);
+      return refresh();
     }
+  };
+}
+
+function toTuiRoleSummary(template: RoleTemplate): TuiRoleTemplateSummary {
+  return {
+    id: template.id,
+    name: template.name,
+    ...(template.extends ? { extends: template.extends } : {}),
+    kind: template.kind,
+    description: template.description,
+    whenToUse: template.whenToUse,
+    persona: template.persona,
+    constraints: [...template.constraints],
+    checklist: [...template.checklist],
+    defaultWorkspace: template.defaultWorkspace,
+    ...(template.allowedTools
+      ? { allowedTools: [...template.allowedTools] }
+      : {}),
+    ...(template.deniedTools ? { deniedTools: [...template.deniedTools] } : {}),
+    mcpServers: template.mcpServers.map(mcpServerName),
+    canMessagePeers: template.canMessagePeers,
+    ...(template.binding?.harness ? { harness: template.binding.harness } : {}),
+    ...(template.binding?.model ? { model: template.binding.model } : {}),
+    scope: template.scope,
+    ...(template.sourcePath ? { sourcePath: template.sourcePath } : {})
   };
 }
 

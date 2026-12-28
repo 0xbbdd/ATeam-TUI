@@ -56,6 +56,10 @@ export function useManagementActions({
     EMPTY_PLUGIN_ACTION_STATE
   );
   const [selectedMemoryIndex, setSelectedMemoryIndex] = useState(0);
+  const [selectedRoleIndex, setSelectedRoleIndex] = useState(0);
+  const [roleActionState, setRoleActionState] = useState<MemoryActionState>(
+    EMPTY_MEMORY_ACTION_STATE
+  );
   const [memoryScopeFilter, setMemoryScopeFilter] =
     useState<MemoryScopeFilter>("all");
   const [addingMemory, setAddingMemory] = useState(false);
@@ -691,6 +695,90 @@ export function useManagementActions({
     setManagement
   ]);
 
+  const managedRoles = management.roles ?? [];
+  const clampedRoleIndex = Math.min(
+    selectedRoleIndex,
+    Math.max(0, managedRoles.length - 1)
+  );
+
+  const saveSelectedRole = useCallback(
+    async (scope: "workspace" | "user"): Promise<void> => {
+      const role = managedRoles[clampedRoleIndex];
+      if (!role) return;
+      if (!managementController?.saveRole) {
+        setRoleActionState({
+          status: "error",
+          message: "Role persistence is not connected."
+        });
+        return;
+      }
+      setRoleActionState({
+        status: "working",
+        message: `Saving role "${role.id}" to ${scope}…`
+      });
+      try {
+        const next = await managementController.saveRole(role.id, scope);
+        if (!mountedRef.current) return;
+        setManagement(next);
+        setRoleActionState({
+          status: "done",
+          message: `Saved role "${role.id}" to ${scope}.`
+        });
+      } catch (error: unknown) {
+        if (!mountedRef.current) return;
+        setRoleActionState({
+          status: "error",
+          message: `Save role failed: ${errorMessage(error)}`
+        });
+      }
+    },
+    [clampedRoleIndex, managedRoles, managementController, mountedRef, setManagement]
+  );
+
+  const deleteSelectedRole = useCallback(async (): Promise<void> => {
+    const role = managedRoles[clampedRoleIndex];
+    if (!role) return;
+    if (role.scope === "builtin") {
+      setRoleActionState({
+        status: "error",
+        message: `Built-in role "${role.id}" cannot be deleted.`
+      });
+      return;
+    }
+    if (!managementController?.deleteRole) {
+      setRoleActionState({
+        status: "error",
+        message: "Role deletion is not connected."
+      });
+      return;
+    }
+    setRoleActionState({
+      status: "working",
+      message: `Deleting role "${role.id}"…`
+    });
+    try {
+      const targetScope =
+        role.scope === "ephemeral" ||
+        role.scope === "workspace" ||
+        role.scope === "user"
+          ? role.scope
+          : undefined;
+      const next = await managementController.deleteRole(role.id, targetScope);
+      if (!mountedRef.current) return;
+      setManagement(next);
+      setRoleActionState({
+        status: "done",
+        message: `Deleted role "${role.id}".`
+      });
+    } catch (error: unknown) {
+      if (!mountedRef.current) return;
+      setRoleActionState({
+        status: "error",
+        message: `Delete role failed: ${errorMessage(error)}`
+      });
+    }
+  }, [clampedRoleIndex, managedRoles, managementController, mountedRef, setManagement]);
+
   return {
     selectedConfigField,
     setSelectedConfigField,
@@ -703,6 +791,13 @@ export function useManagementActions({
     selectedPluginIndex,
     setSelectedPluginIndex,
     pluginActionState,
+    selectedRoleIndex,
+    setSelectedRoleIndex,
+    managedRoles,
+    clampedRoleIndex,
+    roleActionState,
+    saveSelectedRole,
+    deleteSelectedRole,
     selectedMemoryIndex,
     setSelectedMemoryIndex,
     memoryScopeFilter,

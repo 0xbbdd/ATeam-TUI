@@ -621,6 +621,9 @@ describe("ATeam TUI management workbench", () => {
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Agent memory"));
 
+    await moveTab(app, "next");
+    await waitFor(() => expect(frame(app)).toContain("Agent Role Templates"));
+
     // Wraps directly back to Dashboard without ever entering Chat.
     await moveTab(app, "next");
     await waitFor(() => expect(frame(app)).toContain("Team health"));
@@ -1385,8 +1388,8 @@ describe("ATeam TUI management workbench", () => {
 
     await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
     await openSettingsView(app);
-    // Open Plugins tab via two [ steps from Dashboard (wraps: Memory -> Plugins)
-    await moveTab(app, "previous", 2);
+    // Open Plugins tab via three [ steps from Dashboard (wraps: Roles -> Memory -> Plugins)
+    await moveTab(app, "previous", 3);
     await waitFor(() => {
       const output = frame(app);
       expect(output).toContain("Plugin management");
@@ -1507,7 +1510,9 @@ describe("ATeam TUI management workbench", () => {
 
     await waitFor(() => expect(frame(app)).toContain("Ask the planner"));
     await openSettingsView(app);
-    // Open Memory tab (Dashboard -> [ wraps to Memory)
+    // Open Memory tab (Dashboard -> [ wraps to Roles, second [ opens Memory)
+    app.stdin.write("[");
+    await waitFor(() => expect(frame(app)).toContain("Agent Role Templates"));
     app.stdin.write("[");
     await waitFor(() => {
       const output = frame(app);

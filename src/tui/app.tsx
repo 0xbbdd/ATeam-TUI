@@ -92,6 +92,7 @@ import {
   DashboardPage,
   MemoryPage,
   PluginsPage,
+  RolesPage,
   RunsPage,
   SettingsHeader,
   cycleSettingsTab,
@@ -1229,6 +1230,38 @@ export function ATeamApp({
       return;
     }
 
+    if (activeTab === "roles") {
+      if (key.upArrow) {
+        mgmt.setSelectedRoleIndex((current) =>
+          wrapIndex(current - 1, Math.max(1, mgmt.managedRoles.length))
+        );
+        return;
+      }
+      if (key.downArrow) {
+        mgmt.setSelectedRoleIndex((current) =>
+          wrapIndex(current + 1, Math.max(1, mgmt.managedRoles.length))
+        );
+        return;
+      }
+      if (input === "s" && !key.ctrl && !key.meta) {
+        void mgmt.saveSelectedRole("workspace");
+        return;
+      }
+      if (input === "g" && !key.ctrl && !key.meta) {
+        void mgmt.saveSelectedRole("user");
+        return;
+      }
+      if (input === "d" && !key.ctrl && !key.meta) {
+        void mgmt.deleteSelectedRole();
+        return;
+      }
+      if (input === "r" && !key.ctrl && !key.meta) {
+        void mgmt.refreshManagement();
+        return;
+      }
+      return;
+    }
+
     if (activeTab === "memory") {
       if (key.upArrow) {
         mgmt.setSelectedMemoryIndex((current) =>
@@ -1708,6 +1741,20 @@ export function ATeamApp({
               onInstallSelected={() => void mgmt.installSelectedAgent()}
               onUpdateSelected={() => void mgmt.updateSelectedAgent()}
               onInstallAll={() => void mgmt.installAllAgents()}
+            />
+          ) : null}
+          {activeTab === "roles" ? (
+            <RolesPage
+              roles={mgmt.managedRoles}
+              configuredMcpServers={management.configuredMcpServers ?? []}
+              selectedIndex={mgmt.clampedRoleIndex}
+              actionState={mgmt.roleActionState}
+              registerClick={registerClick}
+              onSelectIndex={(index) => mgmt.setSelectedRoleIndex(index)}
+              onSaveProject={() => void mgmt.saveSelectedRole("workspace")}
+              onSaveGlobal={() => void mgmt.saveSelectedRole("user")}
+              onDeleteSelected={() => void mgmt.deleteSelectedRole()}
+              onRefresh={() => void mgmt.refreshManagement()}
             />
           ) : null}
           {activeTab === "runs" ? <RunsPage runs={management.runs} /> : null}

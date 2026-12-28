@@ -17,6 +17,7 @@ import {
 import type { ReviewPolicy } from "../orchestrator/contracts.js";
 import type { WorkspaceMode } from "../protocol/team.js";
 import { createRuntime } from "../runtime.js";
+import { RoleRegistry } from "../orchestrator/roles.js";
 import { SqliteRunStore } from "../storage/store.js";
 import {
   createTuiStore,
@@ -375,10 +376,21 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
         plannerHarness: ensured.config.planner.harness,
         protocolVersion: planner?.protocol ?? "acp-v1"
       });
+      const sharedRoleRegistry = new RoleRegistry({
+        cwd,
+        userHomeDir: ateamHome(),
+        mcpServers: ensured.config.mcpServers,
+        configRoles: ensured.config.roles,
+        pluginRoles: pluginRegistry
+          .list("role")
+          .map((item) => item.template)
+      });
       const management = createManagementController({
         configPath,
+        cwd,
         databasePath: globalDatabasePath(),
         pluginHost,
+        roleRegistry: sharedRoleRegistry,
         summarizeContext: async (input) => {
           const config = readGlobalConfig(configPath);
           const runtime = createRuntime({
@@ -387,7 +399,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             events: { emit: () => undefined },
             databasePath: globalDatabasePath(),
             workspaceRoot: join(ateamHome(), "workspaces"),
-            pluginRegistry
+            pluginRegistry,
+            roleRegistry: sharedRoleRegistry
           });
           try {
             return await runtime.summarizeContext(input);
@@ -469,6 +482,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           databasePath: globalDatabasePath(),
           workspaceRoot: join(ateamHome(), "workspaces"),
           pluginRegistry,
+          roleRegistry: sharedRoleRegistry,
           onHarnessStderr
         });
         try {
@@ -504,6 +518,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           databasePath: globalDatabasePath(),
           workspaceRoot: join(ateamHome(), "workspaces"),
           pluginRegistry,
+          roleRegistry: sharedRoleRegistry,
           onHarnessStderr
         });
         try {
@@ -530,6 +545,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           databasePath: globalDatabasePath(),
           workspaceRoot: join(ateamHome(), "workspaces"),
           pluginRegistry,
+          roleRegistry: sharedRoleRegistry,
           onHarnessStderr
         });
         try {

@@ -873,6 +873,119 @@ async function handleRequest(
       sendJson(response, 200, await management.deleteMemory(id));
       return;
     }
+    if (request.method === "GET" && url.pathname === "/api/roles") {
+      const snapshot = await requireManagement(bridge).refresh();
+      sendJson(response, 200, {
+        roles: snapshot.roles ?? [],
+        configuredMcpServers: snapshot.configuredMcpServers ?? []
+      });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/roles") {
+      const management = requireManagement(bridge);
+      if (!management.createRole) {
+        sendJson(response, 501, { error: "Role creation is not available." });
+        return;
+      }
+      const body = await readJson(request);
+      const id = requiredString(body, "id").trim().toLowerCase();
+      const persona = requiredString(body, "persona").trim();
+      const parseCsvOrList = (field: unknown): string[] | undefined => {
+        if (Array.isArray(field)) {
+          const list = field
+            .filter((item): item is string => typeof item === "string")
+            .map((item) => item.trim())
+            .filter(Boolean);
+          return list.length > 0 ? list : undefined;
+        }
+        if (typeof field === "string" && field.trim().length > 0) {
+          const list = field
+            .split(",")
+            .map((item) => item.trim())
+            .filter(Boolean);
+          return list.length > 0 ? list : undefined;
+        }
+        return undefined;
+      };
+      const defaultWorkspace =
+        body.defaultWorkspace === "readonly" ||
+        body.defaultWorkspace === "shared" ||
+        body.defaultWorkspace === "isolated"
+          ? body.defaultWorkspace
+          : undefined;
+      const scope =
+        body.scope === "workspace" ||
+        body.scope === "user" ||
+        body.scope === "ephemeral"
+          ? body.scope
+          : "workspace";
+      const allowedTools = parseCsvOrList(body.allowedTools);
+      const deniedTools = parseCsvOrList(body.deniedTools);
+      const mcpServers = parseCsvOrList(body.mcpServers);
+      const constraints = parseCsvOrList(body.constraints);
+      const checklist = parseCsvOrList(body.checklist);
+      const snapshot = await management.createRole({
+        id,
+        persona,
+        ...(typeof body.name === "string" && body.name.trim()
+          ? { name: body.name.trim() }
+          : {}),
+        ...(typeof body.extends === "string" && body.extends.trim()
+          ? { extends: body.extends.trim().toLowerCase() }
+          : {}),
+        ...(typeof body.description === "string" && body.description.trim()
+          ? { description: body.description.trim() }
+          : {}),
+        ...(typeof body.whenToUse === "string" && body.whenToUse.trim()
+          ? { whenToUse: body.whenToUse.trim() }
+          : {}),
+        ...(defaultWorkspace ? { defaultWorkspace } : {}),
+        ...(allowedTools ? { allowedTools } : {}),
+        ...(deniedTools ? { deniedTools } : {}),
+        ...(mcpServers ? { mcpServers } : {}),
+        ...(constraints ? { constraints } : {}),
+        ...(checklist ? { checklist } : {}),
+        ...(typeof body.harness === "string" && body.harness.trim()
+          ? { harness: body.harness.trim() }
+          : {}),
+        ...(typeof body.model === "string" && body.model.trim()
+          ? { model: body.model.trim() }
+          : {}),
+        scope
+      });
+      sendJson(response, 201, snapshot);
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/roles/save") {
+      const management = requireManagement(bridge);
+      if (!management.saveRole) {
+        sendJson(response, 501, { error: "Role persistence is not available." });
+        return;
+      }
+      const body = await readJson(request);
+      const id = requiredString(body, "id").trim();
+      const scope = body.scope === "user" ? "user" : "workspace";
+      const snapshot = await management.saveRole(id, scope);
+      sendJson(response, 200, snapshot);
+      return;
+    }
+    if (request.method === "DELETE" && url.pathname === "/api/roles") {
+      const management = requireManagement(bridge);
+      if (!management.deleteRole) {
+        sendJson(response, 501, { error: "Role deletion is not available." });
+        return;
+      }
+      const id = requiredQuery(url, "id");
+      const rawScope = url.searchParams.get("scope");
+      const scope =
+        rawScope === "workspace" ||
+        rawScope === "user" ||
+        rawScope === "ephemeral"
+          ? rawScope
+          : undefined;
+      sendJson(response, 200, await management.deleteRole(id, scope));
+      return;
+    }
     sendJson(response, 404, { error: "Not found" });
   } catch (error: unknown) {
     sendJson(response, 400, {
@@ -1068,10 +1181,10 @@ function requiredThemeMode(body: Record<string, unknown>): TuiThemeMode {
 
 function requiredTab(body: Record<string, unknown>) {
   const value = requiredString(body, "tab");
-  if (!["dashboard", "chat", "config", "agents", "runs", "plugins", "memory"].includes(value)) {
+  if (!["dashboard", "chat", "config", "agents", "roles", "runs", "plugins", "memory"].includes(value)) {
     throw new Error(`Unknown tab: ${value}`);
   }
-  return value as "dashboard" | "chat" | "config" | "agents" | "runs" | "plugins" | "memory";
+  return value as "dashboard" | "chat" | "config" | "agents" | "roles" | "runs" | "plugins" | "memory";
 }
 
 function requiredMemoryScope(body: Record<string, unknown>): TuiMemoryScope {
@@ -1113,7 +1226,7 @@ function webUiHtml(token: string): string {
 :root{color-scheme:dark;--bg:#0f1115;--surface:#171a21;--input-bg:#11151c;--msg-bg:#131720;--line:#2d3340;--text:#e8edf5;--muted:#8b95a7;--blue:#5aa7ff;--btn-fg:#071019;--green:#60d394;--red:#ff7272;--yellow:#ffd166}:root[data-theme="light"]{color-scheme:light;--bg:#f5f7fb;--surface:#ffffff;--input-bg:#f8fafc;--msg-bg:#f1f5f9;--line:#d6dde8;--text:#111827;--muted:#526075;--blue:#2563eb;--btn-fg:#ffffff;--green:#15803d;--red:#dc2626;--yellow:#b45309}@media (prefers-color-scheme: light){:root[data-theme="system"]{color-scheme:light;--bg:#f5f7fb;--surface:#ffffff;--input-bg:#f8fafc;--msg-bg:#f1f5f9;--line:#d6dde8;--text:#111827;--muted:#526075;--blue:#2563eb;--btn-fg:#ffffff;--green:#15803d;--red:#dc2626;--yellow:#b45309}}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px ui-monospace,SFMono-Regular,Menlo,monospace}header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:center;justify-content:space-between;flex-wrap:wrap}.brand{display:flex;gap:10px;align-items:center;flex-wrap:wrap}h1{font-size:16px;margin:0;color:var(--blue)}nav{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.tab{border:1px solid var(--line);background:var(--surface);color:var(--muted);padding:6px 10px;border-radius:6px;cursor:pointer}.tab.active{color:var(--btn-fg);background:var(--blue);border-color:var(--blue);font-weight:700}.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:var(--surface);color:var(--text)}.pill.hidden{display:none}.pill.budget-ok{border-color:var(--green);color:var(--green)}.pill.budget-warn{border-color:var(--yellow);color:var(--yellow)}.pill.budget-exceeded{border-color:var(--red);color:var(--red);font-weight:700}main{padding:16px 20px;max-width:1400px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px}.card.span-2{grid-column:span 2}@media (max-width:780px){.card.span-2{grid-column:span 1}}.card h2{font-size:13px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}.card h3{font-size:12px;margin:10px 0 6px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}pre{white-space:pre-wrap;word-break:break-word;margin:0;max-height:55vh;overflow:auto}code{background:var(--msg-bg);padding:2px 5px;border-radius:4px;border:1px solid var(--line)}textarea,input,select{width:100%;background:var(--input-bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit}#theme-select{width:auto;padding:5px 8px}textarea{min-height:96px;resize:vertical}button{border:1px solid var(--blue);background:var(--blue);color:var(--btn-fg);font-weight:700;border-radius:6px;padding:7px 11px;cursor:pointer}button.btn-secondary{background:var(--surface);color:var(--text);border-color:var(--line)}button.btn-warn{background:var(--yellow);color:#111;border-color:var(--yellow)}button.btn-danger{background:var(--red);color:#fff;border-color:var(--red)}button.btn-sm{padding:4px 8px;font-size:12px}.row{display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}.row>*{flex:1;min-width:100px}.row>button,.row>.fixed{flex:0 0 auto;min-width:0}.switcher{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.target-btn{border:1px solid var(--line);background:var(--msg-bg);color:var(--text);padding:5px 9px;border-radius:6px;font-size:12px;font-weight:400}.target-btn.active{border-color:var(--blue);background:var(--blue);color:var(--btn-fg);font-weight:700}.muted{color:var(--muted)}.ok{color:var(--green)}.warn{color:var(--yellow)}.err{color:var(--red)}.badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:11px;border:1px solid var(--line);background:var(--msg-bg);text-transform:uppercase}.badge.running,.badge.active{border-color:var(--blue);color:var(--blue)}.badge.achieved,.badge.completed{border-color:var(--green);color:var(--green)}.badge.paused,.badge.pausing{border-color:var(--yellow);color:var(--yellow)}.badge.blocked,.badge.failed,.badge.stopped,.badge.cancelled,.badge.max_rounds{border-color:var(--red);color:var(--red)}table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--muted);font-weight:400}.list{display:flex;flex-direction:column;gap:6px}.list button{text-align:left;background:transparent;color:var(--text);border-color:var(--line)}.item-box{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--msg-bg);margin-bottom:6px}#transcript{display:flex;flex-direction:column;gap:10px;max-height:48vh;overflow:auto}.msg{padding:9px;border-left:2px solid var(--line);background:var(--msg-bg)}.msg.user{border-color:var(--blue)}.msg.planner{border-color:var(--green)}.msg.worker{border-color:var(--yellow)}.msg.error{border-color:var(--red)}
 </style></head><body><header><div class="brand"><h1>ATeam Web UI</h1><span id="budget-pill" class="pill hidden" title="Session budget"></span></div><nav id="tabs"></nav><select id="theme-select" title="Theme"><option value="system">Theme: System</option><option value="dark">Theme: Dark</option><option value="light">Theme: Light</option></select></header><main><section id="app" class="grid"></section></main><script>
 const TOKEN=${safeTokenJson},params=new URLSearchParams(location.search),token=params.get('token')||TOKEN;
-const tabs=[['dashboard','Dashboard'],['chat','Chat'],['config','Config'],['agents','Agents'],['runs','Runs'],['plugins','Plugins'],['memory','Memory'],['sessions','Sessions'],['files','Files'],['terminal','Terminal']];let active='dashboard',renderedTab=null,latest=null,filesPath='.';
+const tabs=[['dashboard','Dashboard'],['chat','Chat'],['config','Config'],['agents','Agents'],['roles','Roles'],['runs','Runs'],['plugins','Plugins'],['memory','Memory'],['sessions','Sessions'],['files','Files'],['terminal','Terminal']];let active='dashboard',renderedTab=null,latest=null,filesPath='.';
 const app=document.getElementById('app'),nav=document.getElementById('tabs'),themeSel=document.getElementById('theme-select'),budgetPill=document.getElementById('budget-pill');const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const val=id=>{const el=document.getElementById(id);return el?el.value:''};
 const fmtUsd=n=>{const num=Number(n||0);return '$'+(num===0||num>=0.1?num.toFixed(2):num.toFixed(4))};
 function renderBudgetPill(budget){if(!budgetPill)return;if(!budget){budgetPill.className='pill hidden';budgetPill.textContent='';return}const spent=fmtUsd(budget.spentUSD);const label=budget.limitUSD!=null?spent+' / '+fmtUsd(budget.limitUSD):spent;const stateCls=budget.exceeded?'budget-exceeded':budget.warning?'budget-warn':'budget-ok';budgetPill.className='pill '+stateCls;budgetPill.textContent='Budget: '+label;budgetPill.title='Input: '+(Number(budget.inputTokens)||0)+' tok · Output: '+(Number(budget.outputTokens)||0)+' tok'+(budget.exceeded?' (EXCEEDED)':budget.warning?' (WARNING)':'')}
@@ -1122,7 +1235,7 @@ themeSel.onchange=async()=>{const mode=themeSel.value;applyTheme(mode);try{lates
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{'Content-Type':'application/json','Authorization':'Bearer '+token,...(options.headers||{})}});const text=await r.text();let data;try{data=JSON.parse(text)}catch{data=text}if(!r.ok)throw new Error(data?.error||text);return data}
 function setActive(tab){active=tab;renderedTab=null;renderTabs();load(true)}function renderTabs(){nav.innerHTML='';for(const [id,label] of tabs){const b=document.createElement('button');b.className='tab '+(active===id?'active':'');b.textContent=label;b.onclick=()=>setActive(id);nav.append(b)}}async function load(force=false){try{latest=await api('/api/state');applyTheme(latest.management?.theme||'system');render(force)}catch(e){app.innerHTML='<div class="card err">'+esc(e.message)+'</div>'}}
 function card(title,body,cls=''){return '<div class="card'+(cls?' '+cls:'')+'"><h2>'+esc(title)+'</h2>'+body+'</div>'}
-function render(force=false){if(!latest)return;const s=latest.state,m=latest.management;renderBudgetPill(s?.budget||null);const changed=force||renderedTab!==active;if(active==='dashboard'){renderedTab='dashboard';const g=latest.goalMode,sc=latest.schedules;app.innerHTML=card('Run','<p>Status: <b>'+esc(s.runStatus)+'</b></p><p>Run: '+esc(s.runId||'none')+'</p><p>Tasks: '+s.tasks.length+' · Workers: '+s.workers.length+'</p>'+(g?'<p>Goal Mode: <span class="badge '+esc(g.status)+'">'+esc(g.status)+'</span> Round '+Number(g.currentRound||0)+'/'+Number(g.maxRounds||0)+'</p>':'')+(sc?'<p>Schedules: '+Number(sc.activeCount||0)+' active</p>':''))+card('Configuration','<p>Planner: '+esc(m?.plannerHarness||'?')+'</p><p>Worker: '+esc(m?.workerHarness||'?')+'</p><p>Theme: '+esc(m?.theme||'system')+'</p>')+card('Agents',(m?.agents||[]).map(a=>'<p>'+(a.installed?'●':'○')+' <b>'+esc(a.id)+'</b> '+esc(a.name)+' '+(a.updateAvailable?'↻':'✓')+'</p>').join(''));}else if(active==='chat')renderChat(s,changed);else if(active==='config'){if(changed){renderedTab='config';renderConfig(m);}}else if(active==='agents'){renderedTab='agents';renderAgents(m);}else if(active==='runs'){renderedTab='runs';renderRuns(m);}else if(active==='sessions'){renderedTab='sessions';renderSessions(m);}else if(active==='plugins'){renderedTab='plugins';renderPlugins(m);}else if(active==='memory'){if(changed){renderedTab='memory';renderMemory(m);}}else if(active==='files'){if(changed){renderedTab='files';renderFiles();}}else renderTerminal(changed)}
+function render(force=false){if(!latest)return;const s=latest.state,m=latest.management;renderBudgetPill(s?.budget||null);const changed=force||renderedTab!==active;if(active==='dashboard'){renderedTab='dashboard';const g=latest.goalMode,sc=latest.schedules;app.innerHTML=card('Run','<p>Status: <b>'+esc(s.runStatus)+'</b></p><p>Run: '+esc(s.runId||'none')+'</p><p>Tasks: '+s.tasks.length+' · Workers: '+s.workers.length+'</p>'+(g?'<p>Goal Mode: <span class="badge '+esc(g.status)+'">'+esc(g.status)+'</span> Round '+Number(g.currentRound||0)+'/'+Number(g.maxRounds||0)+'</p>':'')+(sc?'<p>Schedules: '+Number(sc.activeCount||0)+' active</p>':''))+card('Configuration','<p>Planner: '+esc(m?.plannerHarness||'?')+'</p><p>Worker: '+esc(m?.workerHarness||'?')+'</p><p>Theme: '+esc(m?.theme||'system')+'</p>')+card('Agents',(m?.agents||[]).map(a=>'<p>'+(a.installed?'●':'○')+' <b>'+esc(a.id)+'</b> '+esc(a.name)+' '+(a.updateAvailable?'↻':'✓')+'</p>').join(''));}else if(active==='chat')renderChat(s,changed);else if(active==='config'){if(changed){renderedTab='config';renderConfig(m);}}else if(active==='agents'){renderedTab='agents';renderAgents(m);}else if(active==='roles'){if(changed){renderedTab='roles';renderRoles(m);}}else if(active==='runs'){renderedTab='runs';renderRuns(m);}else if(active==='sessions'){renderedTab='sessions';renderSessions(m);}else if(active==='plugins'){renderedTab='plugins';renderPlugins(m);}else if(active==='memory'){if(changed){renderedTab='memory';renderMemory(m);}}else if(active==='files'){if(changed){renderedTab='files';renderFiles();}}else renderTerminal(changed)}
 function activeWorker(s){if(s.activeTarget?.kind!=='worker')return null;return (s.workerSessions||[]).find(w=>w.taskId===s.activeTarget.taskId)||null}
 function transcriptHtml(s){const w=activeWorker(s);const entries=w?w.messages||[]:s.transcript||[];if(!entries.length)return '<p class="muted">'+(w?'No direct messages with this worker yet.':'No messages yet.')+'</p>';return entries.map(e=>'<div class="msg '+esc(e.kind)+'"><b>'+esc(e.kind)+(e.taskId?' · '+esc(e.taskId):'')+'</b><pre>'+esc(e.text)+'</pre></div>').join('')}
 function targetSwitcherHtml(s){const target=s.activeTarget||{kind:'planner'};const workers=s.workerSessions||[];let html='<button class="target-btn'+(target.kind==='planner'?' active':'')+'" data-target-planner="1">Planner</button>';for(const w of workers){const isAct=target.kind==='worker'&&target.taskId===w.taskId;html+='<button class="target-btn'+(isAct?' active':'')+'" data-select-worker="'+esc(w.taskId)+'">'+esc(w.role)+': '+esc(w.title)+' ('+esc(w.status)+')</button>'}return html}
@@ -1146,6 +1259,7 @@ document.getElementById('goal-stop').onclick=()=>runGoal('stop');
 document.getElementById('sched-add').onclick=async()=>{const command=val('sched-cmd').trim();if(!command){setFeedback('sched-feedback','Enter a schedule command.',true);return}try{const r=await api('/api/schedules',{method:'POST',body:JSON.stringify({command})});latest.schedules=r.schedules;document.getElementById('sched-cmd').value='';setFeedback('sched-feedback',r.message||'Schedule updated.',false);updateChatLive(latest.state)}catch(e){setFeedback('sched-feedback',e.message,true)}}}
 function renderConfig(m){if(!m)return app.innerHTML=card('Config','Management unavailable');const t=m.theme||'system';app.innerHTML=card('Configuration','<div class="row"><input id="plannerHarness" value="'+esc(m.plannerHarness)+'"></div><div class="row"><input id="plannerModel" value="'+esc(m.plannerModel)+'"></div><div class="row"><input id="workerHarness" value="'+esc(m.workerHarness)+'"></div><div class="row"><input id="workerModel" value="'+esc(m.workerModel)+'"></div><div class="row"><input id="permissionPolicy" value="'+esc(m.permissionPolicy)+'"></div><div class="row"><input id="maxConcurrency" type="number" value="'+m.maxConcurrency+'"></div><div class="row"><select id="theme"><option value="system"'+(t==='system'?' selected':'')+'>system</option><option value="dark"'+(t==='dark'?' selected':'')+'>dark</option><option value="light"'+(t==='light'?' selected':'')+'>light</option></select></div><div class="row"><button id="save">Save</button></div>');document.getElementById('save').onclick=async()=>{await api('/api/management/save',{method:'POST',body:JSON.stringify({plannerHarness:val('plannerHarness'),plannerModel:val('plannerModel'),workerHarness:val('workerHarness'),workerModel:val('workerModel'),permissionPolicy:val('permissionPolicy'),maxConcurrency:Number(val('maxConcurrency')),theme:val('theme')})});load(true)}}
 function renderAgents(m){app.innerHTML=card('Agents','<table><tr><th>ID</th><th>Name</th><th>Status</th><th>Actions</th></tr>'+(m?.agents||[]).map(a=>'<tr><td><b>'+esc(a.id)+'</b></td><td>'+esc(a.name)+'</td><td>'+(a.installed?'● installed':'○ missing')+' '+(a.updateAvailable?'↻ update':'✓ current')+'</td><td><button data-install="'+esc(a.id)+'">Install</button> <button data-update="'+esc(a.id)+'">Update</button></td></tr>').join('')+'</table>');document.querySelectorAll('[data-install]').forEach(b=>b.onclick=()=>agentAction('install',b.dataset.install));document.querySelectorAll('[data-update]').forEach(b=>b.onclick=()=>agentAction('update',b.dataset.update))}async function agentAction(action,id){await api('/api/agents/'+action,{method:'POST',body:JSON.stringify({id})});load(true)}
+function renderRoles(m){const roles=m?.roles||[];const mcps=m?.configuredMcpServers||[];const form='<div class="row"><input id="role-id" placeholder="role-id (e.g. security-auditor)"><select id="role-extends"><option value="worker">extends: worker</option><option value="researcher">extends: researcher</option><option value="reviewer">extends: reviewer</option><option value="coder">extends: coder</option></select><select id="role-ws"><option value="isolated">workspace: isolated</option><option value="readonly">workspace: readonly</option><option value="shared">workspace: shared</option></select><select id="role-scope"><option value="workspace">save: project</option><option value="user">save: global</option><option value="ephemeral">ephemeral</option></select></div><div class="row"><input id="role-mcp" placeholder="MCP servers (comma-separated'+(mcps.length?': '+esc(mcps.join(', ')):'')+')"><input id="role-allow" placeholder="Allowed tools (e.g. read, search)"><input id="role-deny" placeholder="Denied tools (e.g. edit, write)"></div><div class="row"><textarea id="role-persona" style="min-height:64px" placeholder="Role persona & domain expertise..."></textarea></div><div class="row"><button id="create-role">Create Role</button><span id="role-feedback" class="muted"></span></div>';const rows=roles.map(r=>{const scopeCls=r.scope==='ephemeral'?'paused':r.scope==='workspace'||r.scope==='user'?'completed':'';const mcpText=(r.mcpServers||[]).length?r.mcpServers.join(', '):'—';const allowText=(r.allowedTools||[]).length?r.allowedTools.join(', '):'any';const denyText=(r.deniedTools||[]).length?r.deniedTools.join(', '):'—';return '<tr><td><b>'+esc(r.id)+'</b><br><span class="badge '+scopeCls+'">'+esc(r.scope)+'</span>'+(r.extends?' <span class="muted">← '+esc(r.extends)+'</span>':'')+'</td><td>'+esc(r.defaultWorkspace)+'<br><span class="muted">MCP: '+esc(mcpText)+'</span><br><span class="muted">Allow: '+esc(allowText)+' · Deny: '+esc(denyText)+'</span></td><td>'+esc(r.persona)+'</td><td><button class="btn-sm" data-save-role="'+esc(r.id)+'" data-save-scope="workspace">Save Project</button> <button class="btn-secondary btn-sm" data-save-role="'+esc(r.id)+'" data-save-scope="user">Save Global</button>'+(r.scope!=='builtin'?' <button class="btn-danger btn-sm" data-del-role="'+esc(r.id)+'" data-del-scope="'+esc(r.scope)+'">Delete</button>':'')+'</td></tr>'}).join('');app.innerHTML=card('Agent Role Templates ('+roles.length+')',form+'<table><tr><th>Role</th><th>Capabilities & MCP</th><th>Persona</th><th>Actions</th></tr>'+rows+'</table>','span-2');document.getElementById('create-role').onclick=async()=>{const id=val('role-id').trim().toLowerCase(),persona=val('role-persona').trim();if(!id||!persona){setFeedback('role-feedback','ID and persona are required.',true);return}try{await api('/api/roles',{method:'POST',body:JSON.stringify({id,persona,extends:val('role-extends'),defaultWorkspace:val('role-ws'),scope:val('role-scope'),mcpServers:val('role-mcp'),allowedTools:val('role-allow'),deniedTools:val('role-deny')})});load(true)}catch(e){setFeedback('role-feedback',e.message,true)}};document.querySelectorAll('[data-save-role]').forEach(b=>b.onclick=async()=>{try{await api('/api/roles/save',{method:'POST',body:JSON.stringify({id:b.dataset.saveRole,scope:b.dataset.saveScope})});load(true)}catch(e){setFeedback('role-feedback',e.message,true)}});document.querySelectorAll('[data-del-role]').forEach(b=>b.onclick=async()=>{try{await api('/api/roles?id='+encodeURIComponent(b.dataset.delRole)+'&scope='+encodeURIComponent(b.dataset.delScope),{method:'DELETE'});load(true)}catch(e){setFeedback('role-feedback',e.message,true)}})}
 function renderRuns(m){app.innerHTML=card('Runs','<table><tr><th>ID</th><th>Status</th><th>Goal</th><th>Created</th></tr>'+(m?.runs||[]).map(r=>'<tr><td>'+esc(r.id)+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.goal)+'</td><td>'+esc(r.createdAt)+'</td></tr>').join('')+'</table>')}
 function renderSessions(m){const sessions=m?.sessions||[];app.innerHTML=card('Sessions','<div class="row"><button id="new-session">New session</button></div><table><tr><th>Title</th><th>Status</th><th>Messages</th><th>Actions</th></tr>'+sessions.map(s=>'<tr><td><b>'+esc(s.title)+'</b><br><span class="muted">'+esc(s.id)+'</span></td><td>'+esc(s.status)+'</td><td>'+s.messageCount+'</td><td><button data-open-session="'+esc(s.id)+'">Open</button> <button data-del-session="'+esc(s.id)+'">Delete</button></td></tr>').join('')+'</table>');document.getElementById('new-session').onclick=async()=>{await api('/api/sessions',{method:'POST',body:JSON.stringify({})});setActive('chat')};document.querySelectorAll('[data-open-session]').forEach(b=>b.onclick=async()=>{await api('/api/sessions/open',{method:'POST',body:JSON.stringify({id:b.dataset.openSession})});setActive('chat')});document.querySelectorAll('[data-del-session]').forEach(b=>b.onclick=async()=>{await api('/api/sessions?id='+encodeURIComponent(b.dataset.delSession),{method:'DELETE'});load(true)})}
 function renderMemory(m){const memories=m?.memories||[];app.innerHTML=card('Agent Memory','<div class="row"><input id="mem-scope" value="project" placeholder="scope"><input id="mem-kind" value="fact" placeholder="kind"><input id="mem-content" placeholder="Memory content"><button id="add-memory">Add</button></div><table><tr><th>Scope</th><th>Kind</th><th>Content</th><th>Actions</th></tr>'+memories.map(x=>'<tr><td>'+esc(x.scope)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(x.content)+'</td><td><button data-del-memory="'+esc(x.id)+'">Delete</button></td></tr>').join('')+'</table>');document.getElementById('add-memory').onclick=async()=>{const content=val('mem-content').trim();if(!content)return;await api('/api/memories',{method:'POST',body:JSON.stringify({scope:val('mem-scope').trim()||'project',kind:val('mem-kind').trim()||'fact',content})});load(true)};document.querySelectorAll('[data-del-memory]').forEach(b=>b.onclick=async()=>{await api('/api/memories?id='+encodeURIComponent(b.dataset.delMemory),{method:'DELETE'});load(true)})}

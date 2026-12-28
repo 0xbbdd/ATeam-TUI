@@ -9,6 +9,7 @@ import type {
   TuiManagementSnapshot,
   TuiMemoryKind,
   TuiMemoryScope,
+  TuiRoleCreateInput,
   TuiTab
 } from "./management.js";
 import type { TuiState, TuiStore } from "./store.js";
@@ -439,6 +440,169 @@ export async function executeSlashCommand(
       }
       return;
     }
+    case "/roles": {
+      if (args.length === 0) {
+        switchTab("roles");
+        return;
+      }
+      // Fall through to /role subcommand handler when arguments are provided.
+    }
+    // eslint-disable-next-line no-fallthrough
+    case "/role": {
+      if (!managementController) {
+        store.addSystemMessage("Role management is not connected.");
+        return;
+      }
+      const sub = (args[0] ?? "list").trim().toLowerCase();
+      if (sub === "list" || sub === "ls") {
+        try {
+          const snapshot = await managementController.refresh();
+          onManagementUpdate?.(snapshot);
+          const roles = snapshot.roles ?? [];
+          if (roles.length === 0) {
+            store.addSystemMessage("No role templates loaded.");
+            return;
+          }
+          store.addSystemMessage(
+            [
+              `Agent Role Templates (${roles.length}):`,
+              ...roles.map((r) => {
+                const extras: string[] = [r.scope, r.defaultWorkspace];
+                if (r.extends) extras.push(`extends:${r.extends}`);
+                if (r.mcpServers.length > 0) extras.push(`mcp:${r.mcpServers.join(",")}`);
+                if (r.allowedTools && r.allowedTools.length > 0) {
+                  extras.push(`allow:${r.allowedTools.join(",")}`);
+                }
+                if (r.deniedTools && r.deniedTools.length > 0) {
+                  extras.push(`deny:${r.deniedTools.join(",")}`);
+                }
+                return `  ${r.id} [${extras.join(" · ")}] — ${r.description}`;
+              }),
+              "Use /role show <id>, /role save <id> [--global], /role create <id> [opts] <persona>, /role delete <id>, or /roles for Settings UI."
+            ].join("\n")
+          );
+        } catch (error: unknown) {
+          store.addSystemMessage(`Failed to list roles: ${errorMessage(error)}`);
+        }
+        return;
+      }
+      if (sub === "show" || sub === "info") {
+        const targetId = args[1]?.trim();
+        if (!targetId) {
+          store.addSystemMessage("Usage: /role show <id>");
+          return;
+        }
+        try {
+          const snapshot = await managementController.refresh();
+          onManagementUpdate?.(snapshot);
+          const role = (snapshot.roles ?? []).find((r) => r.id === targetId);
+          if (!role) {
+            store.addSystemMessage(`Role "${targetId}" not found.`);
+            return;
+          }
+          store.addSystemMessage(
+            [
+              `Role: ${role.name} (${role.id})`,
+              `Scope: ${role.scope}${role.sourcePath ? ` (${role.sourcePath})` : ""} · Kind: ${role.kind}${role.extends ? ` · Extends: ${role.extends}` : ""}`,
+              `Workspace: ${role.defaultWorkspace} · Peers: ${role.canMessagePeers ? "yes" : "no"}${role.harness ? ` · Harness: ${role.harness}` : ""}${role.model ? ` · Model: ${role.model}` : ""}`,
+              `MCP Servers: ${role.mcpServers.length > 0 ? role.mcpServers.join(", ") : "(none)"}`,
+              `Allowed Tools: ${role.allowedTools && role.allowedTools.length > 0 ? role.allowedTools.join(", ") : "(any)"}`,
+              `Denied Tools: ${role.deniedTools && role.deniedTools.length > 0 ? role.deniedTools.join(", ") : "(none)"}`,
+              `When to use: ${role.whenToUse}`,
+              `Persona: ${role.persona}`,
+              ...(role.constraints.length > 0
+                ? ["Constraints:", ...role.constraints.map((c) => `  - ${c}`)]
+                : []),
+              ...(role.checklist.length > 0
+                ? ["Checklist:", ...role.checklist.map((c) => `  - ${c}`)]
+                : [])
+            ].join("\n")
+          );
+        } catch (error: unknown) {
+          store.addSystemMessage(`Failed to inspect role: ${errorMessage(error)}`);
+        }
+        return;
+      }
+      if (sub === "save") {
+        const rest = args.slice(1);
+        const isGlobal = rest.includes("--global") || rest.includes("--user");
+        const targetId = rest.find((tok) => !tok.startsWith("--"))?.trim();
+        if (!targetId) {
+          store.addSystemMessage("Usage: /role save <id> [--global]");
+          return;
+        }
+        if (!managementController.saveRole) {
+          store.addSystemMessage("Role persistence is not connected.");
+          return;
+        }
+        try {
+          const scope = isGlobal ? "user" : "workspace";
+          const next = await managementController.saveRole(targetId, scope);
+          onManagementUpdate?.(next);
+          const saved = (next.roles ?? []).find((r) => r.id === targetId);
+          store.addSystemMessage(
+            `Saved role "${targetId}" to ${scope}${saved?.sourcePath ? ` (${saved.sourcePath})` : ""}.`
+          );
+        } catch (error: unknown) {
+          store.addSystemMessage(`Failed to save role: ${errorMessage(error)}`);
+        }
+        return;
+      }
+      if (sub === "delete" || sub === "rm") {
+        const rest = args.slice(1);
+        const targetScope = rest.includes("--global") || rest.includes("--user")
+          ? "user"
+          : rest.includes("--ephemeral")
+            ? "ephemeral"
+            : rest.includes("--project") || rest.includes("--workspace")
+              ? "workspace"
+              : undefined;
+        const targetId = rest.find((tok) => !tok.startsWith("--"))?.trim();
+        if (!targetId) {
+          store.addSystemMessage("Usage: /role delete <id> [--global|--project|--ephemeral]");
+          return;
+        }
+        if (!managementController.deleteRole) {
+          store.addSystemMessage("Role deletion is not connected.");
+          return;
+        }
+        try {
+          const next = await managementController.deleteRole(targetId, targetScope);
+          onManagementUpdate?.(next);
+          store.addSystemMessage(`Deleted role "${targetId}".`);
+        } catch (error: unknown) {
+          store.addSystemMessage(`Failed to delete role: ${errorMessage(error)}`);
+        }
+        return;
+      }
+      if (sub === "create" || sub === "new") {
+        if (!managementController.createRole) {
+          store.addSystemMessage("Role creation is not connected.");
+          return;
+        }
+        const parsed = parseRoleCreateArgs(args.slice(1));
+        if (!parsed) {
+          store.addSystemMessage(
+            "Usage: /role create <id> [--extends worker|researcher|reviewer] [--workspace readonly|shared|isolated] [--tools a,b] [--deny x,y] [--mcp s1,s2] [--harness h] [--model m] [--global|--ephemeral] <persona>"
+          );
+          return;
+        }
+        try {
+          const next = await managementController.createRole(parsed);
+          onManagementUpdate?.(next);
+          store.addSystemMessage(
+            `Created role "${parsed.id}" (${parsed.scope ?? "workspace"}, extends ${parsed.extends ?? "worker"}).`
+          );
+        } catch (error: unknown) {
+          store.addSystemMessage(`Failed to create role: ${errorMessage(error)}`);
+        }
+        return;
+      }
+      store.addSystemMessage(
+        "Usage: /role [list | show <id> | create <id> [opts] <persona> | save <id> [--global] | delete <id>]"
+      );
+      return;
+    }
     case "/help":
       store.addSystemMessage(helpText(pluginRegistry));
       return;
@@ -673,14 +837,14 @@ export function buildLocalBtwFallback(
 export function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /compact [focus], /goal [opts] <obj>, /schedule <spec> <prompt>, /steer <text>, /queue [text|clear], /btw [q], /worker [id], /planner, /status, /workers, /remember, /forget, /theme, /settings, /help, /quit",
+    "Commands: /new, /compact [focus], /role [list|show|create|save|delete], /goal [opts] <obj>, /schedule <spec> <prompt>, /steer <text>, /queue [text|clear], /btw [q], /worker [id], /planner, /status, /workers, /remember, /forget, /theme, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [
           `Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`
         ]
       : []),
     'Goal & Schedule: /goal [--max N] [--verify "<cmd>"] <obj> (pause/resume/stop) · /schedule in|at|every|cron (list/pause/resume/run/cancel).',
-    "Settings: /settings, /dashboard, /config, /agents, /runs, /plugins, /memory ([ / ] switch, Esc Chat).",
+    "Settings: /settings, /dashboard, /config, /agents, /roles, /runs, /plugins, /memory ([ / ] switch, Esc Chat).",
     "Busy: Enter steers (after current tool call) · Tab queues (after turn) · /btw observes without interrupting.",
     "Task Groups: Ctrl+B Sessions shows nested workers; click or /worker <id> to chat directly (/planner returns).",
     "Editing: Ctrl+A/E start/end · Ctrl+U/K kill · Ctrl+W word · Ctrl+D/H del · Ctrl+J newline.",
@@ -729,5 +893,98 @@ export function parseRememberArgs(
     scopeKey,
     kind,
     content: words.join(" ").trim()
+  };
+}
+
+export function parseRoleCreateArgs(
+  args: readonly string[]
+): TuiRoleCreateInput | null {
+  const id = args[0]?.trim().toLowerCase();
+  if (!id || id.startsWith("--")) return null;
+
+  let extendsRole: string | undefined;
+  let defaultWorkspace: "readonly" | "shared" | "isolated" | undefined;
+  let allowedTools: string[] | undefined;
+  let deniedTools: string[] | undefined;
+  let mcpServers: string[] | undefined;
+  let harness: string | undefined;
+  let model: string | undefined;
+  let scope: "workspace" | "user" | "ephemeral" = "workspace";
+  const words: string[] = [];
+
+  for (let i = 1; i < args.length; i += 1) {
+    const token = args[i] ?? "";
+    const next = args[i + 1];
+    if (token === "--global" || token === "--user") {
+      scope = "user";
+    } else if (token === "--ephemeral") {
+      scope = "ephemeral";
+    } else if (token === "--project" || token === "--workspace") {
+      scope = "workspace";
+    } else if (token === "--extends" && next) {
+      extendsRole = next.trim().toLowerCase();
+      i += 1;
+    } else if (
+      token === "--workspace-mode" &&
+      (next === "readonly" || next === "shared" || next === "isolated")
+    ) {
+      defaultWorkspace = next;
+      i += 1;
+    } else if (
+      token === "--ws" &&
+      (next === "readonly" || next === "shared" || next === "isolated")
+    ) {
+      defaultWorkspace = next;
+      i += 1;
+    } else if (token === "--tools" && next) {
+      allowedTools = next
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean);
+      i += 1;
+    } else if (token === "--deny" && next) {
+      deniedTools = next
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean);
+      i += 1;
+    } else if (token === "--mcp" && next) {
+      mcpServers = next
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean);
+      i += 1;
+    } else if (token === "--harness" && next) {
+      harness = next.trim();
+      i += 1;
+    } else if (token === "--model" && next) {
+      model = next.trim();
+      i += 1;
+    } else if (
+      token === "--workspace" &&
+      (next === "readonly" || next === "shared" || next === "isolated")
+    ) {
+      defaultWorkspace = next;
+      i += 1;
+    } else {
+      words.push(token);
+    }
+  }
+
+  const persona = words.join(" ").trim();
+  if (!persona) return null;
+
+  return {
+    id,
+    persona,
+    description: persona.slice(0, 180),
+    ...(extendsRole ? { extends: extendsRole } : {}),
+    ...(defaultWorkspace ? { defaultWorkspace } : {}),
+    ...(allowedTools && allowedTools.length > 0 ? { allowedTools } : {}),
+    ...(deniedTools && deniedTools.length > 0 ? { deniedTools } : {}),
+    ...(mcpServers && mcpServers.length > 0 ? { mcpServers } : {}),
+    ...(harness ? { harness } : {}),
+    ...(model ? { model } : {}),
+    scope
   };
 }
