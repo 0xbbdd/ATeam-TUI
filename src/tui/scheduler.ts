@@ -1064,7 +1064,8 @@ export class ScheduleManager {
         this.#sequence = Math.max(this.#sequence, Number(match[1]));
       }
       let parsedCron: ParsedCron | undefined;
-      if (item.kind === "cron" && item.cronExpression) {
+      if (item.kind === "cron") {
+        if (!item.cronExpression) continue;
         try {
           parsedCron = parseCronExpression(item.cronExpression);
         } catch {

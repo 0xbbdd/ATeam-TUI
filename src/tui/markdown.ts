@@ -209,26 +209,32 @@ function wrapSpans(
     softWrapped = true;
   };
 
-  const appendChar = (char: string, style: MarkdownSpanStyle): void => {
-    const w = unicodeCharWidth(char);
+  const appendCluster = (cluster: string, style: MarkdownSpanStyle): void => {
+    const w = graphemeDisplayWidth(cluster);
     if (currentWidth + w > limit && currentWidth > (softWrapped ? contPrefixWidth : firstPrefixWidth)) {
       pushLine();
     }
     const last = currentSpans[currentSpans.length - 1];
     if (last && last.style === style) {
       currentSpans[currentSpans.length - 1] = {
-        text: `${last.text}${char}`,
+        text: `${last.text}${cluster}`,
         style
       };
     } else {
-      currentSpans.push({ text: char, style });
+      currentSpans.push({ text: cluster, style });
     }
     currentWidth += w;
   };
 
   for (const span of spans) {
-    for (const ch of span.text) {
-      appendChar(ch, span.style);
+    if (markdownGraphemeSegmenter) {
+      for (const part of markdownGraphemeSegmenter.segment(span.text)) {
+        appendCluster(part.segment, span.style);
+      }
+    } else {
+      for (const ch of span.text) {
+        appendCluster(ch, span.style);
+      }
     }
   }
 

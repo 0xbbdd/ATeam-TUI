@@ -101,6 +101,12 @@ export function TerminalPanel({
       setNotice(null);
       return;
     }
+    if (
+      snapshot.status !== "running" &&
+      snapshot.status !== "starting"
+    ) {
+      controller.start();
+    }
     const accepted = controller.write(`${command}\n`);
     setNotice(accepted ? `sent: ${command}` : "Shell is not running");
   };
@@ -193,7 +199,6 @@ export function TerminalPanel({
 
   useInput(
     (input, key) => {
-      if (input.startsWith("\u001B[<")) return;
       if (key.ctrl) {
         const lower = input.toLowerCase();
         if (lower === "b" || lower === "o" || lower === "t") {
@@ -340,7 +345,7 @@ function visibleOutputLines(
   if (lines.length === 0) return [];
   const end = Math.max(0, lines.length - scrollOffset);
   const start = Math.max(0, end - limit);
-  return lines.slice(start, end).map((line) => truncateTail(line, maxWidth));
+  return lines.slice(start, end).map((line) => truncateHead(line, maxWidth));
 }
 
 function terminalStatus(snapshot: TuiTerminalSnapshot): {

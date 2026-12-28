@@ -48,7 +48,7 @@ export type ParsedGoalCommand =
   | { readonly kind: "help" }
   | { readonly kind: "stop" }
   | { readonly kind: "pause" }
-  | { readonly kind: "resume"; readonly extraRounds?: number; readonly maxRounds?: number }
+  | { readonly kind: "resume"; readonly maxRounds?: number }
   | {
       readonly kind: "start";
       readonly objective: string;

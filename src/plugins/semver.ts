@@ -122,10 +122,14 @@ function satisfiesComparator(version: Semver, token: string): boolean {
     const min = makeSemver(base.major, base.minor ?? 0, base.patch ?? 0, base.prerelease);
     const max =
       base.major > 0
-        ? makeSemver(base.major + 1, 0, 0)
-        : (base.minor ?? 0) > 0
-          ? makeSemver(0, (base.minor ?? 0) + 1, 0)
-          : makeSemver(0, 0, (base.patch ?? 0) + 1);
+        ? makeSemver(base.major + 1, 0, 0, [0])
+        : base.minor === undefined
+          ? makeSemver(1, 0, 0, [0])
+          : base.minor > 0
+            ? makeSemver(0, base.minor + 1, 0, [0])
+            : base.patch === undefined
+              ? makeSemver(0, 1, 0, [0])
+              : makeSemver(0, 0, base.patch + 1, [0]);
     return compareSemver(version, min) >= 0 && compareSemver(version, max) < 0;
   }
 
@@ -135,8 +139,8 @@ function satisfiesComparator(version: Semver, token: string): boolean {
     const min = makeSemver(base.major, base.minor ?? 0, base.patch ?? 0, base.prerelease);
     const max =
       base.minor === undefined
-        ? makeSemver(base.major + 1, 0, 0)
-        : makeSemver(base.major, base.minor + 1, 0);
+        ? makeSemver(base.major + 1, 0, 0, [0])
+        : makeSemver(base.major, base.minor + 1, 0, [0]);
     return compareSemver(version, min) >= 0 && compareSemver(version, max) < 0;
   }
 

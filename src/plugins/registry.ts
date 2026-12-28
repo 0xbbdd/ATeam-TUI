@@ -186,10 +186,11 @@ export class PluginRegistry {
 
     try {
       const result = await plugin.activate(this.#createContext(record));
-      if (this.#disposed) throw new PluginRegistryDisposedError();
-
       const teardown = normalizeTeardown(result);
-      if (teardown !== undefined) this.#addEffect(record, teardown);
+      if (teardown !== undefined) {
+        record.effects.push({ active: true, dispose: teardown });
+      }
+      if (this.#disposed) throw new PluginRegistryDisposedError();
       record.status = "active";
       this.#activationOrder.push(record);
     } catch (error) {

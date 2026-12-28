@@ -529,7 +529,7 @@ export function AgentRow({
         </Box>
       </Box>
       {agent.error ? (
-        <Text color={selected ? "red" : "red"} wrap="truncate-end">
+        <Text color="red" wrap="truncate-end">
           {"  "}
           {agent.error}
         </Text>
@@ -896,13 +896,17 @@ export function MemoryPage({
           or use /remember in Chat.
         </Text>
       ) : (
-        memories.slice(0, 12).map((memory, index) => (
-          <MemoryRow
-            key={memory.id}
-            memory={memory}
-            selected={index === selectedIndex}
-          />
-        ))
+        (() => {
+          const pageSize = 12;
+          const start = Math.max(0, selectedIndex - pageSize + 1);
+          return memories.slice(start, start + pageSize).map((memory, index) => (
+            <MemoryRow
+              key={memory.id}
+              memory={memory}
+              selected={start + index === selectedIndex}
+            />
+          ));
+        })()
       )}
 
       <Box marginTop={1}>
@@ -1090,58 +1094,63 @@ export function RolesPage({
           <Text dimColor>No role templates loaded.</Text>
         ) : (
           <Box flexDirection="column">
-            {roles.slice(0, 10).map((role, index) => {
-              const isSelected = index === selectedIndex;
-              const scopeColor =
-                role.scope === "ephemeral"
-                  ? "magenta"
-                  : role.scope === "workspace"
-                    ? "green"
-                    : role.scope === "user"
-                      ? "cyan"
-                      : role.scope === "plugin"
-                        ? "yellow"
-                        : "gray";
-              return (
-                <Clickable
-                  key={role.id}
-                  id={`role-row-${role.id}`}
-                  registerClick={registerClick}
-                  onClick={() => onSelectIndex(index)}
-                >
-                  <Box
-                    justifyContent="space-between"
-                    {...(isSelected ? { backgroundColor: "blue" as const } : {})}
+            {(() => {
+              const pageSize = 10;
+              const start = Math.max(0, selectedIndex - pageSize + 1);
+              return roles.slice(start, start + pageSize).map((role, index) => {
+                const actualIndex = start + index;
+                const isSelected = actualIndex === selectedIndex;
+                const scopeColor =
+                  role.scope === "ephemeral"
+                    ? "magenta"
+                    : role.scope === "workspace"
+                      ? "green"
+                      : role.scope === "user"
+                        ? "cyan"
+                        : role.scope === "plugin"
+                          ? "yellow"
+                          : "gray";
+                return (
+                  <Clickable
+                    key={role.id}
+                    id={`role-row-${role.id}`}
+                    registerClick={registerClick}
+                    onClick={() => onSelectIndex(actualIndex)}
                   >
-                    <Text
-                      wrap="truncate-end"
-                      {...(isSelected ? { color: "black" as const } : {})}
+                    <Box
+                      justifyContent="space-between"
+                      {...(isSelected ? { backgroundColor: "blue" as const } : {})}
                     >
-                      {isSelected ? "› " : "  "}
-                      <Text bold color={isSelected ? "black" : "white"}>
-                        {role.id}
-                      </Text>{" "}
-                      <Text color={isSelected ? "black" : scopeColor}>
-                        [{role.scope}]
-                      </Text>{" "}
-                      {role.description}
-                    </Text>
-                    <Box flexShrink={0}>
                       <Text
-                        dimColor={!isSelected}
+                        wrap="truncate-end"
                         {...(isSelected ? { color: "black" as const } : {})}
                       >
-                        {" "}
-                        {role.defaultWorkspace}
-                        {role.mcpServers.length > 0
-                          ? ` · mcp:${role.mcpServers.length}`
-                          : ""}
+                        {isSelected ? "› " : "  "}
+                        <Text bold color={isSelected ? "black" : "white"}>
+                          {role.id}
+                        </Text>{" "}
+                        <Text color={isSelected ? "black" : scopeColor}>
+                          [{role.scope}]
+                        </Text>{" "}
+                        {role.description}
                       </Text>
+                      <Box flexShrink={0}>
+                        <Text
+                          dimColor={!isSelected}
+                          {...(isSelected ? { color: "black" as const } : {})}
+                        >
+                          {" "}
+                          {role.defaultWorkspace}
+                          {role.mcpServers.length > 0
+                            ? ` · mcp:${role.mcpServers.length}`
+                            : ""}
+                        </Text>
+                      </Box>
                     </Box>
-                  </Box>
-                </Clickable>
-              );
-            })}
+                  </Clickable>
+                );
+              });
+            })()}
           </Box>
         )}
 

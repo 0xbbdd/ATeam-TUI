@@ -210,7 +210,8 @@ export interface TuiStore {
   completeWorkerMessage(
     taskId: string,
     reply: string,
-    status?: "completed" | "failed"
+    status?: "completed" | "failed",
+    controller?: AbortController
   ): void;
   startBtwObserver(question: string): { id: string; controller: AbortController };
   appendBtwOutput(id: string, chunk: string): void;
@@ -666,8 +667,13 @@ export class InkTuiStore implements TuiStore {
   completeWorkerMessage(
     taskId: string,
     reply: string,
-    status: "completed" | "failed" = "completed"
+    status: "completed" | "failed" = "completed",
+    controller?: AbortController
   ): void {
+    const activeController = this.#workerAbortControllers.get(taskId);
+    if (controller && activeController && activeController !== controller) {
+      return;
+    }
     const streamId = this.#workerStreamingEntryIds.get(taskId);
     this.#workerStreamingEntryIds.delete(taskId);
     this.#workerAbortControllers.delete(taskId);
@@ -1752,13 +1758,25 @@ export class InkTuiStore implements TuiStore {
     this.#detachPermissionAbort(pending);
 
     const next = this.#permissionQueue.shift();
+    let shouldTriggerSteer = false;
     if (next) {
       this.#activatePermission(next);
     } else {
-      this.#state = { ...this.#state, permissionModal: null };
+      shouldTriggerSteer =
+        this.#state.pendingSteer !== null &&
+        this.#state.activeToolCalls.length === 0 &&
+        this.#state.busy;
+      this.#state = {
+        ...this.#state,
+        permissionModal: null,
+        ...(shouldTriggerSteer ? { pendingSteer: null } : {})
+      };
       this.#notify();
     }
     pending.resolve(decision);
+    if (shouldTriggerSteer) {
+      this.cancelActiveRun("Steered by user after permission");
+    }
   }
 
   #abortAllAuxiliaries(reason: string): void {

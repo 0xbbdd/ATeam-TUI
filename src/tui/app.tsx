@@ -118,7 +118,6 @@ import {
   useTurnOrchestration,
   type TuiBtwObserveHandler,
   type TuiRunGoal,
-  type TuiRunResult,
   type TuiWorkerMessageHandler
 } from "./hooks/use-turn-orchestration.js";
 
@@ -963,7 +962,7 @@ export function ATeamApp({
   );
 
   useInput((input, key) => {
-    if (selectionRef.current !== null && !input.startsWith("\u001B[<")) {
+    if (selectionRef.current !== null) {
       updateSelection(null);
     }
     if (viewportTooSmall) {
@@ -1072,9 +1071,9 @@ export function ATeamApp({
         return;
       }
       if (key.backspace || key.delete) {
-        mgmt.setMemoryDraft((current) =>
-          key.backspace ? current.slice(0, -1) : ""
-        );
+        if (key.backspace) {
+          mgmt.setMemoryDraft((current) => current.slice(0, -1));
+        }
         return;
       }
       if (input.length > 0 && !key.ctrl && !key.meta) {
@@ -1105,9 +1104,9 @@ export function ATeamApp({
         return;
       }
       if (key.backspace || key.delete) {
-        mgmt.setModelDraft((current) =>
-          key.backspace ? current.slice(0, -1) : ""
-        );
+        if (key.backspace) {
+          mgmt.setModelDraft((current) => current.slice(0, -1));
+        }
         return;
       }
       if (input.length > 0 && !key.ctrl && !key.meta) {

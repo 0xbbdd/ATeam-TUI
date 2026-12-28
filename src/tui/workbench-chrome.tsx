@@ -104,7 +104,7 @@ export function WorkbenchPaneHeader({
   title,
   meta,
   focused,
-  width,
+  width: _width,
   showRule = true,
   actions
 }: WorkbenchPaneHeaderProps): React.JSX.Element {

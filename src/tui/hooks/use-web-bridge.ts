@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { TuiFileController } from "../../cli/file-controller.js";
 import type { TuiTerminalController } from "../../cli/terminal-controller.js";
 import type {
@@ -170,21 +170,25 @@ export function useWebBridge({
     ]
   );
 
+  const webBridgeRef = useRef<TuiWebBridge>(webBridge);
+  webBridgeRef.current = webBridge;
+
   useEffect(() => {
     if (!pluginRegistry) return;
+    const bridge = webBridgeRef.current;
     void pluginRegistry
-      .runHooks("tui/ready", webBridge)
+      .runHooks("tui/ready", bridge)
       .catch((error: unknown) => {
         console.error("[ATeam plugin hook:tui/ready]", error);
       });
     return () => {
       void pluginRegistry
-        .runHooks("tui/stopping", webBridge)
+        .runHooks("tui/stopping", webBridgeRef.current)
         .catch((error: unknown) => {
           console.error("[ATeam plugin hook:tui/stopping]", error);
         });
     };
-  }, [pluginRegistry, webBridge]);
+  }, [pluginRegistry]);
 
   return webBridge;
 }

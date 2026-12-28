@@ -116,6 +116,7 @@ export async function executePtcProgram(
     const execution = Promise.resolve(
       script.runInContext(sandbox, { timeout: timeoutMs }) as Promise<unknown>
     );
+    void execution.catch(() => undefined);
     const value = await Promise.race([
       execution,
       new Promise<never>((_, reject) => {

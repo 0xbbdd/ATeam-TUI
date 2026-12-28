@@ -57,20 +57,30 @@ function activateWebUi(
 ): () => Promise<void> {
   let running: RunningWebUi | null = null;
   let starting: Promise<RunningWebUi> | null = null;
+  let stopping: Promise<void> | null = null;
   let stopRequested = false;
 
   const stop = async (): Promise<void> => {
     stopRequested = true;
-    const pending = starting;
-    if (pending !== null) {
-      const started = await pending.catch(() => null);
-      if (started !== null && started !== running) {
-        await stopWebUi(started);
+    const runStop = async (): Promise<void> => {
+      const pending = starting;
+      if (pending !== null) {
+        const started = await pending.catch(() => null);
+        if (started !== null && started !== running) {
+          await stopWebUi(started);
+        }
       }
+      const current = running;
+      running = null;
+      await stopWebUi(current);
+    };
+    const next = stopping ? stopping.then(runStop, runStop) : runStop();
+    stopping = next;
+    try {
+      await next;
+    } finally {
+      if (stopping === next) stopping = null;
     }
-    const current = running;
-    running = null;
-    await stopWebUi(current);
   };
 
   context.register({
@@ -78,6 +88,9 @@ function activateWebUi(
     id: "web-ui-tui-ready",
     event: "tui/ready",
     handler: async (payload: unknown) => {
+      if (stopping !== null) {
+        await stopping.catch(() => undefined);
+      }
       stopRequested = false;
       if (running === null && starting === null) {
         const launch = startWebUi(payload as TuiWebBridge, options);
@@ -188,46 +201,55 @@ async function handleRequest(
   token: string,
   activeSse: Set<() => void>
 ): Promise<void> {
-  const url = new URL(request.url ?? "/", "http://localhost");
-  if (
-    request.method === "GET" &&
-    (url.pathname === "/" || url.pathname === "/index.html")
-  ) {
-    if (!authorize(url, request, token)) {
-      sendJson(response, 401, { error: "Unauthorized" });
-      return;
-    }
-    sendHtml(response, webUiHtml(token));
-    return;
-  }
-  if (request.method === "GET" && url.pathname.startsWith("/apps/")) {
-    if (!authorize(url, request, token)) {
-      sendJson(response, 401, { error: "Unauthorized" });
-      return;
-    }
-    const appSlug = decodeURIComponent(url.pathname.slice("/apps/".length)).replace(/\/+$/, "");
-    const views = bridge.pluginRegistry?.list("webview") ?? [];
-    const matched = views.find(
-      (view) => view.id === appSlug || (view.route && view.route.replace(/^\/+/, "") === appSlug)
-    );
-    if (!matched) {
-      sendJson(response, 404, { error: `Mini App "${appSlug}" not found` });
-      return;
-    }
-    const html = await matched.renderHtml({ token });
-    sendHtml(response, html);
-    return;
-  }
-  if (!url.pathname.startsWith("/api/")) {
-    sendJson(response, 404, { error: "Not found" });
-    return;
-  }
-  if (!authorize(url, request, token)) {
-    sendJson(response, 401, { error: "Unauthorized" });
-    return;
-  }
-
   try {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/" || url.pathname === "/index.html")
+    ) {
+      if (!authorize(url, request, token)) {
+        sendJson(response, 401, { error: "Unauthorized" });
+        return;
+      }
+      sendHtml(response, webUiHtml(token));
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/apps/")) {
+      if (!authorize(url, request, token)) {
+        sendJson(response, 401, { error: "Unauthorized" });
+        return;
+      }
+      let appSlug: string;
+      try {
+        appSlug = decodeURIComponent(url.pathname.slice("/apps/".length)).replace(
+          /\/+$/,
+          ""
+        );
+      } catch {
+        sendJson(response, 400, { error: "Invalid app path encoding." });
+        return;
+      }
+      const views = bridge.pluginRegistry?.list("webview") ?? [];
+      const matched = views.find(
+        (view) => view.id === appSlug || (view.route && view.route.replace(/^\/+/, "") === appSlug)
+      );
+      if (!matched) {
+        sendJson(response, 404, { error: `Mini App "${appSlug}" not found` });
+        return;
+      }
+      const html = await matched.renderHtml({ token });
+      sendHtml(response, html);
+      return;
+    }
+    if (!url.pathname.startsWith("/api/")) {
+      sendJson(response, 404, { error: "Not found" });
+      return;
+    }
+    if (!authorize(url, request, token)) {
+      sendJson(response, 401, { error: "Unauthorized" });
+      return;
+    }
+
     if (request.method === "GET" && url.pathname === "/api/apps") {
       const views = bridge.pluginRegistry?.list("webview") ?? [];
       sendJson(response, 200, {
@@ -1077,6 +1099,7 @@ function streamEvents(
   };
   activeSse.add(cleanup);
   response.on("close", cleanup);
+  response.on("error", cleanup);
 }
 
 function authorize(url: URL, request: IncomingMessage, token: string): boolean {
@@ -1101,12 +1124,16 @@ function sendHtml(response: ServerResponse, body: string): void {
 }
 
 async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {
-  let body = "";
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of request) {
-    body += chunk.toString();
-    if (body.length > 1_000_000) throw new Error("Request body is too large.");
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > 1_000_000) throw new Error("Request body is too large.");
+    chunks.push(buf);
   }
-  if (body.length === 0) return {};
+  if (totalBytes === 0) return {};
+  const body = Buffer.concat(chunks).toString("utf8");
   const value = JSON.parse(body) as unknown;
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error("Request body must be a JSON object.");
@@ -1258,7 +1285,7 @@ const app=document.getElementById('app'),nav=document.getElementById('tabs'),the
 const fmtUsd=n=>{const num=Number(n||0);return '$'+(num===0||num>=0.1?num.toFixed(2):num.toFixed(4))};
 function renderBudgetPill(budget){if(!budgetPill)return;if(!budget){budgetPill.className='pill hidden';budgetPill.textContent='';return}const spent=fmtUsd(budget.spentUSD);const label=budget.limitUSD!=null?spent+' / '+fmtUsd(budget.limitUSD):spent;const stateCls=budget.exceeded?'budget-exceeded':budget.warning?'budget-warn':'budget-ok';budgetPill.className='pill '+stateCls;budgetPill.textContent='Budget: '+label;budgetPill.title='Input: '+(Number(budget.inputTokens)||0)+' tok · Output: '+(Number(budget.outputTokens)||0)+' tok'+(budget.exceeded?' (EXCEEDED)':budget.warning?' (WARNING)':'')}
 function applyTheme(t){const mode=['system','dark','light'].includes(t)?t:'system';document.documentElement.dataset.theme=mode;if(themeSel)themeSel.value=mode}
-themeSel.onchange=async()=>{const mode=themeSel.value;applyTheme(mode);try{latest.management=await api('/api/theme',{method:'POST',body:JSON.stringify({theme:mode})});render(false)}catch(e){app.innerHTML='<div class="card err">'+esc(e.message)+'</div>'}};
+themeSel.onchange=async()=>{const mode=themeSel.value;applyTheme(mode);try{const m=await api('/api/theme',{method:'POST',body:JSON.stringify({theme:mode})});if(latest){latest.management=m;render(false)}}catch(e){app.innerHTML='<div class="card err">'+esc(e.message)+'</div>'}};
 async function api(path,options={}){const r=await fetch(path,{...options,headers:{'Content-Type':'application/json','Authorization':'Bearer '+token,...(options.headers||{})}});const text=await r.text();let data;try{data=JSON.parse(text)}catch{data=text}if(!r.ok)throw new Error(data?.error||text);return data}
 function setActive(tab){active=tab;renderedTab=null;renderTabs();load(true)}function renderTabs(){nav.innerHTML='';for(const [id,label] of tabs){const b=document.createElement('button');b.className='tab '+(active===id?'active':'');b.textContent=label;b.onclick=()=>setActive(id);nav.append(b)}}async function load(force=false){try{latest=await api('/api/state');applyTheme(latest.management?.theme||'system');render(force)}catch(e){app.innerHTML='<div class="card err">'+esc(e.message)+'</div>'}}
 function card(title,body,cls=''){return '<div class="card'+(cls?' '+cls:'')+'"><h2>'+esc(title)+'</h2>'+body+'</div>'}

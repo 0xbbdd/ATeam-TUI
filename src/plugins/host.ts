@@ -8,18 +8,13 @@ import {
   loadPluginPackage,
   readPluginState,
   type PluginAutoUpdateConfig,
-  type PluginDiscoveryError,
   type PluginPackage,
   type PluginSource,
   type PluginState
 } from "./loader.js";
 import { PluginRegistry, type ActivatedPlugin } from "./registry.js";
 import { satisfiesRange } from "./semver.js";
-import {
-  PLUGIN_API_VERSION,
-  type Plugin,
-  type PluginContributionKind
-} from "./types.js";
+import { PLUGIN_API_VERSION, type Plugin } from "./types.js";
 import {
   PLUGIN_BACKUP_DIR,
   checkAllPluginUpdates,
@@ -659,16 +654,6 @@ function resolvePluginLoadOrder(
 
 export function pluginRoot(home: string): string {
   return join(home, "plugins");
-}
-
-export function pluginErrors(snapshot: PluginHostSnapshot): PluginDiscoveryError[] {
-  return snapshot.plugins
-    .filter((plugin) => plugin.error !== null)
-    .map((plugin) => ({ directory: plugin.path, error: plugin.error! }));
-}
-
-export function contributionKinds(): readonly PluginContributionKind[] {
-  return ["panel", "tool", "command", "hook", "harness"] as const;
 }
 
 export { PLUGIN_API_VERSION };

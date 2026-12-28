@@ -368,7 +368,6 @@ export function SessionBrowser({
 
   useInput(
     (input, key) => {
-      if (input.startsWith("\u001B[<")) return;
       if (key.upArrow) {
         setSelectedIndex((current) => Math.max(0, current - 1));
         return;

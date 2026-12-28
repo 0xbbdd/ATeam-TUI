@@ -993,6 +993,12 @@ export function parseRoleCreateArgs(
       scope = "user";
     } else if (token === "--ephemeral") {
       scope = "ephemeral";
+    } else if (
+      token === "--workspace" &&
+      (next === "readonly" || next === "shared" || next === "isolated")
+    ) {
+      defaultWorkspace = next;
+      i += 1;
     } else if (token === "--project" || token === "--workspace") {
       scope = "workspace";
     } else if (token === "--extends" && next) {
@@ -1033,12 +1039,6 @@ export function parseRoleCreateArgs(
       i += 1;
     } else if (token === "--model" && next) {
       model = next.trim();
-      i += 1;
-    } else if (
-      token === "--workspace" &&
-      (next === "readonly" || next === "shared" || next === "isolated")
-    ) {
-      defaultWorkspace = next;
       i += 1;
     } else {
       words.push(token);

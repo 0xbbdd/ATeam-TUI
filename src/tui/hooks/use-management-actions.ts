@@ -99,7 +99,7 @@ export function useManagementActions({
   const changeConfigValue = useCallback(
     (delta: number): void => {
       const field = CONFIG_FIELDS[selectedConfigField]?.key;
-      if (!field) return;
+      if (!field || field === "plannerModel" || field === "workerModel") return;
       setManagement((current) => adjustManagement(current, field, delta));
       setConfigDirty(true);
       setSaveState(EMPTY_SAVE_STATE);
@@ -133,8 +133,13 @@ export function useManagementActions({
     }
   }, [management, managementController, mountedRef, setManagement]);
 
+  const clampedAgentIndex =
+    management.agents.length === 0
+      ? 0
+      : Math.min(selectedAgentIndex, management.agents.length - 1);
+
   const installSelectedAgent = useCallback(async (): Promise<void> => {
-    const agent = management.agents[selectedAgentIndex];
+    const agent = management.agents[clampedAgentIndex];
     if (!managementController) {
       setInstallState({
         status: "error",
@@ -170,15 +175,15 @@ export function useManagementActions({
       });
     }
   }, [
+    clampedAgentIndex,
     management.agents,
     managementController,
     mountedRef,
-    selectedAgentIndex,
     setManagement
   ]);
 
   const updateSelectedAgent = useCallback(async (): Promise<void> => {
-    const agent = management.agents[selectedAgentIndex];
+    const agent = management.agents[clampedAgentIndex];
     if (!managementController) {
       setInstallState({
         status: "error",
@@ -786,7 +791,7 @@ export function useManagementActions({
     setSaveState,
     refreshState,
     installState,
-    selectedAgentIndex,
+    selectedAgentIndex: clampedAgentIndex,
     setSelectedAgentIndex,
     selectedPluginIndex,
     setSelectedPluginIndex,

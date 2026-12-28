@@ -102,6 +102,7 @@ export function useTurnOrchestration({
               : runGoal(preparedGoal, controller.signal)
         )
         .then(async (result) => {
+          if (store.getSnapshot().activeAbortController !== controller) return;
           if (pluginRegistry) {
             try {
               await pluginRegistry.runHooks("tui/run.finished", result);
@@ -109,10 +110,12 @@ export function useTurnOrchestration({
               console.error("[ATeam plugin hook:tui/run.finished]", error);
             }
           }
+          if (store.getSnapshot().activeAbortController !== controller) return;
           store.completeRun(result.summary, result.status);
           onFinished?.(result);
         })
         .catch((error: unknown) => {
+          if (store.getSnapshot().activeAbortController !== controller) return;
           if (controller.signal.aborted) {
             store.completeRun("Run cancelled.", "cancelled");
             onFinished?.({ status: "cancelled", summary: "Run cancelled." });
@@ -233,8 +236,11 @@ export function useTurnOrchestration({
         : Promise.resolve(message);
 
       void runHook
-        .then((effectiveMessage) =>
-          onWorkerMessage({
+        .then((effectiveMessage) => {
+          if (controller.signal.aborted) {
+            throw new Error("Worker request superseded");
+          }
+          return onWorkerMessage({
             taskId: worker.taskId,
             role: worker.role,
             title: worker.title,
@@ -242,26 +248,30 @@ export function useTurnOrchestration({
             history,
             signal: controller.signal,
             onText: (chunk) => {
+              if (controller.signal.aborted) return;
               store.appendWorkerStreamChunk(worker.taskId, chunk);
             }
-          })
-        )
+          });
+        })
         .then((reply) => {
-          store.completeWorkerMessage(worker.taskId, reply, "completed");
+          if (controller.signal.aborted) return;
+          store.completeWorkerMessage(worker.taskId, reply, "completed", controller);
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted) {
             store.completeWorkerMessage(
               worker.taskId,
               "Worker request cancelled.",
-              "failed"
+              "failed",
+              controller
             );
             return;
           }
           store.completeWorkerMessage(
             worker.taskId,
             `Worker reply failed: ${errorMessage(error)}`,
-            "failed"
+            "failed",
+            controller
           );
         });
     },

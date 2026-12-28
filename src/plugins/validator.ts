@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { isValidSemver } from "./semver.js";
 import { PLUGIN_API_VERSION } from "./types.js";
 
@@ -66,7 +66,12 @@ export function validatePluginPackage(pluginDir: string): PluginValidationResult
   const id = typeof parsed.id === "string" ? parsed.id.trim() : "";
   const version = typeof parsed.version === "string" ? parsed.version.trim() : "";
   const apiVersion = parsed.apiVersion;
-  const entry = typeof parsed.entry === "string" ? parsed.entry.trim() : "index.mjs";
+  const entry =
+    typeof parsed.main === "string" && parsed.main.trim().length > 0
+      ? parsed.main.trim()
+      : typeof parsed.entry === "string" && parsed.entry.trim().length > 0
+        ? parsed.entry.trim()
+        : "index.mjs";
 
   if (id.length === 0 || !/^(?:@[a-z0-9-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(id)) {
     issues.push({
@@ -95,8 +100,22 @@ export function validatePluginPackage(pluginDir: string): PluginValidationResult
     });
   }
 
-  const entryPath = join(pluginDir, entry);
-  if (!existsSync(entryPath)) {
+  const resolvedRoot = resolve(pluginDir);
+  const entryPath = resolve(resolvedRoot, entry);
+  const relEntry = relative(resolvedRoot, entryPath);
+  if (
+    relEntry === ".." ||
+    relEntry.startsWith("../") ||
+    relEntry.startsWith("..\\") ||
+    isAbsolute(relEntry)
+  ) {
+    issues.push({
+      severity: "error",
+      code: "INVALID_ENTRY_PATH",
+      message: `Declared entry file "${entry}" escapes plugin directory.`,
+      file: entry
+    });
+  } else if (!existsSync(entryPath)) {
     issues.push({
       severity: "error",
       code: "MISSING_ENTRY",

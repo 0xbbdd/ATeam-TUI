@@ -130,10 +130,6 @@ export function FileViewer({
   );
 
   useEffect(() => {
-    if (!controller) {
-      void loadDirectory(directory);
-      return;
-    }
     void loadDirectory(directory);
     return () => {
       directoryRequestRef.current += 1;
@@ -522,7 +518,6 @@ export function FileViewer({
 
   useInput(
     (input, key) => {
-      if (input.startsWith("\u001B[<")) return;
       if (key.ctrl) {
         const lower = input.toLowerCase();
         if (lower === "b" || lower === "o" || lower === "e" || lower === "t") {
@@ -595,10 +590,7 @@ export function FileViewer({
       }
       if (key.escape) {
         if (openFile) {
-          setOpenFile(null);
-          setEditing(false);
-          setScrollOffset(0);
-          setMessage(EMPTY_MESSAGE);
+          closeOpenFile();
         } else {
           goToParent();
         }
@@ -611,7 +603,9 @@ export function FileViewer({
           return;
         }
         if (key.downArrow) {
-          setScrollOffset((current) => current + 1);
+          setScrollOffset((current) =>
+            Math.min(maxScrollOffset, current + 1)
+          );
           return;
         }
         if (input === "e" && !key.ctrl && !key.meta) {
