@@ -26,10 +26,15 @@ export interface TuiRunResult {
   summary: string;
 }
 
+export interface TuiRunGoalOptions {
+  readonly selfManage?: boolean;
+}
+
 export type TuiRunGoal = (
   goal: string,
   signal: AbortSignal,
-  sessionId?: string
+  sessionId?: string,
+  options?: TuiRunGoalOptions
 ) => Promise<TuiRunResult>;
 
 export type TuiWorkerMessageHandler = (input: {
@@ -82,16 +87,19 @@ export function useTurnOrchestration({
     (
       displayGoal: string,
       promptToSend?: string,
-      onFinished?: (outcome: TuiRunResult) => void
+      onFinished?: (outcome: TuiRunResult) => void,
+      runOptions?: TuiRunGoalOptions
     ): void => {
       const activeSessionId = store.getSnapshot().sessionId ?? undefined;
       const controller = store.beginUserTurn(displayGoal);
       const effectiveGoal = promptToSend ?? displayGoal;
       void applyPluginGoalHooks(effectiveGoal, displayCwd, pluginRegistry)
         .then((preparedGoal) =>
-          activeSessionId !== undefined
-            ? runGoal(preparedGoal, controller.signal, activeSessionId)
-            : runGoal(preparedGoal, controller.signal)
+          runOptions !== undefined
+            ? runGoal(preparedGoal, controller.signal, activeSessionId, runOptions)
+            : activeSessionId !== undefined
+              ? runGoal(preparedGoal, controller.signal, activeSessionId)
+              : runGoal(preparedGoal, controller.signal)
         )
         .then(async (result) => {
           if (pluginRegistry) {

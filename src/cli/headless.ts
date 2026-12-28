@@ -47,6 +47,7 @@ export interface HeadlessRunOptions {
   readonly reviewPolicy?: ReviewPolicy;
   readonly fastPath?: boolean;
   readonly directWorker?: boolean;
+  readonly selfManage?: boolean;
   readonly maxConcurrency?: number;
   readonly maxRetries?: number;
   readonly timeoutSeconds?: number;
@@ -219,6 +220,7 @@ export async function runHeadlessGoal(
         signal: controller.signal,
         ...(options.directWorker ? { directWorker: true } : {}),
         ...(options.fastPath || options.directWorker ? { fastPath: true } : {}),
+        ...(options.selfManage ? { selfManage: true } : {}),
         ...(effectiveReviewPolicy ? { reviewPolicy: effectiveReviewPolicy } : {})
       });
       summaryText = result.summary;

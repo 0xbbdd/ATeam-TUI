@@ -36,6 +36,7 @@ export interface GoalModeState {
   readonly currentRound: number;
   readonly maxRounds: number;
   readonly verifyCommand?: string;
+  readonly selfManage?: boolean;
   readonly startedAt: number;
   readonly updatedAt: number;
   readonly rounds: readonly GoalRoundRecord[];
@@ -53,6 +54,7 @@ export type ParsedGoalCommand =
       readonly objective: string;
       readonly maxRounds: number;
       readonly verifyCommand?: string;
+      readonly selfManage?: boolean;
     }
   | { readonly kind: "error"; readonly message: string };
 
@@ -161,10 +163,15 @@ export function parseGoalCommand(rawArgs: string): ParsedGoalCommand {
   let startIndex = first === "start" ? 1 : 0;
   let maxRounds = DEFAULT_GOAL_MAX_ROUNDS;
   let verifyCommand: string | undefined;
+  let selfManage = false;
   const objectiveTokens: string[] = [];
 
   for (let i = startIndex; i < tokens.length; i += 1) {
     const token = tokens[i]!;
+    if (token === "--self-manage" || token === "--self-managing") {
+      selfManage = true;
+      continue;
+    }
     if (token === "--max" || token === "--max-rounds") {
       const parsed = parseRoundsNumber(tokens[i + 1], token);
       if (typeof parsed === "string") return { kind: "error", message: parsed };
@@ -219,7 +226,8 @@ export function parseGoalCommand(rawArgs: string): ParsedGoalCommand {
     kind: "start",
     objective,
     maxRounds,
-    ...(verifyCommand ? { verifyCommand } : {})
+    ...(verifyCommand ? { verifyCommand } : {}),
+    ...(selfManage ? { selfManage: true } : {})
   };
 }
 
@@ -490,7 +498,7 @@ export function formatGoalStatusText(goal: GoalModeState | null): string {
     ].join("\n");
   }
   const lines = [
-    `Goal [${goal.status}] · round ${goal.currentRound}/${goal.maxRounds}`,
+    `Goal [${goal.status}${goal.selfManage ? " · self-manage" : ""}] · round ${goal.currentRound}/${goal.maxRounds}`,
     `Objective: ${goal.objective}`,
     ...(goal.verifyCommand ? [`Verify: ${goal.verifyCommand}`] : []),
     ...(goal.lastNote ? [`Latest: ${goal.lastNote}`] : [])
@@ -525,10 +533,10 @@ export function formatGoalStatusText(goal: GoalModeState | null): string {
 export function formatGoalHelpText(): string {
   return [
     "Goal mode commands (persistent autonomous pursuit):",
-    '  /goal [--max N] [--verify "<cmd>"] <objective>   Run thoroughly across rounds until achieved & verified',
-    "  /goal [status]                                   Show active or last goal progress & round history",
-    "  /goal pause                                      Pause after the current round completes",
-    "  /goal resume [--max N]                           Resume a paused, blocked, or max-rounds goal",
-    "  /goal stop                                       Stop the active goal loop immediately"
+    '  /goal [--max N] [--verify "<cmd>"] [--self-manage] <objective>   Run thoroughly across rounds until achieved & verified',
+    "  /goal [status]                                                   Show active or last goal progress & round history",
+    "  /goal pause                                                      Pause after the current round completes",
+    "  /goal resume [--max N]                                           Resume a paused, blocked, or max-rounds goal",
+    "  /goal stop                                                       Stop the active goal loop immediately"
   ].join("\n");
 }

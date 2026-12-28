@@ -29,7 +29,10 @@ import {
   type GoalVerifyRunner
 } from "../goal.js";
 import { errorMessage } from "../views/primitives.js";
-import type { TuiRunResult } from "./use-turn-orchestration.js";
+import type {
+  TuiRunGoalOptions,
+  TuiRunResult
+} from "./use-turn-orchestration.js";
 
 export interface UseGoalSchedulerOptions {
   store: TuiStore;
@@ -37,7 +40,8 @@ export interface UseGoalSchedulerOptions {
   startPlannerTurn: (
     displayGoal: string,
     promptToSend?: string,
-    onFinished?: (outcome: TuiRunResult) => void
+    onFinished?: (outcome: TuiRunResult) => void,
+    runOptions?: TuiRunGoalOptions
   ) => void;
   runVerifyCommand?: GoalVerifyRunner | undefined;
   schedulePersistence?: SchedulePersistence | undefined;
@@ -275,10 +279,15 @@ export function useGoalScheduler({
           .catch(() => undefined);
       }
       const prompt = buildGoalRoundPrompt(runningGoal, round, previousRound);
-      const displayLabel = `[Goal ${round}/${runningGoal.maxRounds}] ${runningGoal.objective}`;
-      startPlannerTurn(displayLabel, prompt, (outcome) => {
-        void onGoalRoundFinished(runningGoal.id, round, roundStartedAt, outcome);
-      });
+      const displayLabel = `[Goal ${round}/${runningGoal.maxRounds}${runningGoal.selfManage ? " · self-manage" : ""}] ${runningGoal.objective}`;
+      startPlannerTurn(
+        displayLabel,
+        prompt,
+        (outcome) => {
+          void onGoalRoundFinished(runningGoal.id, round, roundStartedAt, outcome);
+        },
+        runningGoal.selfManage ? { selfManage: true } : undefined
+      );
     },
     [
       manualCancelRef,
@@ -407,12 +416,15 @@ export function useGoalScheduler({
             ...(parsed.verifyCommand
               ? { verifyCommand: parsed.verifyCommand }
               : {}),
+            ...(parsed.selfManage ? { selfManage: true } : {}),
             startedAt: now,
             updatedAt: now,
             rounds: []
           };
           launchGoalRound(created, 1);
           return `🎯 Started autonomous goal mode (max ${created.maxRounds} rounds${
+            created.selfManage ? ", self-manage" : ""
+          }${
             created.verifyCommand ? `, verify: ${created.verifyCommand}` : ""
           }): ${created.objective}`;
         }

@@ -199,6 +199,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       "bypass Planner cold-start and execute a single bounded coder worker directly",
       false
     )
+    .option(
+      "--self-manage",
+      "enable self-managing team mode (SharedBoard + bounded team_recruit/team_retire)",
+      false
+    )
     .option("--max-concurrency <n>", "override worker max concurrency")
     .option("--max-retries <n>", "override task max retries")
     .option("--timeout <seconds>", "hard run timeout in seconds", "1800")
@@ -233,6 +238,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           reviewPolicy?: string;
           fastPath?: boolean;
           directWorker?: boolean;
+          selfManage?: boolean;
           plannerModel?: string;
           workerModel?: string;
           maxConcurrency?: string;
@@ -302,6 +308,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             ...(reviewPolicy !== undefined ? { reviewPolicy } : {}),
             ...(opts.fastPath ? { fastPath: true } : {}),
             ...(opts.directWorker ? { directWorker: true } : {}),
+            ...(opts.selfManage ? { selfManage: true } : {}),
             ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
             ...(maxRetries !== undefined ? { maxRetries } : {}),
             timeoutSeconds,
@@ -458,7 +465,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       const runGoal = async (
         goal: string,
         signal: AbortSignal,
-        sessionId?: string
+        sessionId?: string,
+        runOptions?: { readonly selfManage?: boolean }
       ) => {
         const config = readGlobalConfig(configPath);
         const permissionHandler = async (
@@ -494,7 +502,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           store.setSession(activeSession.id, activeSession.title);
           return await runtime.orchestrator.run(goal, cwd, {
             signal,
-            sessionId: activeSession.id
+            sessionId: activeSession.id,
+            ...(runOptions?.selfManage ? { selfManage: true } : {})
           });
         } finally {
           await runtime.close();
