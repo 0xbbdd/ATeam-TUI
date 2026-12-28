@@ -13,7 +13,7 @@ export interface GlobalConfigResult {
 }
 
 export function ateamHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.ATEAM_HOME === undefined
+  return !env.ATEAM_HOME || env.ATEAM_HOME.trim().length === 0
     ? join(homedir(), ".ateam")
     : resolve(env.ATEAM_HOME);
 }

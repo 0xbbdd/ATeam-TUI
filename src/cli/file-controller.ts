@@ -68,7 +68,10 @@ export function createFileController(root: string): TuiFileController {
   let rootRealPath: Promise<string> | undefined;
 
   const getRootRealPath = (): Promise<string> => {
-    rootRealPath ??= realpath(rootPath);
+    rootRealPath ??= realpath(rootPath).catch((error) => {
+      rootRealPath = undefined;
+      throw error;
+    });
     return rootRealPath;
   };
 

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -7,9 +8,11 @@ import { promisify } from "node:util";
 import type { HarnessDescriptor } from "../adapters/types.js";
 import {
   ateamHome,
+  createDefaultConfig,
   ensureGlobalConfig,
   globalConfigPath,
-  globalDatabasePath
+  globalDatabasePath,
+  readGlobalConfig
 } from "../config/index.js";
 import type { TeamConfig } from "../config/schema.js";
 import type { ReviewPolicy } from "../orchestrator/contracts.js";
@@ -89,7 +92,22 @@ export async function runHeadlessGoal(
 
   const baseConfig =
     options.configOverride ??
-    ensureGlobalConfig(resolve(options.configPath ?? globalConfigPath())).config;
+    (() => {
+      if (options.configPath) {
+        const resolvedConfig = resolve(options.configPath);
+        if (!existsSync(resolvedConfig)) {
+          throw new Error(`Config file not found: ${resolvedConfig}`);
+        }
+        return readGlobalConfig(resolvedConfig);
+      }
+      if (ephemeral) {
+        const defaultPath = globalConfigPath();
+        return existsSync(defaultPath)
+          ? readGlobalConfig(defaultPath)
+          : createDefaultConfig();
+      }
+      return ensureGlobalConfig(globalConfigPath()).config;
+    })();
   const effectiveConfig = applyHeadlessOverrides(baseConfig, options, workspaceMode, permissionMode);
   const timeoutSeconds =
     options.timeoutSeconds ?? effectiveConfig.orchestration.taskTimeoutSeconds;
@@ -322,6 +340,9 @@ function applyHeadlessOverrides(
       ...(options.workerModel ? { model: options.workerModel } : {})
     };
   }
+  const reviewerInheritsWorkerHarness =
+    !options.reviewerHarness ||
+    options.reviewerHarness === options.workerHarness;
   const reviewer = {
     ...base.reviewer,
     ...(options.reviewerHarness
@@ -329,7 +350,9 @@ function applyHeadlessOverrides(
       : options.workerHarness
         ? { harness: options.workerHarness }
         : {}),
-    ...(options.workerModel ? { model: options.workerModel } : {})
+    ...(options.workerModel && reviewerInheritsWorkerHarness
+      ? { model: options.workerModel }
+      : {})
   };
 
   return {
@@ -369,13 +392,15 @@ export async function captureGitState(
   cwd: string,
   includeDiff: boolean
 ): Promise<GitCaptureResult> {
+  let repoRoot: string;
   try {
     const check = await execFileAsync(
       "git",
-      ["rev-parse", "--is-inside-work-tree"],
+      ["rev-parse", "--show-toplevel"],
       { cwd, encoding: "utf8" }
     );
-    if (check.stdout.trim() !== "true") {
+    repoRoot = check.stdout.trim();
+    if (!repoRoot) {
       return { isGitRepo: false, changedFiles: [], diff: "" };
     }
   } catch {
@@ -388,21 +413,23 @@ export async function captureGitState(
   try {
     const status = await execFileAsync(
       "git",
-      ["status", "--porcelain", "--untracked-files=all"],
-      { cwd, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER }
+      ["status", "--porcelain", "-z", "--untracked-files=all"],
+      { cwd: repoRoot, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER }
     );
-    for (const rawLine of status.stdout.split("\n")) {
-      if (rawLine.length < 4) continue;
-      const code = rawLine.slice(0, 2);
-      const rawPath = rawLine.slice(3).trim();
-      const arrowIdx = rawPath.indexOf(" -> ");
-      const path = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
-      const unquoted =
-        path.startsWith('"') && path.endsWith('"') ? path.slice(1, -1) : path;
-      if (!unquoted) continue;
-      changedFiles.push(unquoted);
+    const entries = status.stdout.split("\0");
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || entry.length < 4) continue;
+      const code = entry.slice(0, 2);
+      const path = entry.slice(3);
+      // In `-z` format, renames/copies (`R`/`C`) follow with an extra NUL-terminated original path.
+      if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") {
+        i += 1;
+      }
+      if (!path) continue;
+      changedFiles.push(path);
       if (code === "??") {
-        untrackedFiles.push(unquoted);
+        untrackedFiles.push(path);
       }
     }
   } catch {
@@ -416,7 +443,7 @@ export async function captureGitState(
   const diffChunks: string[] = [];
   try {
     const tracked = await execFileAsync("git", ["diff", "HEAD"], {
-      cwd,
+      cwd: repoRoot,
       encoding: "utf8",
       maxBuffer: GIT_MAX_BUFFER
     });
@@ -427,7 +454,7 @@ export async function captureGitState(
     // Fallback for repos without HEAD commit yet
     try {
       const unstaged = await execFileAsync("git", ["diff"], {
-        cwd,
+        cwd: repoRoot,
         encoding: "utf8",
         maxBuffer: GIT_MAX_BUFFER
       });
@@ -444,7 +471,7 @@ export async function captureGitState(
       await execFileAsync(
         "git",
         ["diff", "--no-index", "--", "/dev/null", relPath],
-        { cwd, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER }
+        { cwd: repoRoot, encoding: "utf8", maxBuffer: GIT_MAX_BUFFER }
       );
     } catch (error) {
       // `git diff --no-index` exits with code 1 when files differ (always true for /dev/null vs new file).

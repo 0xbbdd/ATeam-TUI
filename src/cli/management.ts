@@ -88,14 +88,23 @@ export function createManagementController(
       cwd: options.cwd ?? process.cwd(),
       userHomeDir: ateamHome()
     });
+  const registeredPluginRoleIds = new Set<string>();
   const syncRoles = (config: TeamConfig): RoleRegistry => {
     for (const [name, server] of Object.entries(config.mcpServers)) {
       roles.registerMcpServer(name, server);
     }
     const pluginRoles =
       pluginRegistry?.list("role").map((item) => item.template) ?? [];
+    const nextPluginIds = new Set(pluginRoles.map((role) => role.id));
+    for (const previousId of registeredPluginRoleIds) {
+      if (!nextPluginIds.has(previousId)) {
+        roles.unregisterPluginRole(previousId);
+        registeredPluginRoleIds.delete(previousId);
+      }
+    }
     for (const pluginRole of pluginRoles) {
       roles.registerPluginRole(pluginRole);
+      registeredPluginRoleIds.add(pluginRole.id);
     }
     roles.reloadFromDisk();
     return roles;

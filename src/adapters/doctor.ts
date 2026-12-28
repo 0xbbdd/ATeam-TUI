@@ -22,14 +22,14 @@ export function checkHarness(descriptor: HarnessDescriptor): HarnessHealth {
 }
 
 export function resolveExecutable(command: string): string | undefined {
-  if (isAbsolute(command)) {
+  if (isAbsolute(command) || command.includes("/") || command.includes("\\")) {
     return isExecutable(command) ? command : undefined;
   }
 
   const path = process.env.PATH ?? "";
   const extensions =
     process.platform === "win32"
-      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
+      ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")]
       : [""];
 
   for (const directory of path.split(delimiter)) {

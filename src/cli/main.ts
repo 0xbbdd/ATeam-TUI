@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Command } from "commander";
-import { checkHarness, mergeHarnesses } from "../adapters/index.js";
+import { mergeHarnesses } from "../adapters/index.js";
 import {
   ateamHome,
   ensureGlobalConfig,
@@ -206,7 +206,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     )
     .option("--max-concurrency <n>", "override worker max concurrency")
     .option("--max-retries <n>", "override task max retries")
-    .option("--timeout <seconds>", "hard run timeout in seconds", "1800")
+    .option("--timeout <seconds>", "hard run timeout in seconds")
     .option("--trace <path>", "write incremental JSONL trajectory to file")
     .option("--diff-out <path>", "write captured git diff patch to file")
     .option("--include-diff", "embed git diff in --json output", false)
@@ -243,7 +243,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           workerModel?: string;
           maxConcurrency?: string;
           maxRetries?: string;
-          timeout: string;
+          timeout?: string;
           trace?: string;
           diffOut?: string;
           includeDiff?: boolean;
@@ -255,9 +255,12 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       ) => {
         const globalOpts = program.opts<{ cwd: string; config: string }>();
         const cwd = resolve(opts.cwd ?? globalOpts.cwd ?? process.cwd());
-        const configPath = resolve(
-          opts.config ?? globalOpts.config ?? globalConfigPath()
-        );
+        const explicitConfigPath =
+          opts.config !== undefined
+            ? resolve(opts.config)
+            : program.getOptionValueSource("config") === "cli"
+              ? resolve(globalOpts.config)
+              : undefined;
 
         const promptText = await resolveHeadlessPrompt(
           opts.prompt ?? positionalPrompt,
@@ -266,7 +269,10 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
 
         const permissionMode = parseHeadlessPermission(opts.permission);
         const workspaceMode = parseWorkspaceMode(opts.workspace);
-        const timeoutSeconds = parsePositiveInt(opts.timeout, "--timeout");
+        const timeoutSeconds =
+          opts.timeout !== undefined
+            ? parsePositiveInt(opts.timeout, "--timeout")
+            : undefined;
         const maxConcurrency =
           opts.maxConcurrency !== undefined
             ? parsePositiveInt(opts.maxConcurrency, "--max-concurrency")
@@ -294,7 +300,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           const result = await runHeadlessGoal({
             prompt: promptText,
             cwd,
-            configPath,
+            ...(explicitConfigPath ? { configPath: explicitConfigPath } : {}),
             permissionMode,
             workspaceMode,
             ephemeral: opts.persist !== true,
@@ -311,7 +317,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             ...(opts.selfManage ? { selfManage: true } : {}),
             ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
             ...(maxRetries !== undefined ? { maxRetries } : {}),
-            timeoutSeconds,
+            ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
             ...(opts.trace ? { tracePath: opts.trace } : {}),
             ...(opts.diffOut ? { diffOutPath: opts.diffOut } : {}),
             captureDiff: Boolean(opts.diffOut || opts.includeDiff),
@@ -602,28 +608,6 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
   await program.parseAsync(argv);
 }
 
-export function plannerHealth(
-  configPath: string
-): { installed: boolean; message: string } {
-  const config = readGlobalConfig(configPath);
-  const planner = mergeHarnesses(config.harnesses).find(
-    (harness) => harness.id === config.planner.harness
-  );
-  if (!planner) {
-    return {
-      installed: false,
-      message: `Planner harness "${config.planner.harness}" is not configured`
-    };
-  }
-  const health = checkHarness(planner);
-  return {
-    installed: health.installed,
-    message: health.installed
-      ? `${planner.name} is ready`
-      : health.error ?? `${planner.name} is unavailable`
-  };
-}
-
 async function resolveHeadlessPrompt(
   inlinePrompt: string | undefined,
   promptFile: string | undefined
@@ -732,8 +716,40 @@ function executeGoalVerifyCommand(
 
     const child = spawn(shell, shellArgs, {
       cwd,
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32"
     });
+
+    const killTree = (): void => {
+      const pid = child.pid;
+      if (pid === undefined) return;
+      if (process.platform === "win32") {
+        spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore"
+        });
+        return;
+      }
+      try {
+        process.kill(-pid, "SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore already exited.
+        }
+      }
+      const escalate = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // Ignore already exited.
+          }
+        }
+      }, 300);
+      escalate.unref?.();
+    };
 
     const maxChars = 16_000;
     let output = "";
@@ -760,13 +776,13 @@ function executeGoalVerifyCommand(
     };
 
     const onAbort = (): void => {
-      child.kill("SIGTERM");
+      killTree();
       finish(130, "Verification cancelled.");
     };
     signal.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      child.kill("SIGTERM");
+      killTree();
       finish(124, `Verification timed out after ${Math.round(timeoutMs / 1_000)}s.`);
     }, timeoutMs);
     timer.unref?.();

@@ -149,7 +149,7 @@ export function parseConfig(input: unknown, options: ParseConfigOptions = {}): T
   let merged: Record<string, unknown>;
   try {
     merged = mergeConfig(
-      cloneValue(defaultConfig) as Record<string, unknown>,
+      defaultConfig as unknown as Record<string, unknown>,
       raw
     );
   } catch (error) {

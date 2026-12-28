@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import type { OrchestratorEvent, TaskStatus } from "../protocol/events.js";
-import type { TaskSpec } from "../protocol/team.js";
 import type {
   AcpRunInput,
   AcpRunOutput,
@@ -43,6 +43,7 @@ interface QueuedPromptEntry {
   prompt: string;
   client: acp.AgentContext;
   userMessageEmitted: boolean;
+  emitPromise?: Promise<void>;
 }
 
 interface SessionState {
@@ -175,13 +176,22 @@ export class ATeamAcpV2Agent {
     params: acp.ResumeSessionRequest,
     client?: acp.AgentContext
   ): Promise<acp.ResumeSessionResponse> {
+    const cwd = this.#validateCwd(params.cwd);
     let session = this.#sessions.get(params.sessionId);
+    let fromStore = false;
     if (!session && this.#store) {
       const persisted = this.#store.getSession(params.sessionId);
       if (persisted) {
+        const persistedCwd = canonicalizeExistingPath(persisted.cwd);
+        if (persistedCwd !== cwd) {
+          throw acp.RequestError.invalidParams(
+            { cwd: params.cwd },
+            `session cwd ${params.cwd} does not match ${persisted.cwd}`
+          );
+        }
         session = {
           sessionId: persisted.id,
-          cwd: persisted.cwd,
+          cwd: persistedCwd,
           title: persisted.title,
           open: true,
           state: "idle",
@@ -194,16 +204,18 @@ export class ATeamAcpV2Agent {
           announcedChildren: new Set(),
           idempotency: new Map()
         };
-        this.#sessions.set(persisted.id, session);
+        fromStore = true;
       }
     }
     if (!session) throw acp.RequestError.sessionNotFound(params.sessionId);
-    const cwd = this.#validateCwd(params.cwd);
-    if (session.cwd !== cwd) {
+    if (canonicalizeExistingPath(session.cwd) !== cwd) {
       throw acp.RequestError.invalidParams(
         { cwd: params.cwd },
         `session cwd ${params.cwd} does not match ${session.cwd}`
       );
+    }
+    if (fromStore) {
+      this.#sessions.set(session.sessionId, session);
     }
 
     session.open = true;
@@ -282,15 +294,7 @@ export class ATeamAcpV2Agent {
       const messageId = `ateam-user-${randomUUID()}`;
       if (key) session.idempotency.set(key, { messageId, prompt });
       const position = session.queuedPrompts.length + 1;
-      session.queuedPrompts.push({
-        messageId,
-        prompt,
-        client,
-        userMessageEmitted: true
-      });
-      session.updatedAt = new Date().toISOString();
-
-      void (async () => {
+      const emitPromise = (async () => {
         await client.notify(acp.methods.client.session.update, {
           sessionId: session.sessionId,
           update: {
@@ -306,6 +310,14 @@ export class ATeamAcpV2Agent {
           `Queued (#${position}): will run after the active turn completes.\n`
         );
       })().catch(() => undefined);
+      session.queuedPrompts.push({
+        messageId,
+        prompt,
+        client,
+        userMessageEmitted: true,
+        emitPromise
+      });
+      session.updatedAt = new Date().toISOString();
 
       return { messageId };
     }
@@ -322,7 +334,8 @@ export class ATeamAcpV2Agent {
       client,
       userMessageEmitted: false
     };
-    const run = this.#runSessionLoop(session, initialEntry);
+    let run!: Promise<void>;
+    run = this.#runSessionLoop(session, initialEntry, () => session.runPromise === run);
     session.runPromise = run;
     void run.finally(() => {
       if (session.runPromise === run) session.runPromise = null;
@@ -350,7 +363,8 @@ export class ATeamAcpV2Agent {
 
   async #runSessionLoop(
     session: SessionState,
-    initialEntry: QueuedPromptEntry
+    initialEntry: QueuedPromptEntry,
+    isCurrentRun: () => boolean
   ): Promise<void> {
     let current: QueuedPromptEntry | undefined = initialEntry;
     let lastClient = initialEntry.client;
@@ -388,11 +402,13 @@ export class ATeamAcpV2Agent {
         current = session.queuedPrompts.shift();
       }
     } finally {
-      session.abort = null;
-      session.state = "idle";
-      session.lastStopReason = stopReason;
-      session.updatedAt = new Date().toISOString();
-      await this.#sendIdle(session, lastClient, stopReason).catch(() => undefined);
+      if (isCurrentRun()) {
+        session.abort = null;
+        session.state = "idle";
+        session.lastStopReason = stopReason;
+        session.updatedAt = new Date().toISOString();
+        await this.#sendIdle(session, lastClient, stopReason).catch(() => undefined);
+      }
     }
   }
 
@@ -400,7 +416,7 @@ export class ATeamAcpV2Agent {
     session: SessionState,
     entry: QueuedPromptEntry
   ): Promise<string> {
-    const { prompt, messageId, client, userMessageEmitted } = entry;
+    const { prompt, messageId, client, userMessageEmitted, emitPromise } = entry;
     const abort = new AbortController();
     session.abort = abort;
     let stopReason: string = "error";
@@ -408,16 +424,22 @@ export class ATeamAcpV2Agent {
     const deactivatePermissions = this.#permissions?.activateForSession(
       session.sessionId,
       async (request) => {
+        const permSignal = request.signal
+          ? AbortSignal.any([abort.signal, request.signal])
+          : abort.signal;
         const response = await client.request(
           acp.methods.client.session.requestPermission,
-          permissionRequestToV2(session.sessionId, request)
+          permissionRequestToV2(session.sessionId, request),
+          { cancellationSignal: permSignal, stopWaitingOnCancel: true }
         );
         return response as unknown as PermissionDecision;
       }
     );
 
     try {
-      if (!userMessageEmitted) {
+      if (emitPromise) {
+        await emitPromise;
+      } else if (!userMessageEmitted) {
         await client.notify(acp.methods.client.session.update, {
           sessionId: session.sessionId,
           update: {
@@ -631,7 +653,7 @@ export class ATeamAcpV2Agent {
   }
 
   async #sendChildText(
-    session: SessionState,
+    _session: SessionState,
     client: acp.AgentContext,
     taskId: string,
     text: string
@@ -712,8 +734,11 @@ export class ATeamAcpV2Agent {
         `cwd must be an absolute path: ${cwd}`
       );
     }
-    const resolved = resolve(cwd);
-    if (this.#allowedRoot && !isInside(this.#allowedRoot, resolved)) {
+    const resolved = canonicalizeExistingPath(cwd);
+    if (
+      this.#allowedRoot &&
+      !isInside(canonicalizeExistingPath(this.#allowedRoot), resolved)
+    ) {
       throw acp.RequestError.invalidParams(
         { cwd },
         `cwd must be inside the configured ATeam root: ${this.#allowedRoot}`
@@ -723,14 +748,7 @@ export class ATeamAcpV2Agent {
   }
 }
 
-export function createAcpV2App(
-  service: AcpRunService,
-  allowedRoot?: string,
-  permissions?: AcpPermissionBroker,
-  store?: SqliteRunStore,
-  options?: AcpV2AgentOptions
-): acp.AgentApp {
-  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store, options);
+function bindAcpV2Agent(agent: ATeamAcpV2Agent): acp.AgentApp {
   return acp
     .agent({ name: "ateam-cli-v2" })
     .onConnect((connection) => {
@@ -759,6 +777,17 @@ export function createAcpV2App(
     });
 }
 
+export function createAcpV2App(
+  service: AcpRunService,
+  allowedRoot?: string,
+  permissions?: AcpPermissionBroker,
+  store?: SqliteRunStore,
+  options?: AcpV2AgentOptions
+): acp.AgentApp {
+  const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store, options);
+  return bindAcpV2Agent(agent);
+}
+
 export async function serveAcpV2(
   service: AcpRunService,
   allowedRoot?: string,
@@ -769,32 +798,7 @@ export async function serveAcpV2(
   const input = Writable.toWeb(process.stdout);
   const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
   const agent = new ATeamAcpV2Agent(service, allowedRoot, permissions, store, options);
-  const app = acp
-    .agent({ name: "ateam-cli-v2" })
-    .onConnect((connection) => {
-      connection.signal.addEventListener(
-        "abort",
-        () => {
-          void agent.cancelAll();
-        },
-        { once: true }
-      );
-    })
-    .onRequest(acp.methods.agent.initialize, ({ params }) => agent.initialize(params))
-    .onRequest(acp.methods.agent.session.new, ({ params }) => agent.newSession(params))
-    .onRequest(acp.methods.agent.session.list, ({ params }) => agent.listSessions(params))
-    .onRequest(acp.methods.agent.session.resume, ({ params, client }) =>
-      agent.resumeSession(params, client)
-    )
-    .onRequest(acp.methods.agent.session.close, ({ params, client }) =>
-      agent.closeSession(params, client)
-    )
-    .onRequest(acp.methods.agent.session.prompt, ({ params, client }) =>
-      agent.prompt(params, client)
-    )
-    .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
-      agent.cancel(params);
-    });
+  const app = bindAcpV2Agent(agent);
 
   const connection = app.connect(acp.ndJsonStream(input, output));
   try {
@@ -830,6 +834,15 @@ function mapTaskStatus(status: TaskStatus): acp.PlanEntryStatus {
 
 function childSessionId(taskId: string): string {
   return `worker-${taskId}`;
+}
+
+function canonicalizeExistingPath(pathValue: string): string {
+  const resolved = resolve(pathValue);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 function isInside(root: string, candidate: string): boolean {

@@ -291,16 +291,36 @@ export class TuiTerminalController {
         typeof child.pid === "number" &&
         child.pid > 0
       ) {
+        const pid = child.pid;
         try {
-          process.kill(-child.pid, "SIGTERM");
+          process.kill(-pid, "SIGHUP");
         } catch {
           // Ignore ESRCH/EPERM when the process group already exited.
         }
+        try {
+          process.kill(-pid, "SIGTERM");
+        } catch {
+          // Ignore ESRCH/EPERM when the process group already exited.
+        }
+        const escalate = setTimeout(() => {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+            // Ignore already exited.
+          }
+        }, 200);
+        escalate.unref?.();
       }
       try {
         child.kill("SIGTERM");
       } catch {
         // Ignore ESRCH and other races after a natural shell exit.
+      }
+      try {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      } catch {
+        // Ignore stream destruction failures.
       }
       try {
         child.unref?.();

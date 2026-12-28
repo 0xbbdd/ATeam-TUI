@@ -121,8 +121,14 @@ export async function updateLocalPluginsText(
     }
   } else {
     const batch = await updateAllPlugins(root, updateOpts);
-    if (batch.updated.length === 0 && batch.failed.length === 0) {
+    if (
+      batch.updated.length === 0 &&
+      batch.failed.length === 0 &&
+      batch.skipped.length === 0
+    ) {
       summaryLines.push("All plugins are up to date.");
+    } else if (batch.updated.length === 0 && batch.failed.length === 0) {
+      summaryLines.push("No plugins updated.");
     }
     for (const item of batch.updated) {
       summaryLines.push(
@@ -134,6 +140,9 @@ export async function updateLocalPluginsText(
     }
     for (const item of batch.failed) {
       summaryLines.push(`Failed ${item.id}: ${item.error}`);
+    }
+    if (batch.failed.length > 0) {
+      process.exitCode = 1;
     }
   }
 

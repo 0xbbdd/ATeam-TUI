@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import readline from "node:readline/promises";
 import type {
@@ -58,7 +58,7 @@ function isReadOnly(request: AcpPermissionRequest): boolean {
 function evaluatePaths(
   request: AcpPermissionRequest,
   options: PermissionOptions
-): "allow" | "deny" | undefined {
+): "deny" | undefined {
   const locations = request.toolCall.locations ?? [];
   const allowed = options.config?.allowedPaths ?? [];
   const denied = options.config?.deniedPaths ?? [];
@@ -100,21 +100,41 @@ function evaluatePaths(
   return undefined;
 }
 
-function canonicalizePath(cwd: string, path: string): string {
+function canonicalizePath(cwd: string, path: string, depth = 0): string {
   const absolute = resolve(cwd, path);
-  if (existsSync(absolute)) {
-    try {
-      return realpathSync.native(absolute);
-    } catch {
-      return absolute;
+  if (depth > 20) return absolute;
+
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    // Handle dangling symlinks and non-existent paths safely without bypassing path guards.
+  }
+
+  try {
+    const stat = lstatSync(absolute);
+    if (stat.isSymbolicLink()) {
+      const target = readlinkSync(absolute);
+      return canonicalizePath(dirname(absolute), target, depth + 1);
     }
+  } catch {
+    // Path itself does not exist; walk ancestors.
   }
 
   const suffix: string[] = [];
   let current = absolute;
-  while (!existsSync(current) && dirname(current) !== current) {
-    suffix.unshift(basename(current));
-    current = dirname(current);
+  while (dirname(current) !== current) {
+    try {
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink()) {
+        const target = readlinkSync(current);
+        const resolvedBase = canonicalizePath(dirname(current), target, depth + 1);
+        return join(resolvedBase, ...suffix);
+      }
+      return join(realpathSync.native(current), ...suffix);
+    } catch {
+      suffix.unshift(basename(current));
+      current = dirname(current);
+    }
   }
   try {
     return join(realpathSync.native(current), ...suffix);
@@ -154,9 +174,20 @@ export async function promptForPermission(
   request.options.forEach((option, index) => {
     process.stderr.write(`  ${index + 1}. ${option.name} [${option.kind}]\n`);
   });
-  const answer = (
-    await rl.question("Choose an option (default deny): ")
-  ).trim();
+  let answer: string;
+  try {
+    answer = (
+      await rl.question(
+        "Choose an option (default deny): ",
+        request.signal ? { signal: request.signal } : {}
+      )
+    ).trim();
+  } catch {
+    if (request.signal?.aborted) {
+      return "cancelled";
+    }
+    answer = "";
+  }
   const selected = Number.parseInt(answer, 10);
   if (Number.isInteger(selected) && selected >= 1 && selected <= request.options.length) {
     return request.options[selected - 1]?.optionId ?? "deny";

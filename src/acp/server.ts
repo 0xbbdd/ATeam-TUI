@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import * as v2 from "@agentclientprotocol/sdk/experimental/v2";
-import type { OrchestratorEvent, RunStatus, TaskStatus } from "../protocol/events.js";
+import type { OrchestratorEvent, TaskStatus } from "../protocol/events.js";
 import type { AcpPermissionBroker } from "./permission-broker.js";
 import { createAcpV2App } from "./v2-server.js";
 
@@ -77,8 +78,11 @@ export class ATeamAcpAgent {
         `cwd must be an absolute path: ${params.cwd}`
       );
     }
-    const sessionCwd = resolve(params.cwd);
-    if (this.#allowedRoot && !isInside(this.#allowedRoot, sessionCwd)) {
+    const sessionCwd = canonicalizeExistingPath(params.cwd);
+    if (
+      this.#allowedRoot &&
+      !isInside(canonicalizeExistingPath(this.#allowedRoot), sessionCwd)
+    ) {
       throw acp.RequestError.invalidParams(
         { cwd: params.cwd },
         `cwd must be inside the configured ATeam root: ${this.#allowedRoot}`
@@ -127,13 +131,20 @@ export class ATeamAcpAgent {
     let deactivatePermissions: (() => void) | undefined;
 
     try {
-      deactivatePermissions = this.#permissions?.activate((request) =>
-        client.request(acp.methods.client.session.requestPermission, {
-          sessionId: session.sessionId,
-          toolCall: request.toolCall,
-          options: request.options
-        })
-      );
+      deactivatePermissions = this.#permissions?.activate((request) => {
+        const permSignal = request.signal
+          ? AbortSignal.any([runSignal, request.signal])
+          : runSignal;
+        return client.request(
+          acp.methods.client.session.requestPermission,
+          {
+            sessionId: session.sessionId,
+            toolCall: request.toolCall,
+            options: request.options
+          },
+          { cancellationSignal: permSignal, stopWaitingOnCancel: true }
+        );
+      });
 
       await client.notify(acp.methods.client.session.update, {
         sessionId: session.sessionId,
@@ -454,8 +465,12 @@ function mapTaskStatus(status: TaskStatus): acp.PlanEntryStatus | undefined {
       return "in_progress";
     case "completed":
       return "completed";
-    default:
+    case "queued":
       return "pending";
+    case "failed":
+    case "blocked":
+    case "cancelled":
+      return undefined;
   }
 }
 
@@ -463,8 +478,13 @@ function childSessionId(taskId: string): string {
   return `worker-${taskId}`;
 }
 
-export function statusLabel(status: RunStatus): string {
-  return status.replaceAll("_", " ");
+function canonicalizeExistingPath(pathValue: string): string {
+  const resolved = resolve(pathValue);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 function isInside(root: string, candidate: string): boolean {

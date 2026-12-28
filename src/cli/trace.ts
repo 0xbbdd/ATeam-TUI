@@ -127,7 +127,6 @@ export class JsonlTraceRecorder implements EventSink {
   readonly #startedMs: number;
   #seq = 0;
   #meta: TraceRunMeta | undefined;
-  #fileInitialized = false;
 
   #planTaskCount = 0;
   #tasksStarted = 0;
@@ -159,7 +158,6 @@ export class JsonlTraceRecorder implements EventSink {
     if (this.#tracePath) {
       mkdirSync(dirname(this.#tracePath), { recursive: true });
       writeFileSync(this.#tracePath, "", "utf8");
-      this.#fileInitialized = true;
     }
   }
 
@@ -346,10 +344,6 @@ export class JsonlTraceRecorder implements EventSink {
 
   #appendRecord(record: JsonlTraceRecord): void {
     if (!this.#tracePath) return;
-    if (!this.#fileInitialized) {
-      mkdirSync(dirname(this.#tracePath), { recursive: true });
-      this.#fileInitialized = true;
-    }
     appendFileSync(this.#tracePath, `${JSON.stringify(record)}\n`, "utf8");
   }
 }

@@ -1,11 +1,7 @@
-import {
-  spawn,
-  spawnSync,
-  type ChildProcess
-} from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
-import type { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import type {
   Harness,
@@ -22,45 +18,28 @@ import {
   type AcpPermissionHandler,
   type AcpPermissionRequest
 } from "./permission.js";
-import { extractUsage, mergeUsage, overlayUsage } from "./usage.js";
+import {
+  extractCumulativeCostUSD,
+  extractUsage,
+  mergeUsage,
+  overlayUsage
+} from "./usage.js";
+import {
+  deferred,
+  errorFrom,
+  expandEnvironment,
+  killProcessTree,
+  killRemainingProcessGroup,
+  readableFromChildOutput,
+  usageResult,
+  waitForAbort,
+  writeChunk,
+  type Deferred
+} from "./harness-utils.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 const MAX_STDERR_CHARS = 64 * 1024;
-
-interface Deferred<T> {
-  readonly promise: Promise<T>;
-  readonly settled: boolean;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolvePromise!: (value: T) => void;
-  let rejectPromise!: (error: unknown) => void;
-  let isSettled = false;
-  const promise = new Promise<T>((resolve, reject) => {
-    resolvePromise = resolve;
-    rejectPromise = reject;
-  });
-
-  return {
-    promise,
-    get settled() {
-      return isSettled;
-    },
-    resolve(value: T) {
-      if (isSettled) return;
-      isSettled = true;
-      resolvePromise(value);
-    },
-    reject(error: unknown) {
-      if (isSettled) return;
-      isSettled = true;
-      rejectPromise(error);
-    }
-  };
-}
 
 export class AcpV2HarnessTimeoutError extends Error {
   constructor(message: string) {
@@ -104,81 +83,15 @@ interface PromptState {
   onToolUpdate?: (update: acp.SessionUpdate) => void;
   onPermission?: AcpPermissionHandler;
   idle: Deferred<string>;
+  runInAsyncContext: <R>(fn: () => R) => R;
 }
 
 interface ActivePromptState extends PromptState {
   sessionId: string;
 }
 
-function usageResult(
-  usage: HarnessUsage | undefined
-): { usage?: HarnessUsage } {
-  return usage === undefined ? {} : { usage };
-}
-
-function errorFrom(value: unknown): Error {
-  return value instanceof Error ? value : new Error(String(value));
-}
-
 function isToolUpdate(update: acp.SessionUpdate): boolean {
   return update.sessionUpdate === "tool_call_update";
-}
-
-function writeChunk(stream: Writable, chunk: Uint8Array): Promise<void> {
-  if (stream.destroyed || !stream.writable) {
-    return Promise.reject(new Error("ACP v2 harness stdin is closed"));
-  }
-
-  return new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      stream.off("drain", onDrain);
-      reject(error);
-    };
-    const onDrain = (): void => {
-      stream.off("error", onError);
-      resolve();
-    };
-
-    stream.once("error", onError);
-    if (stream.write(chunk)) {
-      stream.off("error", onError);
-      resolve();
-    } else {
-      stream.once("drain", onDrain);
-    }
-  });
-}
-
-function readableFromChildOutput(output: Readable): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const onData = (chunk: Buffer | string): void => {
-        const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-        controller.enqueue(new Uint8Array(bytes));
-      };
-      const onEnd = (): void => {
-        output.off("data", onData);
-        output.off("error", onError);
-        try {
-          controller.close();
-        } catch {
-          // The SDK may already have cancelled the stream.
-        }
-      };
-      const onError = (error: Error): void => {
-        output.off("data", onData);
-        output.off("end", onEnd);
-        controller.error(error);
-      };
-
-      output.on("data", onData);
-      output.once("end", onEnd);
-      output.once("error", onError);
-    },
-    cancel() {
-      output.destroy();
-    }
-  });
 }
 
 function permissionRequestFromV2(
@@ -225,9 +138,10 @@ export class AcpV2Harness implements Harness {
   readonly #clientInfo: NonNullable<AcpV2HarnessOptions["clientInfo"]>;
   readonly #permissionHandler: AcpPermissionHandler | undefined;
   readonly #promptStates = new Map<string, ActivePromptState>();
+  readonly #cancelledSessions = new Set<string>();
+  readonly #lastCumulativeCostBySession = new Map<string, number>();
 
   #child: ChildProcess | undefined;
-  #clientApp?: acp.ClientApp;
   #context: acp.ClientContext | undefined;
   #connectionTask?: Promise<void>;
   #ready?: Deferred<void>;
@@ -311,8 +225,11 @@ export class AcpV2Harness implements Harness {
     const state: ActivePromptState = {
       sessionId,
       text: "",
-      idle: deferred<string>()
+      idle: deferred<string>(),
+      runInAsyncContext: AsyncLocalStorage.snapshot()
     };
+    // Prevent unhandled rejection if the child exits before state.idle.promise is awaited.
+    void state.idle.promise.catch(() => undefined);
     if (promptOptions.onText) state.onText = promptOptions.onText;
     if (promptOptions.onUpdate) state.onUpdate = promptOptions.onUpdate;
     if (promptOptions.onToolUpdate) state.onToolUpdate = promptOptions.onToolUpdate;
@@ -379,6 +296,7 @@ export class AcpV2Harness implements Harness {
             `ACP v2 harness "${this.descriptor.id}" prompt timed out after ${timeoutMs}ms`
           );
         }
+        await this.#settleIdleBriefly(state.idle.promise);
         return { text: state.text, sessionId, stopReason: "cancelled", ...usageResult(state.usage) };
       }
 
@@ -389,6 +307,7 @@ export class AcpV2Harness implements Harness {
             `ACP v2 harness "${this.descriptor.id}" prompt timed out after ${timeoutMs}ms`
           );
         }
+        await this.#settleIdleBriefly(state.idle.promise);
         return { text: state.text, sessionId, stopReason: "cancelled", ...usageResult(state.usage) };
       }
 
@@ -413,14 +332,33 @@ export class AcpV2Harness implements Harness {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onExternalAbort);
       this.#promptStates.delete(sessionId);
+      this.#cancelledSessions.delete(sessionId);
     }
   }
 
   async cancel(sessionId: string): Promise<void> {
-    if (this.#closed) return;
+    if (this.#closed || this.#cancelledSessions.has(sessionId)) return;
+    if (this.#child && (this.#child.exitCode !== null || this.#child.signalCode !== null)) {
+      return;
+    }
     const context = this.#context;
     if (!context) return;
+    this.#cancelledSessions.add(sessionId);
     await context.notify(acp.methods.agent.session.cancel, { sessionId });
+  }
+
+  async #settleIdleBriefly(idlePromise: Promise<string>): Promise<void> {
+    const settleWindowMs = Math.min(350, this.#closeTimeoutMs);
+    let settleTimer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      idlePromise.catch(() => undefined),
+      new Promise<void>((resolvePromise) => {
+        settleTimer = setTimeout(resolvePromise, settleWindowMs);
+        settleTimer.unref?.();
+      })
+    ]).finally(() => {
+      if (settleTimer) clearTimeout(settleTimer);
+    });
   }
 
   async close(): Promise<void> {
@@ -466,22 +404,32 @@ export class AcpV2Harness implements Harness {
     mcpServers?: readonly HarnessMcpServer[]
   ): Promise<string> {
     const v2McpServers: acp.McpServer[] = mcpServers
-      ? mcpServers.map((server): acp.McpServer => {
+      ? mcpServers.flatMap((server): acp.McpServer[] => {
           if ("type" in server) {
-            return {
-              type: "http",
-              name: server.name,
-              url: server.url,
-              headers: server.headers
-            };
+            if (server.type === "sse") {
+              this.#writeStderr(
+                `[acp-v2:${this.descriptor.id}] skipping unsupported SSE MCP server "${server.name}" (ACP v2 supports http and stdio only)\n`
+              );
+              return [];
+            }
+            return [
+              {
+                type: "http",
+                name: server.name,
+                url: server.url,
+                headers: server.headers
+              }
+            ];
           }
-          return {
-            type: "stdio",
-            name: server.name,
-            command: server.command,
-            args: server.args,
-            env: server.env
-          };
+          return [
+            {
+              type: "stdio",
+              name: server.name,
+              command: server.command,
+              args: server.args,
+              env: server.env
+            }
+          ];
         })
       : [];
     const response = await this.#requestWithTimeout(
@@ -507,7 +455,7 @@ export class AcpV2Harness implements Harness {
 
     const childEnv = {
       ...process.env,
-      ...expandEnvironment(this.#options.env, this.descriptor.id),
+      ...(this.#options.env ?? {}),
       ...expandEnvironment(this.descriptor.env, this.descriptor.id)
     };
     const child = spawn(this.descriptor.command, this.descriptor.args, {
@@ -580,16 +528,17 @@ export class AcpV2Harness implements Harness {
     const app = acp.client({ name: "ateam-cli-acp-v2-client" });
     app.onRequest(acp.methods.client.session.requestPermission, async ({ params, signal }) => {
       const state = this.#promptStates.get(params.sessionId);
-      return (await resolvePermissionRequest(
-        permissionRequestFromV2(params, signal),
-        state?.onPermission ?? this.#permissionHandler
-      )) as unknown as acp.RequestPermissionResponse;
+      const request = permissionRequestFromV2(params, signal);
+      const handler = state?.onPermission ?? this.#permissionHandler;
+      const decision = state
+        ? await state.runInAsyncContext(() => resolvePermissionRequest(request, handler))
+        : await resolvePermissionRequest(request, handler);
+      return decision as unknown as acp.RequestPermissionResponse;
     });
     app.onNotification(acp.methods.client.session.update, ({ params }) => {
       this.#handleSessionUpdate(params);
     });
 
-    this.#clientApp = app;
     const ready = deferred<void>();
     const finishConnection = deferred<void>();
     this.#ready = ready;
@@ -664,9 +613,18 @@ export class AcpV2Harness implements Harness {
       state.idle.resolve(typeof stopReason === "string" ? stopReason : "end_turn");
     }
 
-    if (state) {
-      const merged = mergeUsage(state.usage, extractUsage(update));
-      if (merged) state.usage = merged;
+    if (state && update.sessionUpdate === "usage_update") {
+      const usage = extractUsage(update);
+      if (usage) {
+        const cumulative = extractCumulativeCostUSD(update);
+        if (cumulative !== undefined) {
+          const prior = this.#lastCumulativeCostBySession.get(notification.sessionId) ?? 0;
+          usage.costUSD = Math.max(0, cumulative - prior);
+          this.#lastCumulativeCostBySession.set(notification.sessionId, cumulative);
+        }
+        const merged = mergeUsage(state.usage, usage);
+        if (merged) state.usage = merged;
+      }
     }
 
     if (state?.onUpdate) {
@@ -846,107 +804,4 @@ export class AcpV2HarnessFactory implements HarnessFactory {
   create(descriptor: HarnessDescriptor, options: HarnessLaunchOptions): AcpV2Harness {
     return new AcpV2Harness(descriptor, options);
   }
-}
-
-function expandEnvironment(
-  env: NodeJS.ProcessEnv | Record<string, string> | undefined,
-  harnessId: string
-): Record<string, string> {
-  if (!env) return {};
-  const expanded: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined) continue;
-    expanded[key] = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => {
-      const resolved = process.env[name];
-      if (resolved === undefined) {
-        throw new Error(
-          `Environment variable ${name} referenced by ACP v2 harness ${harnessId} is not set`
-        );
-      }
-      return resolved;
-    });
-  }
-  return expanded;
-}
-
-function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  const pid = child.pid;
-  if (pid === undefined) return;
-
-  if (process.platform === "win32") {
-    if (signal === "SIGKILL") {
-      spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
-        windowsHide: true,
-        stdio: "ignore"
-      });
-    } else {
-      child.kill(signal);
-    }
-    return;
-  }
-
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      child.kill(signal);
-    } catch {
-      // The process group may already be gone.
-    }
-  }
-}
-
-async function killRemainingProcessGroup(child: ChildProcess): Promise<void> {
-  if (child.pid === undefined) return;
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore"
-    });
-    return;
-  }
-
-  killProcessTree(child, "SIGTERM");
-  await new Promise<void>((resolvePromise) => {
-    const timer = setTimeout(resolvePromise, 50);
-    timer.unref?.();
-  });
-  killProcessTree(child, "SIGKILL");
-}
-
-type AbortableResult<T> =
-  | { aborted: false; value: T }
-  | { aborted: true };
-
-function waitForAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal
-): Promise<AbortableResult<T>> {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.resolve({ aborted: true });
-  }
-
-  return new Promise<AbortableResult<T>>((resolvePromise, rejectPromise) => {
-    let settled = false;
-    const cleanup = (): void => signal.removeEventListener("abort", onAbort);
-    const finish = (result: AbortableResult<T>): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolvePromise(result);
-    };
-    const onAbort = (): void => finish({ aborted: true });
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => finish({ aborted: false, value }),
-      (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (signal.aborted) resolvePromise({ aborted: true });
-        else rejectPromise(error);
-      }
-    );
-  });
 }

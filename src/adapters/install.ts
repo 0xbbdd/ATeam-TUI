@@ -39,7 +39,8 @@ async function runHarnessCommand(
       encoding: "utf8",
       maxBuffer: 20 * 1024 * 1024,
       timeout: 10 * 60_000,
-      env: process.env
+      env: process.env,
+      shell: process.platform === "win32"
     });
     return {
       id: descriptor.id,
