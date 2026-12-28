@@ -10,6 +10,17 @@ import type {
 import type { TaskResult, TaskSpec, TeamPlan } from "../../src/protocol/team.js";
 import { formatGoalStatusText, parseGoalCommand } from "../../src/tui/goal.js";
 import type { McpToolCallResult } from "../../src/orchestrator/p2p-mcp.js";
+import { createTuiStore } from "../../src/tui/store.js";
+import {
+  executeSlashCommand,
+  formatBoardAndTopologyText
+} from "../../src/tui/commands.js";
+import { createThemeState } from "../../src/tui/theme.js";
+import {
+  PluginRegistry,
+  createWebUiPlugin,
+  type TuiWebBridge
+} from "../../src/plugins/index.js";
 
 async function callMcpTool<T>(
   url: string,
@@ -349,5 +360,148 @@ describe("P1: Bounded Self-Managing Team Mode (team_recruit / team_retire / Shar
       rounds: []
     });
     expect(status).toContain("self-manage");
+  });
+});
+
+describe("P2: Live SharedBoard & Recruitment Topology in TUI and Web UI", () => {
+  it("streams board.updated, team.recruited, team.retired to TuiStore, /board command, and Web UI /api/board", async () => {
+    const store = createTuiStore({ cwd: "/work/demo", plannerHarness: "codex" });
+    const board = new SharedBoard();
+    store.attachSharedBoard(board);
+    board.subscribe((snapshot) => {
+      void store.events.emit({ type: "board.updated", runId: "run-p2", snapshot });
+    });
+
+    const { claim } = board.claim({
+      ownerTaskId: "t1",
+      scope: "audio-codec",
+      summary: "Implement AAC encoder",
+      files: ["src/audio/aac.ts"]
+    });
+    board.postNote({
+      authorTaskId: "t1",
+      kind: "convention",
+      topic: "plugin-registry",
+      content: "Add codecs under src/codecs/*.ts without modifying index.ts"
+    });
+    await store.events.emit({
+      type: "team.recruited",
+      runId: "run-p2",
+      parentTaskId: "t1",
+      taskId: "r1",
+      role: "audio-specialist",
+      title: "Implement AAC",
+      depth: 1
+    });
+    await store.events.emit({
+      type: "team.retired",
+      runId: "run-p2",
+      taskId: "r1",
+      summary: "AAC verified",
+      withdrawnClaims: 0
+    });
+
+    const snap = store.getSnapshot();
+    expect(snap.recruitmentTree).toHaveLength(1);
+    expect(snap.recruitmentTree[0]?.parentTaskId).toBe("t1");
+    expect(snap.recruitmentTree[0]?.taskId).toBe("r1");
+    expect(snap.retiredTasks).toContain("r1");
+    expect(snap.workerSessions.some((ws) => ws.taskId === "r1")).toBe(true);
+    expect(snap.sharedBoard?.activeClaims).toHaveLength(1);
+
+    const rendered = formatBoardAndTopologyText(snap);
+    expect(rendered).toContain("t1 → r1 (audio-specialist, depth 1) [retired]");
+    expect(rendered).toContain("audio-codec");
+    expect(rendered).toContain("plugin-registry");
+
+    // Verify Web UI /api/board and /api/board/withdraw + HTML card
+    const webRegistry = new PluginRegistry();
+    await webRegistry.activate(
+      createWebUiPlugin({ host: "127.0.0.1", port: 0, token: "p2-tok" })
+    );
+    const bridge: TuiWebBridge = {
+      store,
+      pluginRegistry: webRegistry,
+      submitGoal: () => true,
+      withdrawBoardClaim: (id, reason) => store.withdrawBoardClaim(id, reason),
+      navigate: () => undefined,
+      setPanel: () => undefined,
+      snapshot: () => ({
+        activeTab: "chat",
+        focusArea: "main",
+        openPanels: { sessions: false, files: false, terminal: false },
+        pluginPanels: []
+      }),
+      state: () => store.getSnapshot()
+    };
+    await webRegistry.runHooks("tui/ready", bridge);
+    const webCmd = webRegistry.list("command").find((c) => c.name === "web");
+    const urlText = String(await webCmd!.execute(""));
+    const baseUrl = urlText.match(/http:\/\/[^\s]+/)![0].split("?")[0]!.replace(/\/+$/, "");
+    const headers = {
+      Authorization: "Bearer p2-tok",
+      "Content-Type": "application/json"
+    };
+
+    try {
+      const html = await (await fetch(`${baseUrl}/?token=p2-tok`)).text();
+      expect(html).toContain("Shared Board &amp; Team Topology");
+      expect(html).toContain("/api/board/withdraw");
+
+      const getRes = await fetch(`${baseUrl}/api/board`, { headers });
+      expect(getRes.status).toBe(200);
+      const getJson = (await getRes.json()) as {
+        sharedBoard: { activeClaims: Array<{ id: string }> };
+        recruitmentTree: Array<{ taskId: string }>;
+        retiredTasks: string[];
+      };
+      expect(getJson.sharedBoard.activeClaims[0]?.id).toBe(claim.id);
+      expect(getJson.recruitmentTree[0]?.taskId).toBe("r1");
+      expect(getJson.retiredTasks).toContain("r1");
+
+      // Human withdraws claim via Web UI API
+      const wRes = await fetch(`${baseUrl}/api/board/withdraw`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ id: claim.id, reason: "Reassigned by human" })
+      });
+      expect(wRes.status).toBe(200);
+      expect(board.getSnapshot().activeClaims).toHaveLength(0);
+
+      // Re-claim and withdraw via TUI /board withdraw slash command
+      const { claim: claim2 } = board.claim({
+        ownerTaskId: "t1",
+        scope: "video-codec",
+        summary: "Implement MPEG-4"
+      });
+      await executeSlashCommand(
+        `/board withdraw ${claim2.id}`,
+        store.getSnapshot(),
+        store,
+        "/work/demo",
+        () => undefined,
+        () => undefined,
+        () => undefined,
+        () => undefined,
+        createThemeState("dark"),
+        async () => createThemeState("dark"),
+        {
+          triggerSteer: () => undefined,
+          runBtwObserver: () => undefined,
+          selectWorkerSession: () => undefined,
+          returnToPlanner: () => undefined,
+          selectPluginTheme: () => undefined,
+          runScheduleCommand: () => "",
+          runGoalCommand: () => "",
+          stopGoalMode: () => undefined,
+          getScheduleSnapshot: () => ({ jobs: [], activeCount: 0, nextJob: null }),
+          getGoalMode: () => null
+        }
+      );
+      expect(board.getSnapshot().activeClaims).toHaveLength(0);
+    } finally {
+      await webRegistry.runHooks("tui/stopping", bridge);
+      await webRegistry.dispose();
+    }
   });
 });

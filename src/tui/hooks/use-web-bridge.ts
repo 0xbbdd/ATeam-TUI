@@ -117,6 +117,8 @@ export function useWebBridge({
       dismissBtw: () => {
         store.dismissBtwObserver();
       },
+      withdrawBoardClaim: (claimId: string, reason?: string) =>
+        store.withdrawBoardClaim(claimId, reason),
       schedules: () => scheduleManager.getSnapshot(),
       runScheduleCommand: (args: string) => {
         const message = handleScheduleCommand(args);

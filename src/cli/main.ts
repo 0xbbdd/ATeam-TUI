@@ -493,6 +493,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
           roleRegistry: sharedRoleRegistry,
           onHarnessStderr
         });
+        store.attachSharedBoard(runtime.sharedBoard);
         try {
           const activeSession = runtime.sessions.ensureSession(
             sessionId ?? store.getSnapshot().sessionId ?? undefined,
@@ -506,6 +507,7 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
             ...(runOptions?.selfManage ? { selfManage: true } : {})
           });
         } finally {
+          store.attachSharedBoard(null);
           await runtime.close();
         }
       };

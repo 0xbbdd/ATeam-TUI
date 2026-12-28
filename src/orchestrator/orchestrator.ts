@@ -300,6 +300,15 @@ export class Orchestrator {
 
     const sharedBoard =
       this.#providedSharedBoard ?? new SharedBoard({ now: () => this.#now() });
+    const unsubscribeBoard = sharedBoard.subscribe((snapshot) => {
+      void Promise.resolve(
+        events.emit({
+          type: "board.updated",
+          runId,
+          snapshot
+        })
+      ).catch(() => undefined);
+    });
 
     let runStatus: RunResult["status"] = "failed";
     let summary = "";
@@ -517,6 +526,17 @@ export class Orchestrator {
               title: spec.title,
               status: "queued"
             });
+            void Promise.resolve(
+              context.emit({
+                type: "team.recruited",
+                runId,
+                parentTaskId: req.callerTaskId,
+                taskId: spec.id,
+                role: spec.role,
+                title: spec.title,
+                depth: nextDepth
+              })
+            ).catch(() => undefined);
 
             const entry: RecruitedTaskEntry = {
               spec,
@@ -669,6 +689,15 @@ export class Orchestrator {
             }
             const entry = recruitedEntries.get(taskId);
             if (entry) entry.status = "retired";
+            void Promise.resolve(
+              context.emit({
+                type: "team.retired",
+                runId,
+                taskId,
+                summary: retireSummary.trim(),
+                withdrawnClaims
+              })
+            ).catch(() => undefined);
             return {
               ok: true,
               taskId,
@@ -834,6 +863,7 @@ export class Orchestrator {
         failureReported = true;
       }
     } finally {
+      unsubscribeBoard();
       if (p2pMcpServer) {
         await p2pMcpServer.close().catch(() => undefined);
         delete context.p2pMcp;

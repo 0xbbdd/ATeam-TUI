@@ -120,6 +120,27 @@ export async function executeSlashCommand(
       store.addSystemMessage(message);
       return;
     }
+    case "/board":
+    case "/topology": {
+      const sub = (args[0] ?? "status").trim().toLowerCase();
+      if (sub === "withdraw" || sub === "rm" || sub === "clear") {
+        const claimId = args[1]?.trim();
+        if (!claimId) {
+          store.addSystemMessage("Usage: /board withdraw <claimId> [reason]");
+          return;
+        }
+        const reason = args.slice(2).join(" ").trim() || "Withdrawn via /board";
+        const ok = store.withdrawBoardClaim(claimId, reason);
+        store.addSystemMessage(
+          ok
+            ? `Withdrew claim "${claimId}" from Shared Board.`
+            : `Active claim "${claimId}" not found.`
+        );
+        return;
+      }
+      store.addSystemMessage(formatBoardAndTopologyText(store.getSnapshot()));
+      return;
+    }
     case "/worker": {
       const taskId = args[0]?.trim();
       const workers = store.getSnapshot().workerSessions;
@@ -687,6 +708,59 @@ export function pluginHelpText(pluginRegistry?: PluginRegistry): string {
   ].join("\n");
 }
 
+export function formatBoardAndTopologyText(state: TuiState): string {
+  const board = state.sharedBoard;
+  const tree = state.recruitmentTree;
+  const retired = new Set(state.retiredTasks);
+  const lines: string[] = [];
+
+  const activeWorkers = state.workers.filter(
+    (w) => w.status === "running" || w.status === "assigned"
+  ).length;
+  lines.push(
+    `Team Topology: ${state.workers.length} total (${activeWorkers} active · ${retired.size} retired · ${tree.length} recruited)`
+  );
+  if (tree.length > 0) {
+    for (const edge of tree) {
+      const tag = retired.has(edge.taskId) ? " [retired]" : "";
+      lines.push(
+        `  ${"  ".repeat(Math.max(0, edge.depth - 1))}${edge.parentTaskId} → ${edge.taskId} (${edge.role}, depth ${edge.depth})${tag}: ${edge.title}`
+      );
+    }
+  } else {
+    lines.push("  (no dynamic recruitment edges yet)");
+  }
+
+  if (!board) {
+    lines.push("Shared Board: idle (no claims or notes in this run).");
+    return lines.join("\n");
+  }
+
+  lines.push(
+    `Shared Board: ${board.activeClaims.length} active claims (${board.withdrawnClaimCount} withdrawn) · ${board.activeNotes.length} active notes (${board.supersededNoteCount} superseded)`
+  );
+  if (board.activeClaims.length > 0) {
+    lines.push("Active Claims:");
+    for (const claim of board.activeClaims) {
+      const filesPart =
+        claim.files.length > 0 ? ` [${claim.files.join(", ")}]` : "";
+      lines.push(
+        `  - ${claim.id} (${claim.ownerTaskId}) ${claim.scope}${filesPart}: ${claim.summary}`
+      );
+    }
+    lines.push("Tip: /board withdraw <claimId> to release an erroneous claim.");
+  }
+  if (board.activeNotes.length > 0) {
+    lines.push("Curated Notes:");
+    for (const note of board.activeNotes.slice(-10)) {
+      lines.push(
+        `  - [${note.kind}] ${note.topic} (${note.authorTaskId}): ${oneLine(note.content).slice(0, 140)}`
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
 export function statusText(
   state: TuiState,
   schedules?: ScheduleSnapshot,
@@ -837,7 +911,7 @@ export function buildLocalBtwFallback(
 export function helpText(pluginRegistry?: PluginRegistry): string {
   const pluginCommands = pluginRegistry?.list("command") ?? [];
   return [
-    "Commands: /new, /compact [focus], /role [list|show|create|save|delete], /goal [opts] <obj>, /schedule <spec> <prompt>, /steer <text>, /queue [text|clear], /btw [q], /worker [id], /planner, /status, /workers, /remember, /forget, /theme, /settings, /help, /quit",
+    "Commands: /new, /compact [focus], /role [list|show|create|save|delete], /board [withdraw <id>], /goal [opts] <obj>, /schedule <spec> <prompt>, /steer <text>, /queue [text|clear], /btw [q], /worker [id], /planner, /status, /workers, /remember, /forget, /theme, /settings, /help, /quit",
     ...(pluginCommands.length > 0
       ? [
           `Plugin commands: ${pluginCommands.map((command) => `/${command.name}`).join(", ")}`

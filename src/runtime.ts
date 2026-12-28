@@ -36,6 +36,7 @@ import {
   RoleRegistry,
   wrapPermissionHandlerWithRolePolicy
 } from "./orchestrator/roles.js";
+import { SharedBoard } from "./orchestrator/shared-board.js";
 import type {
   ReviewPolicy,
   RunContext,
@@ -67,6 +68,8 @@ export interface RuntimeOptions {
   pluginRegistry?: PluginRegistry;
   /** Optional shared RoleRegistry (preserves ephemeral roles across runs/TUI). */
   roleRegistry?: RoleRegistry;
+  /** Optional SharedBoard instance (allows TUI/Web UI live claim withdrawal). */
+  sharedBoard?: SharedBoard;
   onHarnessStderr?: (harnessId: string, chunk: string) => void;
   /** Override every task's workspace mode (e.g. "shared" for headless benchmark runs). */
   forceWorkspaceMode?: WorkspaceMode;
@@ -87,6 +90,7 @@ export interface RuntimeOptions {
 export interface ATeamRuntime {
   orchestrator: Orchestrator;
   roles: RoleRegistry;
+  sharedBoard: SharedBoard;
   store: SqliteRunStore;
   sessions: SessionManager;
   memories: MemoryManager;
@@ -253,6 +257,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   const effectiveFastPath =
     options.fastPath ?? options.config.orchestration.fastPath;
 
+  const sharedBoard = options.sharedBoard ?? new SharedBoard();
   const orchestratorOptions: ConstructorParameters<typeof Orchestrator>[0] = {
     planner,
     executor: workspaceExecutor,
@@ -260,6 +265,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
     store,
     sessions,
     roles,
+    sharedBoard,
     ...(options.disableMemory ? {} : { memories }),
     maxConcurrency: options.config.orchestration.maxConcurrency,
     maxRetries: options.config.orchestration.maxRetries,
@@ -286,6 +292,7 @@ export function createRuntime(options: RuntimeOptions): ATeamRuntime {
   return {
     orchestrator,
     roles,
+    sharedBoard,
     store,
     sessions,
     memories,

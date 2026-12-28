@@ -100,6 +100,7 @@ export interface SharedBoardOptions {
   readonly now?: () => Date;
   readonly maxActiveClaims?: number;
   readonly maxActiveNotes?: number;
+  readonly onChange?: (snapshot: SharedBoardSnapshot) => void;
 }
 
 const DEFAULT_MAX_QUERY_CHARS = 6_000;
@@ -149,6 +150,7 @@ function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
 export class SharedBoard {
   readonly #claims = new Map<string, BoardClaim>();
   readonly #notes = new Map<string, BoardNote>();
+  readonly #listeners = new Set<(snapshot: SharedBoardSnapshot) => void>();
   readonly #now: () => Date;
   readonly #maxActiveClaims: number;
   readonly #maxActiveNotes: number;
@@ -159,6 +161,28 @@ export class SharedBoard {
     this.#now = options.now ?? (() => new Date());
     this.#maxActiveClaims = options.maxActiveClaims ?? DEFAULT_MAX_ACTIVE_CLAIMS;
     this.#maxActiveNotes = options.maxActiveNotes ?? DEFAULT_MAX_ACTIVE_NOTES;
+    if (options.onChange) {
+      this.#listeners.add(options.onChange);
+    }
+  }
+
+  subscribe(listener: (snapshot: SharedBoardSnapshot) => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  #emitChange(): void {
+    if (this.#listeners.size === 0) return;
+    const snap = this.getSnapshot();
+    for (const listener of this.#listeners) {
+      try {
+        listener(snap);
+      } catch {
+        // Board observer failures must never interrupt tool calls.
+      }
+    }
   }
 
   claim(input: PostClaimInput): {
@@ -210,6 +234,7 @@ export class SharedBoard {
       updatedAt: ts
     };
     this.#claims.set(id, record);
+    this.#emitChange();
     return { claim: record, overlaps };
   }
 
@@ -235,6 +260,7 @@ export class SharedBoard {
       updatedAt: ts
     };
     this.#claims.set(existing.id, next);
+    this.#emitChange();
     return next;
   }
 
@@ -251,6 +277,7 @@ export class SharedBoard {
       ...(input.reason?.trim() ? { withdrawReason: input.reason.trim() } : {})
     };
     this.#claims.set(existing.id, next);
+    this.#emitChange();
     return next;
   }
 
@@ -272,6 +299,7 @@ export class SharedBoard {
         count += 1;
       }
     }
+    if (count > 0) this.#emitChange();
     return count;
   }
 
@@ -312,6 +340,7 @@ export class SharedBoard {
       updatedAt: ts
     };
     this.#notes.set(id, note);
+    this.#emitChange();
     return note;
   }
 
@@ -323,6 +352,7 @@ export class SharedBoard {
       status: "deleted",
       updatedAt: this.#now().toISOString()
     });
+    this.#emitChange();
     return true;
   }
 

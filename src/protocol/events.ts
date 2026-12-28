@@ -1,4 +1,5 @@
 import type { AgentRole, TaskResult, TaskSpec } from "./team.js";
+import type { SharedBoardSnapshot } from "../orchestrator/shared-board.js";
 
 export type RunStatus =
   | "idle"
@@ -37,6 +38,27 @@ export type OrchestratorEvent =
       fromTaskId: string;
       toTaskId: string;
       body: string;
+    }
+  | {
+      type: "board.updated";
+      runId: string;
+      snapshot: SharedBoardSnapshot;
+    }
+  | {
+      type: "team.recruited";
+      runId: string;
+      parentTaskId: string;
+      taskId: string;
+      role: AgentRole;
+      title: string;
+      depth: number;
+    }
+  | {
+      type: "team.retired";
+      runId: string;
+      taskId: string;
+      summary: string;
+      withdrawnClaims: number;
     }
   | {
       type: "task.stalled";

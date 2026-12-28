@@ -37,6 +37,7 @@ export interface TuiWebBridge {
   sendWorkerMessage?(taskId: string, message: string): boolean;
   observeBtw?(question?: string): boolean;
   dismissBtw?(): void;
+  withdrawBoardClaim?(claimId: string, reason?: string): boolean;
   schedules?(): ScheduleSnapshot;
   runScheduleCommand?(args: string): string;
   goalMode?(): GoalModeState | null;

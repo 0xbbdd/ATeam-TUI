@@ -10,6 +10,10 @@ import type {
 } from "../acp/permission.js";
 import { unwrapFinalAnswerText } from "../orchestrator/agents.js";
 import type {
+  SharedBoard,
+  SharedBoardSnapshot
+} from "../orchestrator/shared-board.js";
+import type {
   EventSink,
   OrchestratorEvent,
   RunStatus,
@@ -110,6 +114,15 @@ export interface TuiBudget {
   exceeded: boolean;
 }
 
+export interface RecruitmentEdge {
+  readonly parentTaskId: string;
+  readonly taskId: string;
+  readonly role: AgentRole;
+  readonly title: string;
+  readonly depth: number;
+  readonly createdAt: string;
+}
+
 export interface TuiState {
   transcript: TranscriptEntry[];
   runStatus: RunStatus;
@@ -126,6 +139,9 @@ export interface TuiState {
   activeToolCalls: ActiveToolCall[];
   pendingSteer: QueuedPrompt | null;
   btwObserver: BtwObserverState | null;
+  sharedBoard: SharedBoardSnapshot | null;
+  recruitmentTree: RecruitmentEdge[];
+  retiredTasks: string[];
   busy: boolean;
   runStartedAt: number | null;
   activeAbortController: AbortController | null;
@@ -204,6 +220,8 @@ export interface TuiStore {
     status?: "completed" | "failed"
   ): void;
   dismissBtwObserver(): void;
+  attachSharedBoard(board: SharedBoard | null): void;
+  withdrawBoardClaim(claimId: string, reason?: string): boolean;
   requestPermission(
     request: AcpPermissionRequest
   ): Promise<PermissionDecision>;
@@ -239,6 +257,7 @@ export class InkTuiStore implements TuiStore {
   readonly #workerStreamingEntryIds = new Map<string, string>();
   readonly #workerAbortControllers = new Map<string, AbortController>();
   #btwAbortController: AbortController | null = null;
+  #activeSharedBoard: SharedBoard | null = null;
 
   readonly events: EventSink = {
     emit: (event) => {
@@ -279,6 +298,9 @@ export class InkTuiStore implements TuiStore {
       activeToolCalls: [],
       pendingSteer: null,
       btwObserver: null,
+      sharedBoard: null,
+      recruitmentTree: [],
+      retiredTasks: [],
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
@@ -311,6 +333,9 @@ export class InkTuiStore implements TuiStore {
       workers: [],
       activeToolCalls: [],
       pendingSteer: null,
+      sharedBoard: null,
+      recruitmentTree: [],
+      retiredTasks: [],
       busy: true,
       runStartedAt: this.#now().getTime(),
       activeAbortController: controller,
@@ -377,6 +402,9 @@ export class InkTuiStore implements TuiStore {
       activeToolCalls: [],
       pendingSteer: null,
       btwObserver: null,
+      sharedBoard: null,
+      recruitmentTree: [],
+      retiredTasks: [],
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
@@ -444,6 +472,9 @@ export class InkTuiStore implements TuiStore {
       activeToolCalls: [],
       pendingSteer: null,
       btwObserver: null,
+      sharedBoard: null,
+      recruitmentTree: [],
+      retiredTasks: [],
       busy: false,
       runStartedAt: null,
       activeAbortController: null,
@@ -798,6 +829,53 @@ export class InkTuiStore implements TuiStore {
       btwObserver: null
     };
     this.#notify();
+  }
+
+  attachSharedBoard(board: SharedBoard | null): void {
+    this.#activeSharedBoard = board;
+    if (board) {
+      this.#state = {
+        ...this.#state,
+        sharedBoard: board.getSnapshot()
+      };
+      this.#notify();
+    }
+  }
+
+  withdrawBoardClaim(claimId: string, reason = "Withdrawn by user"): boolean {
+    const cleanedId = claimId.trim();
+    if (!cleanedId) return false;
+    if (this.#activeSharedBoard) {
+      try {
+        this.#activeSharedBoard.withdrawClaim({
+          id: cleanedId,
+          callerTaskId: "user",
+          reason
+        });
+        this.#state = {
+          ...this.#state,
+          sharedBoard: this.#activeSharedBoard.getSnapshot()
+        };
+        this.#notify();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    const snap = this.#state.sharedBoard;
+    if (!snap || !snap.activeClaims.some((c) => c.id === cleanedId)) {
+      return false;
+    }
+    this.#state = {
+      ...this.#state,
+      sharedBoard: {
+        ...snap,
+        activeClaims: snap.activeClaims.filter((c) => c.id !== cleanedId),
+        withdrawnClaimCount: snap.withdrawnClaimCount + 1
+      }
+    };
+    this.#notify();
+    return true;
   }
 
   requestPermission(
@@ -1408,6 +1486,94 @@ export class InkTuiStore implements TuiStore {
             : session
         );
         this.#state = { ...this.#state, workerSessions };
+        this.#notify();
+        return;
+      }
+      case "board.updated": {
+        this.#state = {
+          ...this.#state,
+          sharedBoard: event.snapshot
+        };
+        this.#notify();
+        return;
+      }
+      case "team.recruited": {
+        const edge: RecruitmentEdge = {
+          parentTaskId: event.parentTaskId,
+          taskId: event.taskId,
+          role: event.role,
+          title: event.title,
+          depth: event.depth,
+          createdAt: this.#timestamp()
+        };
+        const existsTask = this.#state.tasks.some((t) => t.id === event.taskId);
+        const tasks = existsTask
+          ? this.#state.tasks
+          : [
+              ...this.#state.tasks,
+              {
+                id: event.taskId,
+                title: event.title,
+                role: event.role,
+                workspace: "isolated" as WorkspaceMode,
+                status: "queued" as TaskStatus,
+                dependsOn: []
+              }
+            ];
+        const existsWorker = this.#state.workers.some(
+          (w) => w.taskId === event.taskId
+        );
+        const workers = existsWorker
+          ? this.#state.workers
+          : [
+              ...this.#state.workers,
+              {
+                taskId: event.taskId,
+                title: event.title,
+                role: event.role,
+                status: "queued" as TaskStatus,
+                recentOutput: "",
+                updatedAt: this.#timestamp()
+              }
+            ];
+        const existsSession = this.#state.workerSessions.some(
+          (ws) => ws.taskId === event.taskId
+        );
+        const workerSessions = existsSession
+          ? this.#state.workerSessions
+          : [
+              ...this.#state.workerSessions,
+              {
+                taskId: event.taskId,
+                title: `${event.title} (← ${event.parentTaskId})`,
+                role: event.role,
+                status: "queued" as TaskStatus,
+                kind: "worker" as const,
+                messages: [],
+                busy: false,
+                startedAt: null,
+                lastDurationMs: null,
+                updatedAt: this.#timestamp()
+              }
+            ];
+        this.#state = {
+          ...this.#state,
+          tasks,
+          workers,
+          workerSessions,
+          recruitmentTree: [...this.#state.recruitmentTree, edge]
+        };
+        this.#notify();
+        return;
+      }
+      case "team.retired": {
+        const retiredTasks = this.#state.retiredTasks.includes(event.taskId)
+          ? this.#state.retiredTasks
+          : [...this.#state.retiredTasks, event.taskId];
+        this.#state = {
+          ...this.#state,
+          retiredTasks
+        };
         this.#notify();
         return;
       }

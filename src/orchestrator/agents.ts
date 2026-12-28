@@ -474,7 +474,8 @@ export function buildTaskPrompt(
           `Real-time peer MCP tools (team_list_peers, team_send_message, team_read_inbox) are available at ${context.p2pMcp.url} (fallback: PEER_MESSAGE[to=<taskId>]: <message> or PEER_BROADCAST: <message>).`,
           ...(context.p2pMcp.hasSharedBoard
             ? [
-                "Mutable Shared Board MCP tools (board_claim, board_update_claim, board_withdraw_claim, board_post_note, board_delete_note, board_query) are available: claim your target files before editing, pull relevant discoveries via board_query, post shared conventions to avoid concurrent edits to hotspot files, and withdraw/update claims immediately when narrowing or handing off work."
+                "Mutable Shared Board MCP tools (board_claim, board_update_claim, board_withdraw_claim, board_post_note, board_delete_note, board_query) are available: claim your target files before editing, pull relevant discoveries via board_query, and withdraw/update claims immediately when narrowing or handing off work.",
+                "Anti-hotspot convention: when multiple workers need to extend the same module, define a clean plugin/registry/interface boundary first and publish it via board_post_note(kind=\"convention\") so peers add independent files without conflicting on a single central hotspot file."
               ]
             : []),
           ...(context.p2pMcp.hasRecruitment
