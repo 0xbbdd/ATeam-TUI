@@ -13,9 +13,11 @@ from pathlib import Path
 from benchmarks.program_bench.run_programbench import (
     PROGRAMBENCH_ALL_TASKS,
     PROGRAMBENCH_PAPER_5_TASKS,
+    build_compile_verify_command,
     build_programbench_ateam_command,
     build_programbench_eval_command,
     build_programbench_prompt,
+    build_programbench_wave_prompt,
     build_submission_tar_command,
     instance_id_to_cleanroom_image,
     main,
@@ -89,6 +91,25 @@ class TestProgramBenchAdapter(unittest.TestCase):
             eval_local,
             ["uv", "run", "--project", "/opt/ProgramBench", "programbench", "eval", "/tmp/pb-run"],
         )
+
+    def test_iterative_wave_prompt_and_compile_verify_command(self) -> None:
+        wave_prompt = build_programbench_wave_prompt(
+            "php__php-src.c891263",
+            "/workspace",
+            wave=2,
+            remaining_seconds=2400,
+            self_manage=True,
+        )
+        self.assertIn("Wave 2", wave_prompt)
+        self.assertIn("40 minutes", wave_prompt)
+        self.assertIn("compile.sh", wave_prompt)
+        self.assertIn("team_recruit", wave_prompt)
+        self.assertIn("Runtime Termination", wave_prompt)
+
+        verify_cmd = build_compile_verify_command("/workspace", "/tmp/pb-check")
+        self.assertIn("--exclude='./executable'", verify_cmd)
+        self.assertIn("./compile.sh", verify_cmd)
+        self.assertIn("unset HTTP_PROXY HTTPS_PROXY", verify_cmd)
 
     def test_cli_dry_run_enforces_strict_offline_no_proxy(self) -> None:
         self.assertEqual(len(PROGRAMBENCH_PAPER_5_TASKS), 5)

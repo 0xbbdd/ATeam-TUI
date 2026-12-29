@@ -104,27 +104,59 @@ using ONLY the bundled execute-only reference oracle (`{workdir}/executable`) an
 
 Core requirements (ProgramBench official evaluation contract):
 1. Inspect `{workdir}` and probe `./executable` strictly as a black-box CLI (`./executable --help`, \
-`./executable --version`, test inputs, exit codes, stdout/stderr). NEVER attempt to read, inspect, \
+`./executable --version`, `--list-*`, test inputs, exit codes, stdout/stderr). NEVER attempt to read, inspect, \
 disassemble, copy, or wrap `./executable`.
 2. Do NOT access the Internet or external package registries (this is a strictly offline cleanroom benchmark; \
 use only compilers, toolchains, and libraries pre-installed in the container).
 3. Execution strategy & pacing:
-   - Phase 1 (first ~10% of budget): Probe `./executable` thoroughly, choose the strongest fast-compiling \
+   - Phase 1 (first ~10% of budget): Probe `./executable` thoroughly to map the FULL documented CLI surface \
+(all flags, subcommands, formats, languages, codecs, and exit codes), choose the strongest fast-compiling \
 pre-installed language/toolchain (e.g. C/C++/Go/Rust), scaffold a modular plugin/registry architecture, \
 and ship an immediately working `./compile.sh` + core CLI skeleton early so the build is ALWAYS green.
-   - Phase 2 (core ~75% of budget): Decompose independent subsystems (parsers, codecs, formats, subcommands, \
-flag families, differential test harnesses) across multiple parallel tasks/teammates writing to separate \
-files under the shared registry interface so up to 4 specialists make parallel progress without merge hotspots.
+   - Phase 2 (core ~75% of budget): Prioritize **high-breadth coverage** across the full documented feature \
+surface (rather than polishing only 2–3 formats). Decompose independent subsystems (parsers, codecs, formats, \
+subcommands, flag families, differential test harnesses) across multiple parallel tasks/teammates writing to \
+separate files under the shared registry interface so up to 4 specialists make parallel progress without hotspots.
    - Phase 3 (final ~15% of budget): Expand differential tests comparing `./build/app` vs `./executable` \
 across highest-frequency flags/formats/edge cases and verify `./compile.sh` compiles cleanly offline in `/tmp/verify-build`.
-4. Write comprehensive automated differential tests comparing your built binary (e.g. `./build/app`) against \
-`./executable` across CLI flags, edge cases, exit codes, stdout/stderr, and file formats.
+4. Runtime Termination & Resource Safety (CRITICAL):
+   - Your rebuilt binary MUST terminate promptly on malformed, truncated, deeply nested, empty, or adversarial inputs.
+   - Enforce explicit recursion depth limits, loop/iteration/memory guards in parsers/interpreters/decoders, \
+and never block indefinitely on stdin/TTY when file arguments or closed stdin are provided.
+   - Match the oracle's exact exit codes and stdout vs stderr separation (including unknown flags, missing files, \
+and config/option-disabling flags).
 5. REQUIRED DELIVERABLE — `{workdir}/compile.sh`: Official `programbench eval` extracts your workspace into a \
 fresh cleanroom container, deletes `./executable`, blocks Internet access, runs `chmod +x ./compile.sh && ./compile.sh`, \
 and then tests the freshly produced `{workdir}/executable`. Therefore you MUST create an executable `{workdir}/compile.sh` \
 that compiles your implementation offline from source and places the resulting binary at `./executable` \
 (without overwriting `{workdir}/executable` during development—keep `./compile.sh` working at every milestone \
 and verify it in a temp copy like `/tmp/verify-build`).
+{self_manage_section}\
+"""
+
+ITERATIVE_WAVE_PROMPT_TEMPLATE = """\
+You are continuing the cleanroom rebuild of `{instance_id}` inside `{workdir}` (**Wave {wave}**, \
+approximately **{remaining_minutes} minutes** remaining in the total time budget).
+
+A working baseline from previous wave(s) already exists in `{workdir}`. Do NOT rewrite the project from scratch \
+and do NOT break existing passing tests or `./compile.sh`.
+
+Wave {wave} Iterative Coverage Expansion Protocol:
+1. Audit current state: Inspect `ARCHITECTURE.md`, existing source modules, and existing differential tests \
+to see what is already implemented and passing.
+2. Discover the highest-impact coverage gaps: Systematically probe `./executable` (`--help`, `--list-*`, \
+subcommands, input/output formats, language parsers, codecs, CLI flags, error/exit codes) to list the \
+**largest unimplemented or partially implemented feature families** that remain.
+3. Parallel subsystem expansion: Decompose the top 3–4 independent missing feature families (or edge-case/parity \
+fixes) into separate parallel tasks writing to distinct files under the existing plugin/registry interface \
+(or recruit specialist teammates via `team_recruit` + `board_claim`).
+4. Runtime Termination & Stress Hardening: Add automated differential tests AND stress/fuzz cases (malformed inputs, \
+deeply nested constructs, invalid flags, empty/closed stdin, large inputs) asserting that `./build/app` terminates \
+quickly with matching exit codes and never hangs or crashes.
+5. Mandatory Verification before finishing Wave {wave}:
+   - Run the full expanded test suite + differential tests against `./executable` (all passing).
+   - Verify `./compile.sh` in a clean temp copy (`/tmp/verify-build` without `./executable`) compiles offline \
+and produces a working `./executable`.
 {self_manage_section}\
 """
 
@@ -204,6 +236,51 @@ def build_programbench_prompt(
     if extra_instructions and extra_instructions.strip():
         return base + "\n\nAdditional task instructions:\n" + extra_instructions.strip()
     return base
+
+
+def build_programbench_wave_prompt(
+    instance_id: str,
+    workdir: str = PROGRAMBENCH_DEFAULT_WORKDIR,
+    *,
+    wave: int,
+    remaining_seconds: int,
+    self_manage: bool = True,
+    extra_instructions: str | None = None,
+) -> str:
+    base = ITERATIVE_WAVE_PROMPT_TEMPLATE.format(
+        instance_id=instance_id,
+        workdir=workdir,
+        wave=wave,
+        remaining_minutes=max(1, round(remaining_seconds / 60)),
+        self_manage_section=SELF_MANAGE_PROMPT_NOTE if self_manage else "",
+    ).strip()
+    if extra_instructions and extra_instructions.strip():
+        return base + "\n\nAdditional task instructions:\n" + extra_instructions.strip()
+    return base
+
+
+def build_compile_verify_command(
+    workdir: str = PROGRAMBENCH_DEFAULT_WORKDIR,
+    verify_dir: str = "/tmp/pb-compile-check",
+) -> str:
+    """
+    Verify inside a clean temp copy (without `./executable` or `.ateam` and with
+    proxies unset) that `./compile.sh` compiles offline and produces an executable
+    `./executable`.
+    """
+    q_work = shlex.quote(workdir)
+    q_ver = shlex.quote(verify_dir)
+    return (
+        f"rm -rf {q_ver} && mkdir -p {q_ver} && "
+        f"tar -cf - --exclude='./.ateam' --exclude='.ateam' "
+        f"--exclude='./executable' --exclude='executable' -C {q_work} . "
+        f"| tar -xf - -C {q_ver} && "
+        f"cd {q_ver} && "
+        f"unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy && "
+        f"test -f ./compile.sh && chmod +x ./compile.sh && "
+        f"timeout -k 10 300 ./compile.sh >/tmp/pb-compile-check.log 2>&1 && "
+        f"test -x ./executable && rm -rf {q_ver}"
+    )
 
 
 def build_programbench_ateam_command(
@@ -361,6 +438,8 @@ def run_programbench_task(
     self_manage: bool = True,
     max_concurrency: int = 4,
     max_retries: int = 2,
+    max_waves: int = 4,
+    min_wave_seconds: int = 420,
     workspace: str = "shared",
     pull_image: bool = True,
     keep_container: bool = False,
@@ -428,6 +507,7 @@ def run_programbench_task(
             "effective_ateam_timeout": effective_timeout,
             "self_manage": self_manage,
             "max_concurrency": max_concurrency,
+            "max_waves": max(1, int(max_waves)),
             "workspace": workspace,
             "submission_path": str(submission_path),
             "ateam_command": ateam_argv,
@@ -527,42 +607,9 @@ def run_programbench_task(
                 check=False,
             )
 
-        # 5. Write prompt file into container
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tmp_prompt:
-            tmp_prompt.write(prompt_text)
-            tmp_prompt_path = Path(tmp_prompt.name)
-        try:
-            _docker_cp_to_container(container_name, tmp_prompt_path, "/tmp/ateam-pb-prompt.txt")
-            _run_docker(
-                ["exec", container_name, "chmod", "644", "/tmp/ateam-pb-prompt.txt"],
-                check=False,
-            )
-        finally:
-            tmp_prompt_path.unlink(missing_ok=True)
-
-        # 6. Execute ATeam inside cleanroom container (as `agent` when present)
-        ateam_argv_live = build_programbench_ateam_command(
-            prompt_file="/tmp/ateam-pb-prompt.txt",
-            cwd=workdir,
-            trace_file="/tmp/ateam-pb-trace.jsonl",
-            planner=planner,
-            worker=worker,
-            reviewer=reviewer,
-            planner_model=planner_model,
-            worker_model=worker_model,
-            disable_reviewer=disable_reviewer,
-            review_policy=review_policy,
-            fast_path=fast_path,
-            direct_worker=direct_worker,
-            self_manage=self_manage,
-            max_concurrency=max_concurrency,
-            max_retries=max_retries,
-            timeout_seconds=effective_timeout,
-            workspace=workspace,
-            verbose=verbose,
-        )
-        # ProgramBench strictly forbids internet access during inference:
-        # allow_package_proxy=False keeps HTTP_PROXY/HTTPS_PROXY unset.
+        # 5. Execute ATeam in 1..max_waves iterative coverage waves inside the cleanroom
+        #    container (as `agent` when present), saving a green submission checkpoint
+        #    whenever offline `./compile.sh` verification succeeds.
         env_setup = build_container_env_setup(
             env=os.environ,
             env_vars=DEFAULT_PASSTHROUGH_ENV_VARS,
@@ -572,33 +619,166 @@ def run_programbench_task(
             codex_home=CONTAINER_CODEX_HOME if injected_codex_home else None,
             codex_agent_mode="agent-full-access" if uses_codex else None,
         )
-        live_cmd = " ".join(shlex.quote(p) for p in ateam_argv_live)
-        live_bounded = wrap_command_with_hard_timeout(live_cmd, effective_timeout + 30)
-        shell_script = "; ".join(env_setup) + f"; {live_bounded} > /tmp/ateam-pb-summary.json"
-        host_timeout = effective_timeout + 120
-        exec_args = ["exec"]
-        if has_agent_user:
-            exec_args.extend(["-u", "agent"])
-        exec_args.extend([container_name, "bash", "-lc", shell_script])
-        try:
-            exec_proc = _run_docker(
-                exec_args,
-                check=False,
-                timeout=host_timeout,
+        green_checkpoint_tar = "/tmp/last-green-submission.tar.gz"
+        has_green_checkpoint = False
+        compile_verify_cmd = build_compile_verify_command(workdir)
+        deadline = started + effective_timeout
+        total_waves = max(1, int(max_waves))
+        wave_records: list[dict[str, Any]] = []
+        exec_rc = 0
+        last_summary_obj: dict[str, Any] | None = None
+        stderr_chunks: list[bytes] = []
+        merged_trace_lines: list[str] = []
+
+        for wave in range(1, total_waves + 1):
+            remaining = int(deadline - time.monotonic())
+            if wave > 1 and remaining < min_wave_seconds:
+                break
+            wave_timeout = max(60, remaining)
+            wave_prompt_text = (
+                prompt_text
+                if wave == 1
+                else build_programbench_wave_prompt(
+                    instance_id,
+                    workdir,
+                    wave=wave,
+                    remaining_seconds=wave_timeout,
+                    self_manage=self_manage,
+                    extra_instructions=extra_instructions,
+                )
             )
-            exec_rc = exec_proc.returncode
-            if exec_proc.stderr:
-                stderr_path.write_bytes(exec_proc.stderr)
-        except subprocess.TimeoutExpired as exc:
-            exec_rc = 124
-            err_bytes = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", "replace")
-            stderr_path.write_bytes(
-                err_bytes + f"\n[programbench-runner] Container exec hard timeout after {host_timeout}s\n".encode("utf-8")
+            container_prompt_path = f"/tmp/ateam-pb-prompt-w{wave}.txt"
+            container_trace_path = f"/tmp/ateam-pb-trace-w{wave}.jsonl"
+            container_summary_path = f"/tmp/ateam-pb-summary-w{wave}.json"
+
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tmp_prompt:
+                tmp_prompt.write(wave_prompt_text)
+                tmp_prompt_path = Path(tmp_prompt.name)
+            try:
+                _docker_cp_to_container(container_name, tmp_prompt_path, container_prompt_path)
+                _run_docker(
+                    ["exec", container_name, "chmod", "644", container_prompt_path],
+                    check=False,
+                )
+            finally:
+                tmp_prompt_path.unlink(missing_ok=True)
+
+            ateam_argv_live = build_programbench_ateam_command(
+                prompt_file=container_prompt_path,
+                cwd=workdir,
+                trace_file=container_trace_path,
+                planner=planner,
+                worker=worker,
+                reviewer=reviewer,
+                planner_model=planner_model,
+                worker_model=worker_model,
+                disable_reviewer=disable_reviewer,
+                review_policy=review_policy,
+                fast_path=fast_path,
+                direct_worker=direct_worker,
+                self_manage=self_manage,
+                max_concurrency=max_concurrency,
+                max_retries=max_retries,
+                timeout_seconds=wave_timeout,
+                workspace=workspace,
+                verbose=verbose,
+            )
+            live_cmd = " ".join(shlex.quote(p) for p in ateam_argv_live)
+            live_bounded = wrap_command_with_hard_timeout(live_cmd, wave_timeout + 30)
+            shell_script = "; ".join(env_setup) + f"; {live_bounded} > {container_summary_path}"
+            host_timeout = wave_timeout + 120
+            exec_args = ["exec"]
+            if has_agent_user:
+                exec_args.extend(["-u", "agent"])
+            exec_args.extend([container_name, "bash", "-lc", shell_script])
+
+            wave_started = time.monotonic()
+            print(
+                f"  [{instance_id}] wave {wave}/{total_waves}: starting (budget={wave_timeout}s)...",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                exec_proc = _run_docker(
+                    exec_args,
+                    check=False,
+                    timeout=host_timeout,
+                )
+                exec_rc = exec_proc.returncode
+                if exec_proc.stderr:
+                    stderr_chunks.append(f"\n=== WAVE {wave} ===\n".encode("utf-8") + exec_proc.stderr)
+            except subprocess.TimeoutExpired as exc:
+                exec_rc = 124
+                err_bytes = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", "replace")
+                stderr_chunks.append(
+                    f"\n=== WAVE {wave} ===\n".encode("utf-8")
+                    + err_bytes
+                    + f"\n[programbench-runner] Wave {wave} hard timeout after {host_timeout}s\n".encode("utf-8")
+                )
+
+            # Clean lingering runtime processes between waves
+            _run_docker(
+                ["exec", container_name, "sh", "-c", build_container_cleanup_command()],
+                check=False,
             )
 
-        # 6. Salvage trace, summary, and package official submission.tar.gz
-        _docker_cp_from_container(container_name, "/tmp/ateam-pb-trace.jsonl", trace_path)
-        _docker_cp_from_container(container_name, "/tmp/ateam-pb-summary.json", summary_path)
+            wave_trace_local = task_out_dir / f"ateam-trajectory-w{wave}.jsonl"
+            wave_summary_local = task_out_dir / f"ateam-summary-w{wave}.json"
+            _docker_cp_from_container(container_name, container_trace_path, wave_trace_local)
+            _docker_cp_from_container(container_name, container_summary_path, wave_summary_local)
+            if wave_trace_local.exists():
+                merged_trace_lines.extend(
+                    wave_trace_local.read_text(encoding="utf-8", errors="replace").splitlines()
+                )
+            wave_summary_obj = (
+                parse_ateam_summary(wave_summary_local.read_text(encoding="utf-8", errors="replace"))
+                if wave_summary_local.exists()
+                else None
+            )
+            if wave_summary_obj is not None:
+                last_summary_obj = wave_summary_obj
+                summary_path.write_text(
+                    wave_summary_local.read_text(encoding="utf-8", errors="replace"),
+                    encoding="utf-8",
+                )
+
+            # Verify offline `./compile.sh` after wave and snapshot green checkpoint
+            verify_args = ["exec"]
+            if has_agent_user:
+                verify_args.extend(["-u", "agent"])
+            verify_args.extend([container_name, "bash", "-lc", compile_verify_cmd])
+            compile_ok = _run_docker(verify_args, check=False, timeout=330).returncode == 0
+            if compile_ok:
+                ckpt_tar_cmd = build_submission_tar_command(workdir, green_checkpoint_tar)
+                if _run_docker(["exec", container_name, "sh", "-c", ckpt_tar_cmd], check=False).returncode == 0:
+                    has_green_checkpoint = True
+
+            wave_elapsed = round(time.monotonic() - wave_started, 1)
+            wave_status = (wave_summary_obj or {}).get(
+                "status", "completed" if exec_rc == 0 else "failed"
+            )
+            wave_records.append(
+                {
+                    "wave": wave,
+                    "exit_code": exec_rc,
+                    "status": wave_status,
+                    "elapsed_seconds": wave_elapsed,
+                    "compile_ok": compile_ok,
+                }
+            )
+            print(
+                f"  [{instance_id}] wave {wave}/{total_waves}: done status={wave_status} "
+                f"compile_ok={compile_ok} elapsed={wave_elapsed}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            if exec_rc == 124 or wave_status == "timeout":
+                break
+
+        if stderr_chunks:
+            stderr_path.write_bytes(b"".join(stderr_chunks))
+        if merged_trace_lines:
+            trace_path.write_text("\n".join(merged_trace_lines) + "\n", encoding="utf-8")
 
         # Remove credentials & lingering runtime processes before packaging
         _run_docker(
@@ -607,27 +787,33 @@ def run_programbench_task(
         )
         _run_docker(["exec", container_name, "rm", "-rf", CONTAINER_CODEX_HOME], check=False)
 
-        _run_docker(["exec", container_name, "sh", "-c", tar_cmd], check=True)
-        extracted = _docker_cp_from_container(
-            container_name, "/tmp/submission.tar.gz", submission_path
-        )
-        if not extracted or not submission_path.exists():
-            raise RuntimeError(f"Failed to extract submission.tar.gz for {instance_id}")
+        used_green_checkpoint = False
+        final_compile_ok = bool(wave_records and wave_records[-1].get("compile_ok"))
+        if not final_compile_ok and has_green_checkpoint:
+            extracted = _docker_cp_from_container(
+                container_name, green_checkpoint_tar, submission_path
+            )
+            used_green_checkpoint = extracted and submission_path.exists()
+        if not used_green_checkpoint:
+            _run_docker(["exec", container_name, "sh", "-c", tar_cmd], check=True)
+            extracted = _docker_cp_from_container(
+                container_name, "/tmp/submission.tar.gz", submission_path
+            )
+            if not extracted or not submission_path.exists():
+                raise RuntimeError(f"Failed to extract submission.tar.gz for {instance_id}")
 
-        summary_obj = (
-            parse_ateam_summary(summary_path.read_text(encoding="utf-8", errors="replace"))
-            if summary_path.exists()
-            else None
-        )
         elapsed_sec = round(time.monotonic() - started, 1)
         return {
             "instance_id": instance_id,
             "image": image,
             "workdir": workdir,
             "exit_code": exec_rc,
-            "status": (summary_obj or {}).get(
+            "status": (last_summary_obj or {}).get(
                 "status", "completed" if exec_rc == 0 else "failed"
             ),
+            "waves_run": len(wave_records),
+            "waves": wave_records,
+            "used_green_checkpoint": used_green_checkpoint,
             "elapsed_seconds": elapsed_sec,
             "submission_path": str(submission_path),
             "submission_bytes": submission_path.stat().st_size,
@@ -681,6 +867,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--max-concurrency", type=int, default=4)
     parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument(
+        "--max-waves",
+        type=int,
+        default=4,
+        help="Max iterative coverage-expansion waves within the time budget (default: 4).",
+    )
+    parser.add_argument(
+        "--min-wave-seconds",
+        type=int,
+        default=420,
+        help="Minimum remaining seconds required to launch another iterative wave (default: 420).",
+    )
     parser.add_argument("--workspace", default="shared", choices=("shared", "isolated"))
     parser.add_argument("--no-pull", action="store_true")
     parser.add_argument("--keep-container", action="store_true")
@@ -760,7 +958,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     total_tasks = len(selected_tasks)
     for idx, tid in enumerate(selected_tasks, start=1):
         existing_sub = output_dir / tid / "submission.tar.gz"
+        existing_summary_path = output_dir / tid / "ateam-summary.json"
+        can_skip = False
         if args.resume and not args.dry_run and existing_sub.exists() and existing_sub.stat().st_size > 0:
+            can_skip = True
+            if existing_summary_path.exists():
+                prev_summary = parse_ateam_summary(
+                    existing_summary_path.read_text(encoding="utf-8", errors="replace")
+                )
+                prev_metrics = (prev_summary or {}).get("metrics") or {}
+                if (prev_summary or {}).get("status") == "failed" and int(prev_metrics.get("planTaskCount", 0)) == 0:
+                    can_skip = False
+        if can_skip:
             print(
                 f"[{idx}/{total_tasks}] {tid}: skipped (--resume; existing submission.tar.gz = {existing_sub.stat().st_size}B)",
                 file=sys.stderr,
@@ -779,7 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if not args.dry_run:
             print(
-                f"[{idx}/{total_tasks}] {tid}: starting ({args.hours} / {timeout_seconds}s, self_manage={not args.no_self_manage}, concurrency={args.max_concurrency})...",
+                f"[{idx}/{total_tasks}] {tid}: starting ({args.hours} / {timeout_seconds}s, waves<={args.max_waves}, self_manage={not args.no_self_manage}, concurrency={args.max_concurrency})...",
                 file=sys.stderr,
                 flush=True,
             )
@@ -800,6 +1009,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 self_manage=not args.no_self_manage,
                 max_concurrency=args.max_concurrency,
                 max_retries=args.max_retries,
+                max_waves=args.max_waves,
+                min_wave_seconds=args.min_wave_seconds,
                 workspace=args.workspace,
                 pull_image=not args.no_pull,
                 keep_container=args.keep_container,
