@@ -108,26 +108,38 @@ Core requirements (ProgramBench official evaluation contract):
 disassemble, copy, or wrap `./executable`.
 2. Do NOT access the Internet or external package registries (this is a strictly offline cleanroom benchmark; \
 use only compilers, toolchains, and libraries pre-installed in the container).
-3. Architect the codebase cleanly with modular components so multiple teammates can extend features \
-in parallel without colliding on a single hotspot file (prefer registry/plugin boundaries when appropriate).
-4. Write comprehensive automated tests comparing your built binary (e.g. `./build/app`) against `./executable` \
-across CLI flags, edge cases, exit codes, stdout/stderr, and file formats.
+3. Execution strategy & pacing:
+   - Phase 1 (first ~10% of budget): Probe `./executable` thoroughly, choose the strongest fast-compiling \
+pre-installed language/toolchain (e.g. C/C++/Go/Rust), scaffold a modular plugin/registry architecture, \
+and ship an immediately working `./compile.sh` + core CLI skeleton early so the build is ALWAYS green.
+   - Phase 2 (core ~75% of budget): Decompose independent subsystems (parsers, codecs, formats, subcommands, \
+flag families, differential test harnesses) across multiple parallel tasks/teammates writing to separate \
+files under the shared registry interface so up to 4 specialists make parallel progress without merge hotspots.
+   - Phase 3 (final ~15% of budget): Expand differential tests comparing `./build/app` vs `./executable` \
+across highest-frequency flags/formats/edge cases and verify `./compile.sh` compiles cleanly offline in `/tmp/verify-build`.
+4. Write comprehensive automated differential tests comparing your built binary (e.g. `./build/app`) against \
+`./executable` across CLI flags, edge cases, exit codes, stdout/stderr, and file formats.
 5. REQUIRED DELIVERABLE — `{workdir}/compile.sh`: Official `programbench eval` extracts your workspace into a \
 fresh cleanroom container, deletes `./executable`, blocks Internet access, runs `chmod +x ./compile.sh && ./compile.sh`, \
 and then tests the freshly produced `{workdir}/executable`. Therefore you MUST create an executable `{workdir}/compile.sh` \
 that compiles your implementation offline from source and places the resulting binary at `./executable` \
-(without overwriting `{workdir}/executable` during development—test `./compile.sh` inside a temporary directory copy \
-such as `/tmp/verify-build` to confirm it compiles cleanly offline and produces a working `./executable`).
+(without overwriting `{workdir}/executable` during development—keep `./compile.sh` working at every milestone \
+and verify it in a temp copy like `/tmp/verify-build`).
 {self_manage_section}\
 """
 
 SELF_MANAGE_PROMPT_NOTE = """
-Self-Managing Team Guidance:
+Self-Managing Team Guidance (ACTIVE — max_concurrency=4):
+- Planner: For a full-scale program rebuild, DO NOT collapse the entire project into a single monolithic task. \
+Create a clean initial architecture/scaffold task followed by 2–4 parallel subsystem tasks (or let the lead \
+architect establish the core scaffold + `compile.sh` + registry convention on the Shared Board and immediately \
+recruit 2–3 parallel specialist teammates via `team_recruit`).
 - Use the Mutable Shared Board (`board_claim`, `board_update_claim`, `board_withdraw_claim`, `board_post_note`, `board_query`) \
-to declare file ownership, publish shared architecture conventions, and record verified test results.
-- Recruit bounded specialist teammates via `team_recruit` when you identify independent subsystems or missing \
-components, and call `team_retire` once a sub-problem is complete so active claims are cleanly withdrawn while \
-your verified notes remain available on the board.
+to claim target files before editing, publish shared architecture conventions (`kind="convention"`), and record \
+verified test pass rates (`kind="test_result"`).
+- Actively recruit bounded specialist teammates via `team_recruit` for independent subsystems (e.g. separate \
+parsers, codecs, formats, CLI option handlers, or differential test suites), await their outputs via `team_await`, \
+and call `team_retire` once a sub-problem is complete so active claims are cleanly withdrawn while verified notes remain.
 """
 
 
@@ -672,12 +684,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--workspace", default="shared", choices=("shared", "isolated"))
     parser.add_argument("--no-pull", action="store_true")
     parser.add_argument("--keep-container", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Skip tasks with an existing non-empty submission.tar.gz.")
     parser.add_argument("--codex-home", default=None)
     parser.add_argument("--extra-instructions", default=None)
     parser.add_argument(
         "--eval",
         action="store_true",
         help="Run official `programbench eval <output_dir>` after inference finishes.",
+    )
+    parser.add_argument(
+        "--docker-cpus",
+        type=int,
+        default=8,
+        help="CPU cores passed to `programbench eval --docker-cpus` (default: 8).",
     )
     parser.add_argument(
         "--programbench-repo",
@@ -709,34 +728,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     timeout_seconds = parse_duration_seconds(args.hours)
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    results: list[dict[str, Any]] = []
-    for tid in selected_tasks:
-        res = run_programbench_task(
-            instance_id=tid,
-            output_dir=output_dir,
-            timeout_seconds=timeout_seconds,
-            planner=args.planner,
-            worker=args.worker,
-            reviewer=None if args.no_reviewer else args.reviewer,
-            planner_model=args.planner_model,
-            worker_model=args.worker_model,
-            disable_reviewer=args.no_reviewer,
-            review_policy=args.review_policy,
-            fast_path=not args.no_fast_path,
-            direct_worker=args.direct_worker,
-            self_manage=not args.no_self_manage,
-            max_concurrency=args.max_concurrency,
-            max_retries=args.max_retries,
-            workspace=args.workspace,
-            pull_image=not args.no_pull,
-            keep_container=args.keep_container,
-            codex_home=Path(args.codex_home).expanduser() if args.codex_home else None,
-            extra_instructions=args.extra_instructions,
-            verbose=args.verbose,
-            dry_run=args.dry_run,
-        )
-        results.append(res)
+    run_summary_path = output_dir / "run-summary.json"
 
     eval_cmd = build_programbench_eval_command(
         output_dir,
@@ -744,11 +736,107 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.programbench_repo
         else None,
     )
+
+    def _flush_summary(rows: list[dict[str, Any]]) -> None:
+        if args.dry_run:
+            return
+        run_summary_path.write_text(
+            json.dumps(
+                {
+                    "output_dir": str(output_dir),
+                    "hours": args.hours,
+                    "timeout_seconds": timeout_seconds,
+                    "tasks": rows,
+                    "eval_command": eval_cmd,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    results: list[dict[str, Any]] = []
+    total_tasks = len(selected_tasks)
+    for idx, tid in enumerate(selected_tasks, start=1):
+        existing_sub = output_dir / tid / "submission.tar.gz"
+        if args.resume and not args.dry_run and existing_sub.exists() and existing_sub.stat().st_size > 0:
+            print(
+                f"[{idx}/{total_tasks}] {tid}: skipped (--resume; existing submission.tar.gz = {existing_sub.stat().st_size}B)",
+                file=sys.stderr,
+                flush=True,
+            )
+            results.append(
+                {
+                    "instance_id": tid,
+                    "skipped": True,
+                    "submission_path": str(existing_sub),
+                    "submission_bytes": existing_sub.stat().st_size,
+                }
+            )
+            _flush_summary(results)
+            continue
+
+        if not args.dry_run:
+            print(
+                f"[{idx}/{total_tasks}] {tid}: starting ({args.hours} / {timeout_seconds}s, self_manage={not args.no_self_manage}, concurrency={args.max_concurrency})...",
+                file=sys.stderr,
+                flush=True,
+            )
+        try:
+            res = run_programbench_task(
+                instance_id=tid,
+                output_dir=output_dir,
+                timeout_seconds=timeout_seconds,
+                planner=args.planner,
+                worker=args.worker,
+                reviewer=None if args.no_reviewer else args.reviewer,
+                planner_model=args.planner_model,
+                worker_model=args.worker_model,
+                disable_reviewer=args.no_reviewer,
+                review_policy=args.review_policy,
+                fast_path=not args.no_fast_path,
+                direct_worker=args.direct_worker,
+                self_manage=not args.no_self_manage,
+                max_concurrency=args.max_concurrency,
+                max_retries=args.max_retries,
+                workspace=args.workspace,
+                pull_image=not args.no_pull,
+                keep_container=args.keep_container,
+                codex_home=Path(args.codex_home).expanduser() if args.codex_home else None,
+                extra_instructions=args.extra_instructions,
+                verbose=args.verbose,
+                dry_run=args.dry_run,
+            )
+        except Exception as exc:
+            if args.dry_run:
+                raise
+            print(f"[{idx}/{total_tasks}] {tid}: ERROR ({exc})", file=sys.stderr, flush=True)
+            res = {
+                "instance_id": tid,
+                "status": "error",
+                "error": str(exc),
+            }
+        results.append(res)
+        _flush_summary(results)
+        if not args.dry_run:
+            print(
+                f"[{idx}/{total_tasks}] {tid}: finished status={res.get('status')} "
+                f"submission={res.get('submission_bytes', 0)}B elapsed={res.get('elapsed_seconds', 0)}s",
+                file=sys.stderr,
+                flush=True,
+            )
+
     if args.eval and not args.dry_run:
         run_eval_cmd = list(eval_cmd)
-        if run_eval_cmd and run_eval_cmd[0] == "uvx" and shutil.which("uvx") is None:
-            uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
-            run_eval_cmd = [uv_bin, "tool", "run", *run_eval_cmd[1:]]
+        if run_eval_cmd and run_eval_cmd[0] == "uvx":
+            if shutil.which("uvx") is None:
+                uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+                run_eval_cmd = [uv_bin, "tool", "run", "--with", "socksio", *run_eval_cmd[1:]]
+            else:
+                run_eval_cmd = ["uvx", "--with", "socksio", *run_eval_cmd[1:]]
+        if args.docker_cpus and "--docker-cpus" not in run_eval_cmd:
+            run_eval_cmd.extend(["--docker-cpus", str(args.docker_cpus)])
         subprocess.run(run_eval_cmd, check=False)
 
     print(
