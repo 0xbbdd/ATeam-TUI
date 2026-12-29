@@ -29,7 +29,35 @@ export type AgentRole = z.infer<typeof roleSchema>;
 export const workspaceModeSchema = z.enum(["readonly", "shared", "isolated"]);
 export type WorkspaceMode = z.infer<typeof workspaceModeSchema>;
 
-export const taskPrioritySchema = z.enum(["high", "medium", "low"]);
+const TASK_PRIORITY_ALIASES: Readonly<Record<string, "high" | "medium" | "low">> = {
+  high: "high",
+  critical: "high",
+  urgent: "high",
+  blocker: "high",
+  highest: "high",
+  p0: "high",
+  p1: "high",
+  medium: "medium",
+  normal: "medium",
+  standard: "medium",
+  default: "medium",
+  p2: "medium",
+  low: "low",
+  minor: "low",
+  trivial: "low",
+  lowest: "low",
+  p3: "low",
+  p4: "low"
+};
+
+export const taskPrioritySchema = z.preprocess(
+  (value) => {
+    if (typeof value !== "string") return value;
+    const normalized = value.trim().toLowerCase();
+    return TASK_PRIORITY_ALIASES[normalized] ?? normalized;
+  },
+  z.enum(["high", "medium", "low"])
+);
 export type TaskPriority = z.infer<typeof taskPrioritySchema>;
 
 export const customRoleSpecSchema = z.object({

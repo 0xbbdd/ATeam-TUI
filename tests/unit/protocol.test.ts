@@ -71,4 +71,47 @@ describe("team protocol", () => {
     expect(plan.intent).toBe("ship fix");
     expect(plan.tasks[0]?.id).toBe("t1");
   });
+
+  it("normalizes common LLM priority synonyms such as critical/normal/minor", () => {
+    const plan = parseWithSchema(
+      JSON.stringify({
+        version: 1,
+        intent: "rebuild program",
+        tasks: [
+          {
+            id: "t1",
+            role: "coder",
+            title: "Core",
+            instruction: "Build core",
+            dependsOn: [],
+            workspace: "shared",
+            acceptance: ["builds"],
+            priority: "critical"
+          },
+          {
+            id: "t2",
+            role: "coder",
+            title: "Extra",
+            instruction: "Build extra",
+            dependsOn: ["t1"],
+            workspace: "shared",
+            acceptance: ["builds"],
+            priority: "normal"
+          },
+          {
+            id: "t3",
+            role: "tester",
+            title: "Polish",
+            instruction: "Polish",
+            dependsOn: ["t2"],
+            workspace: "shared",
+            acceptance: ["passes"],
+            priority: "P3"
+          }
+        ]
+      }),
+      teamPlanSchema
+    );
+    expect(plan.tasks.map((t) => t.priority)).toEqual(["high", "medium", "low"]);
+  });
 });
