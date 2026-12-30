@@ -30,11 +30,19 @@ ateam run "Fix the off-by-one bug in parser.ts and run tests" \
 | `--planner` / `--worker` / `--reviewer` | config default | Override agent harnesses per run for sweeps. |
 | `--planner-model` / `--worker-model` | config default | Override models without editing `~/.ateam/config.yaml`. |
 | `--no-reviewer` | off | Skip reviewer stage (useful for Planner+Worker vs +Reviewer ablations). |
-| `--timeout <seconds>` | `1800` | Hard run timeout (exits with code `124` and flushes partial trace). |
+| `--review-policy <always\|on_demand\|never>` | config default | Reviewer invocation policy (`on_demand` skips redundant reviews on clean tasks). |
+| `--fast-path` | `false` | Skip redundant finalizer & on-demand review overhead on clean single-task runs. |
+| `--direct-worker` | `false` | Bypass Planner cold-start and execute a single bounded coder worker directly. |
+| `--self-manage` | `false` | Enable Self-Managing Team Mode (Mutable SharedBoard + bounded `team_recruit` / `team_retire`). |
+| `--max-concurrency <n>` / `--max-retries <n>` | config default | Override worker concurrency and task retry limits per run. |
+| `--timeout <seconds>` | config default | Hard run timeout (exits with code `124` and flushes partial trace). |
 | `--trace <path>` | none | Incremental JSONL trajectory file (`meta` / `event` / `stderr` / `result`). |
 | `--diff-out <path>` | none | Captures unified `git diff HEAD` + untracked new files into a `.patch` file. |
+| `--include-diff` | `false` | Embed captured git diff directly in `--json` output. |
 | `--json` | `false` | Emits structured `HeadlessRunSummary` JSON to stdout. |
-| `--persist` | `false` | Opt in to persistent `~/.ateam` SQLite DB & memory (disabled by default for clean per-task isolation). |
+| `--config <path>` | `~/.ateam/config.yaml` | Explicit configuration YAML file. |
+| `--persist` / `--plugins` | `false` | Opt in to persistent `~/.ateam` SQLite DB / user plugins (ephemeral & isolated by default). |
+| `-v, --verbose` | `false` | Stream concise progress updates to stderr. |
 
 ### Exit Codes
 
@@ -130,5 +138,36 @@ Compare full Planner + Workers + Reviewer against Planner + Workers only (`--no-
 ```bash
 python3 benchmarks/swe_bench/run_swebench.py \
   --dataset SWE-bench/SWE-bench_Verified --limit 20 \
+  --mode docker --workers 4 \
   --output-dir ./eval-runs/no-reviewer --no-reviewer --model-name ateam-no-reviewer
+```
+
+Supported execution modes for `run_swebench.py`:
+- `--mode local`: isolated single-commit git snapshot on host.
+- `--mode sandbox`: disposable Docker sandbox mounting only `/testbed` + read-only `/opt/ateam-runtime`.
+- `--mode docker`: official per-instance `swebench/sweb.eval.x86_64.<id>:latest` container with zero future git refs and GitHub domains sinkholed.
+
+---
+
+## 5. ProgramBench Cleanroom Integration
+
+Runner: [`benchmarks/program_bench/run_programbench.py`](./program_bench/run_programbench.py)
+
+Runs ATeam-TUI inside official `programbench/<slug>:task_cleanroom_v6` containers as non-root `agent` (preserving execute-only isolation on `/workspace/executable`), with offline proxy stripping, multi-wave iterative coverage expansion (`--max-waves`), automatic offline `./compile.sh` green checkpointing, and direct `programbench eval` scoring:
+
+```bash
+# List all 20 supported ProgramBench tasks + Paper 5 alias
+python3 benchmarks/program_bench/run_programbench.py --list-tasks
+
+# Run Paper 5 core tasks (2h/task, up to 4 coverage-expansion waves, 4 parallel workers) + official eval
+python3 benchmarks/program_bench/run_programbench.py \
+  --task paper5 \
+  --hours 2 \
+  --max-waves 4 \
+  --max-concurrency 4 \
+  --output-dir ./pb-runs/paper5-2h \
+  --resume \
+  --eval \
+  --docker-cpus 8 \
+  --verbose
 ```

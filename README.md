@@ -14,7 +14,8 @@ Talk to one **Planner** — while a deterministic **Orchestrator** coordinates i
 
 <p>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/SWE--bench%20Verified-78.6%25%20(393%2F500)-10B981?style=flat-square" alt="SWE-bench Verified 78.6%" /></a>
-  <a href="#-benchmarks"><img src="https://img.shields.io/badge/Terminal--Bench%200.1.1-47.5%25%20(38%2F80)-0EA5E9?style=flat-square" alt="Terminal-Bench 47.5%" /></a>
+  <a href="#-benchmarks"><img src="https://img.shields.io/badge/Terminal--Bench%200.1.1-52.5%25%20(42%2F80)-0EA5E9?style=flat-square" alt="Terminal-Bench 52.5%" /></a>
+  <a href="#-benchmarks"><img src="https://img.shields.io/badge/ProgramBench%20Paper%205-17%2F100%20(2h%20Multi--Wave)-7C3AED?style=flat-square" alt="ProgramBench Paper 5 17/100" /></a>
   <img src="https://img.shields.io/badge/Protocol-ACP%20v1%20%2F%20v2-06B6D4?style=flat-square" alt="ACP v1 / v2" />
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-22.13%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.13+" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" /></a>
@@ -115,23 +116,37 @@ ateam --version                    # Print version
 
 ## 📊 Benchmarks
 
-ATeam-TUI ships with a non-interactive headless runner (`ateam run`) and official Docker evaluation adapters for **SWE-bench Verified** and **Terminal-Bench** (see [`benchmarks/README.md`](benchmarks/README.md)).
+ATeam-TUI ships with a non-interactive headless runner (`ateam run`) and official Docker evaluation adapters for **SWE-bench Verified**, **Terminal-Bench**, and **ProgramBench** (see [`benchmarks/README.md`](benchmarks/README.md)).
 
-Evaluated with **`planner = worker = reviewer = codex`** (`deepseek-v4.1-flash-1017`), `web_search = "disabled"`, zero future git history (`git rev-list --all --not HEAD == 0`), GitHub hosts sinkholed in SWE-bench containers, and official unmodified Docker verifiers:
+Evaluated with **`planner = worker = reviewer = codex`** (`deepseek-v4.1-flash-1017`), `web_search = "disabled"`, zero future git history (`git rev-list --all --not HEAD == 0`), GitHub hosts sinkholed in SWE-bench containers, non-root `agent` offline cleanroom isolation for ProgramBench, and official unmodified Docker verifiers:
 
 <div align="center">
-  <img src="assets/benchmark-comparison.png" alt="ATeam-TUI Full-Suite Benchmark Comparison" width="920" />
+  <img src="assets/benchmark-comparison.png" alt="ATeam-TUI Full-Suite Benchmark Comparison" width="960" />
 </div>
 
 <br />
 
-| Benchmark Suite | Evaluated Date | Dataset Size | Official Pass@1 | Resolved | Audit & Difficulty Breakdown |
+| Benchmark Suite | Evaluated Date | Dataset Size | Official Score | Resolved / Passed | Audit & Breakdown |
 |---|---|---|---|---|---|
 | **SWE-bench Verified** (`swebench.harness.run_evaluation`) | `2026-12-22` | **500 / 500** (100%) | **78.60%** | **393 / 500** | 0 infra failures · 0 web search · 0 future git refs |
-| **Terminal-Bench Core 0.1.1** (`tb run` Docker `pytest`) | `2026-12-18` | **80 / 80** (100%) | **47.50%** | **38 / 80** | 0 web search · Easy `8/12` (66.7%) · Medium `21/44` (47.7%) · Hard `9/24` (37.5%) |
+| **Terminal-Bench Core 0.1.1** (`tb run` Docker `pytest`) | `2026-12-28` | **80 / 80** (100%) | **52.50%** | **42 / 80** | 0 web search · 0 Guardian blocks · Easy `10/12` (83.3%) · Medium `23/44` (52.3%) · Hard `9/24` (37.5%) |
+| **ProgramBench Paper 5** (`programbench eval` v6 cleanroom) | `2026-12-30` | **5 / 5** core tasks | **17 / 100** *(2h Multi-Wave)* | **4,427** black-box tests | Up from **11 / 100** (1h 1-wave, **+54.5%**) · 18/18 offline `compile.sh` green · 284 SharedBoard updates |
 
 <details>
-<summary><strong>Per-Repository Breakdown & Published Public Leaderboard Reference</strong></summary>
+<summary><strong>Per-Task ProgramBench Breakdown, SWE-bench Per-Repo Breakdown & Public Leaderboard Reference</strong></summary>
+
+#### ProgramBench Paper 5 (`task_cleanroom_v6` · `--self-manage --max-concurrency 4`)
+
+| Task | 1h Single-Wave Score | 2h Multi-Wave Score (`<=4` waves) | Gain | Passed Tests (2h) | Offline `compile.sh` |
+|---|---:|---:|---:|---:|---|
+| `jgm__pandoc.5caad90` | 21 | **26** | +5 | 1,424 / 5,467 | 4/4 waves green |
+| `universal-ctags__ctags.243595e` | 8 | **21** | +13 *(2.6×)* | 721 / 2,579 | 2/2 waves green |
+| `gromacs__gromacs.665ea4c` | 8 | **15** | +7 *(1.9×)* | 198 / 1,382 | 4/4 waves green |
+| `ffmpeg__ffmpeg.360a402` | 10 | **11** | +1 | 427 / 4,165 | 4/4 waves green |
+| `php__php-src.c891263` | 10 | **11**\* | +1 | 1,657 / 20,530 | 4/4 waves green |
+| **Paper 5 Average** | **11 / 100** | **17 / 100** | **+6 (+54.5%)** | **4,427 passed** | **18/18 green** |
+
+> \* `php__php-src` passed 71%–100% on 8/10 active branches; the 18,095-test `phpt` branch hit `programbench eval`'s 3,600s container cutoff.
 
 #### SWE-bench Verified (500 Tasks) — Per-Repository Breakdown
 
@@ -155,7 +170,7 @@ Evaluated with **`planner = worker = reviewer = codex`** (`deepseek-v4.1-flash-1
 
 | Agent / System | SWE-bench Verified (500) | Terminal-Bench | Reference Source |
 |---|---:|---:|---|
-| **ATeam-TUI** (`codex` + `deepseek-v4.1-flash`) | **78.6%** *(393/500)* | **47.5%** *(38/80, Core 0.1.1)* | This repo (official Docker) |
+| **ATeam-TUI** (`codex` + `deepseek-v4.1-flash`) | **78.6%** *(393/500)* | **52.5%** *(42/80, Core 0.1.1)* | This repo (official Docker) |
 | **MiniMax Code** (`MiniMax M2.5`) | 80.2% *(75.8% `swebench.com`)* | — | Vendor report / `swebench.com` |
 | **Claude Code** (`Opus 4.5 / 5.5 / DS-V4.1-Flash`) | 79.2% *(76.8% mini-SWE)* | 64.8% *(TB 4.1)* · 43.2% *(Core 0.1.1)* · 38.5% *(DS-V4.1-Flash, TB 4.1)* | `swebench.com` / `tbench.ai` |
 | **Antigravity CLI** (`Gemini 3 Flash / Gemini 4`) | 78.0% *(75.8% `swebench.com`)* | 64.5% *(TB 4.1)* | `antigravity.google` / `tbench.ai` |

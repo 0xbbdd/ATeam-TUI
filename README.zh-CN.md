@@ -14,7 +14,8 @@
 
 <p>
   <a href="#-benchmark-评测"><img src="https://img.shields.io/badge/SWE--bench%20Verified-78.6%25%20(393%2F500)-10B981?style=flat-square" alt="SWE-bench Verified 78.6%" /></a>
-  <a href="#-benchmark-评测"><img src="https://img.shields.io/badge/Terminal--Bench%200.1.1-47.5%25%20(38%2F80)-0EA5E9?style=flat-square" alt="Terminal-Bench 47.5%" /></a>
+  <a href="#-benchmark-评测"><img src="https://img.shields.io/badge/Terminal--Bench%200.1.1-52.5%25%20(42%2F80)-0EA5E9?style=flat-square" alt="Terminal-Bench 52.5%" /></a>
+  <a href="#-benchmark-评测"><img src="https://img.shields.io/badge/ProgramBench%20Paper%205-17%2F100%20(2h%20Multi--Wave)-7C3AED?style=flat-square" alt="ProgramBench Paper 5 17/100" /></a>
   <img src="https://img.shields.io/badge/Protocol-ACP%20v1%20%2F%20v2-06B6D4?style=flat-square" alt="ACP v1 / v2" />
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-22.13%2B-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js 22.13+" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" /></a>
@@ -115,23 +116,37 @@ ateam --version                    # 查看版本号
 
 ## 📊 Benchmark 评测
 
-ATeam-TUI 内置无头评测模式（`ateam run`），并提供 **SWE-bench Verified** 与 **Terminal-Bench** 官方 Docker 评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
+ATeam-TUI 内置无头评测模式（`ateam run`），并提供 **SWE-bench Verified**、**Terminal-Bench** 与 **ProgramBench** 官方 Docker 评测适配脚本（详见 [`benchmarks/README.md`](benchmarks/README.md)）。
 
-统一使用 **`planner = worker = reviewer = codex`**（`deepseek-v4.1-flash-1017`），全程关闭联网搜索（`web_search = "disabled"`），SWE-bench 容器内强制零未来 Git 历史（`git rev-list --all --not HEAD == 0`）并屏蔽 GitHub 域名，所有分数均由官方未修改 Docker 判分脚本产出：
+统一使用 **`planner = worker = reviewer = codex`**（`deepseek-v4.1-flash-1017`），全程关闭联网搜索（`web_search = "disabled"`），SWE-bench 容器内强制零未来 Git 历史（`git rev-list --all --not HEAD == 0`）并屏蔽 GitHub 域名，ProgramBench 容器内采用非 root `agent` 离线洁净隔离，所有分数均由官方未修改 Docker 判分脚本产出：
 
 <div align="center">
-  <img src="assets/benchmark-comparison.png" alt="ATeam-TUI 全量 Benchmark 对比图" width="920" />
+  <img src="assets/benchmark-comparison.png" alt="ATeam-TUI 全量 Benchmark 对比图" width="960" />
 </div>
 
 <br />
 
-| 评测基准 | 评测日期 | 评测规模 | 官方 Pass@1 | 通过题数 | 零泄露审计与难度分布 |
+| 评测基准 | 评测日期 | 评测规模 | 官方成绩 | 通过题数 / 测例 | 零泄露审计与明细 |
 |---|---|---|---|---|---|
 | **SWE-bench Verified**（`swebench.harness.run_evaluation`） | `2026-12-22` | **500 / 500**（100%） | **78.60%** | **393 / 500** | 0 基础设施报错 · 0 联网搜索 · 0 未来 Git 历史 |
-| **Terminal-Bench Core 0.1.1**（`tb run` 官方 Docker `pytest`） | `2026-12-18` | **80 / 80**（100%） | **47.50%** | **38 / 80** | 0 联网搜索 · Easy `8/12` (66.7%) · Medium `21/44` (47.7%) · Hard `9/24` (37.5%) |
+| **Terminal-Bench Core 0.1.1**（`tb run` 官方 Docker `pytest`） | `2026-12-28` | **80 / 80**（100%） | **52.50%** | **42 / 80** | 0 联网搜索 · 0 Guardian 拦截 · Easy `10/12` (83.3%) · Medium `23/44` (52.3%) · Hard `9/24` (37.5%) |
+| **ProgramBench Paper 5**（`programbench eval` v6 cleanroom） | `2026-12-30` | **5 / 5** 核心题 | **17 / 100** *（2h 多波次）* | **4,427** 项黑盒测试 | 较 1h 单波次 **11 / 100** 提升 **+54.5%** · 18/18 波次离线 `compile.sh` 通过 · 284 次 SharedBoard 协同 |
 
 <details>
-<summary><strong>查看分仓库成绩与主流 Agent 公开榜单参考</strong></summary>
+<summary><strong>查看 ProgramBench 分题成绩、SWE-bench 分仓库成绩与主流 Agent 公开榜单参考</strong></summary>
+
+#### ProgramBench Paper 5（`task_cleanroom_v6` · `--self-manage --max-concurrency 4`）
+
+| 任务 | 1h 单波次得分 | 2h 多波次得分（`<=4` 波次） | 提升幅度 | 通过测试数（2h） | 离线 `compile.sh` |
+|---|---:|---:|---:|---:|---|
+| `jgm__pandoc.5caad90` | 21 | **26** | +5 | 1,424 / 5,467 | 4/4 波次通过 |
+| `universal-ctags__ctags.243595e` | 8 | **21** | +13 *（2.6×）* | 721 / 2,579 | 2/2 波次通过 |
+| `gromacs__gromacs.665ea4c` | 8 | **15** | +7 *（1.9×）* | 198 / 1,382 | 4/4 波次通过 |
+| `ffmpeg__ffmpeg.360a402` | 10 | **11** | +1 | 427 / 4,165 | 4/4 波次通过 |
+| `php__php-src.c891263` | 10 | **11**\* | +1 | 1,657 / 20,530 | 4/4 波次通过 |
+| **Paper 5 均值** | **11 / 100** | **17 / 100** | **+6（+54.5%）** | **共 4,427 项通过** | **18/18 全部通过** |
+
+> \* `php__php-src` 在 8/10 个有效测试分支上通过率达 71%–100%；其中 18,095 测例的 `phpt` 分支触发了 `programbench eval` 3,600s 容器时长上限。
 
 #### SWE-bench Verified（500 题）分仓库表现
 
@@ -155,7 +170,7 @@ ATeam-TUI 内置无头评测模式（`ateam run`），并提供 **SWE-bench Veri
 
 | Agent / 系统 | SWE-bench Verified（500 题） | Terminal-Bench | 数据来源 |
 |---|---:|---:|---|
-| **ATeam-TUI**（`codex` + `deepseek-v4.1-flash`） | **78.6%** *（393/500）* | **47.5%** *（38/80，Core 0.1.1）* | 本项目全量官方 Docker 实测 |
+| **ATeam-TUI**（`codex` + `deepseek-v4.1-flash`） | **78.6%** *（393/500）* | **52.5%** *（42/80，Core 0.1.1）* | 本项目全量官方 Docker 实测 |
 | **MiniMax Code**（`MiniMax M2.5`） | 80.2% *（`swebench.com` 75.8%）* | — | 官方发布 / `swebench.com` |
 | **Claude Code**（`Opus 4.5 / 5.5 / DS-V4.1-Flash`） | 79.2% *（mini-SWE 76.8%）* | 64.8% *（TB 4.1）* · 43.2% *（Core 0.1.1）* · 38.5% *（DS-V4.1-Flash，TB 4.1）* | `swebench.com` / `tbench.ai` |
 | **Antigravity CLI**（`Gemini 3 Flash / Gemini 4`） | 78.0% *（`swebench.com` 75.8%）* | 64.5% *（TB 4.1）* | `antigravity.google` / `tbench.ai` |
